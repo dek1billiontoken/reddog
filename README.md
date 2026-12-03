@@ -16,9 +16,29 @@
 
 ## ติดตั้ง
 
+### ติดตั้งไวด้วยสคริปต์
+
+```powershell
+# Windows (PowerShell)
+.\install.ps1                  # build release แล้วติดตั้งลง %USERPROFILE%\.cargo\bin
+.\install.ps1 -Offline         # ใช้ Cargo cache ในเครื่องไม่ออกเน็ต
+.\install.ps1 -Prebuilt .\reddog.exe -AddToPath   # เครื่องปิดที่ไม่มี Rust/Cargo
+.\uninstall.ps1                # ถอนการติดตั้ง (เพิ่ม -Purge เพื่อลบ cache ด้วย)
+```
+
 ```bash
-cargo install --path .        # ได้ไบนารี reddog ใน ~/.cargo/bin
-reddog doctor                 # ดูว่าแต่ละ scanner จะรันแบบไหน
+# Linux / macOS (POSIX sh)
+./install.sh                   # build release แล้วติดตั้งลง ~/.cargo/bin (หรือ ~/.local/bin)
+./install.sh --offline         # build แบบออฟไลน์
+./install.sh --prebuilt ./reddog   # เครื่องปิดที่ไม่มี Rust/Cargo
+./uninstall.sh                 # ถอนการติดตั้ง (เพิ่ม --purge เพื่อลบ cache ด้วย)
+```
+
+หรือติดตั้งผ่าน Cargo โดยตรง:
+
+```bash
+cargo install --path . --locked   # ได้ไบนารี reddog ใน ~/.cargo/bin
+reddog doctor                     # ดูว่าแต่ละ scanner จะรันแบบไหน
 ```
 
 ## เปิดผลสแกนบนเว็บ
