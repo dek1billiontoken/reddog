@@ -1,6 +1,6 @@
 # reddog
 
-<img src="assets/reddog.png" width="180" alt="มาสคอต reddog หมาแดงยิ้มกวนสไตล์การ์ตูนย้อนยุค">
+![มาสคอต reddog หมาแดงยิ้มกวนสไตล์การ์ตูนย้อนยุค](./assets/reddog.png)
 
 [ดาวน์โหลดโลโก้ PNG พื้นหลังโปร่งใส](assets/reddog.png)
 
