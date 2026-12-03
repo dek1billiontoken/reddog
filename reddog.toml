@@ -1,0 +1,7 @@
+# reddog policy for this repository (auto-loaded from the working directory).
+# See reddog.example.toml for every option.
+
+[[suppress]]
+location = "src/scanners/code/secrets.rs"
+reason = "Synthetic secrets used as unit-test fixtures for the secret detector"
+expires = "2027-12-31"

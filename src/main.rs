@@ -1,0 +1,483 @@
+mod config;
+mod console;
+mod engine;
+mod intel;
+mod mcp;
+mod model;
+mod report;
+mod runner;
+mod scanners;
+
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
+
+use config::Config;
+use engine::{ExitCode, ScanRequest};
+use model::Severity;
+use report::Format;
+use runner::DockerMode;
+use scanners::{Mode, ScannerId};
+
+#[derive(Parser)]
+#[command(
+    name = "reddog",
+    version,
+    about = "Enterprise vulnerability assessment: machines, source code, or both",
+    after_help = "Exit codes: 0 ok, 1 error, 2 --fail-on threshold reached, 3 scanner failed (--strict)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run a vulnerability assessment.
+    Scan(Box<ScanArgs>),
+    /// Serve the local source-code scan console on loopback.
+    Console(console::ConsoleArgs),
+    /// Show which scanners can run on this machine (local binary or Docker).
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List available scanners.
+    Scanners {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query findings in a saved JSON report.
+    Findings(FindingsArgs),
+    /// Compare two JSON reports: new and fixed findings.
+    Diff {
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long)]
+        head: PathBuf,
+    },
+    /// Run as an MCP server on stdio so AI agents can call reddog as tools.
+    Mcp,
+}
+
+#[derive(Args)]
+struct ScanArgs {
+    /// host = machines, code = source code, all = both. Prompted when omitted on a terminal.
+    #[arg(short, long, value_enum)]
+    mode: Option<Mode>,
+    /// Source directory to scan (repeatable).
+    #[arg(short, long = "path")]
+    paths: Vec<PathBuf>,
+    /// Host, IP or CIDR to scan (repeatable).
+    #[arg(short, long = "target")]
+    targets: Vec<String>,
+    /// File with one target per line (# comments allowed).
+    #[arg(long)]
+    targets_file: Option<PathBuf>,
+    /// Credentialed SSH audit target: [user@]host[:port] or ssh_config alias (repeatable).
+    #[arg(long = "ssh")]
+    ssh: Vec<String>,
+    /// Container image to scan for CVEs, secrets and licenses (repeatable; code/all mode).
+    #[arg(long = "image")]
+    images: Vec<String>,
+    /// SBOM document format written by the `sbom` scanner.
+    #[arg(long, value_enum, default_value = "cyclonedx")]
+    sbom_format: scanners::SbomFormat,
+    /// Ports: `top`, `all`, or a list like `22,80,8000-8100`.
+    #[arg(long)]
+    ports: Option<String>,
+    /// Confirm you are authorized to test every host target. Required for host scans.
+    #[arg(long)]
+    authorized: bool,
+    /// Run only these scanners.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    only: Vec<ScannerId>,
+    /// Skip these scanners.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    skip: Vec<ScannerId>,
+    #[arg(long, value_enum, default_value = "auto")]
+    docker: DockerMode,
+    /// Report directory; each scan writes to <out-dir>/<scan-id>/.
+    #[arg(short, long, default_value = "reddog-reports")]
+    out_dir: PathBuf,
+    #[arg(
+        short,
+        long,
+        value_enum,
+        value_delimiter = ',',
+        default_value = "json,sarif,html"
+    )]
+    format: Vec<Format>,
+    /// Exit with code 2 when an active finding is at or above this severity.
+    #[arg(long, value_enum)]
+    fail_on: Option<Severity>,
+    /// Exit with code 2 when an active finding's CVE is in CISA KEV.
+    #[arg(long)]
+    fail_on_kev: bool,
+    /// Exit with code 3 when any scanner fails.
+    #[arg(long)]
+    strict: bool,
+    /// No network lookups (OSV advisories, KEV, EPSS); deps is skipped.
+    #[arg(long)]
+    offline: bool,
+    /// Also run third-party engines (semgrep, trivy-*, gitleaks, nmap, nuclei).
+    #[arg(long)]
+    with_external: bool,
+    /// Commits inspected by git-history.
+    #[arg(long, default_value_t = 1000)]
+    git_depth: usize,
+    /// Previous JSON report; findings already present are marked `baseline`.
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    /// Policy file (default: ./reddog.toml when present).
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+    /// Print a machine-readable summary on stdout (for CI and AI agents).
+    #[arg(long)]
+    json: bool,
+    /// Suppress progress output on stderr.
+    #[arg(short, long)]
+    quiet: bool,
+    #[arg(long, default_value_t = 256)]
+    concurrency: usize,
+    #[arg(long, default_value_t = 1500)]
+    connect_timeout_ms: u64,
+    /// Per external tool timeout in seconds.
+    #[arg(long, default_value_t = 1800)]
+    tool_timeout: u64,
+    /// Upper bound on hosts after CIDR expansion.
+    #[arg(long, default_value_t = 256)]
+    max_hosts: usize,
+    /// Also scan files ignored by .gitignore (built-in secrets scanner).
+    #[arg(long)]
+    include_ignored: bool,
+    /// Run `trivy rootfs` on SSH targets that have trivy installed.
+    #[arg(long)]
+    ssh_trivy: bool,
+    /// Semgrep ruleset (repeatable). Default p/default.
+    #[arg(long)]
+    semgrep_config: Vec<String>,
+    #[arg(long, default_value = "vulners,ssl-enum-ciphers")]
+    nmap_scripts: String,
+}
+
+#[derive(Args)]
+struct FindingsArgs {
+    #[arg(long)]
+    report: PathBuf,
+    #[arg(long, value_enum, default_value = "low")]
+    min_severity: Severity,
+    #[arg(long)]
+    scanner: Option<String>,
+    /// Case-insensitive text filter over title, rule, location and CVE.
+    #[arg(long)]
+    grep: Option<String>,
+    /// Include suppressed and baseline findings.
+    #[arg(long)]
+    all: bool,
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+fn main() -> std::process::ExitCode {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: cannot start runtime: {e}");
+            return std::process::ExitCode::from(1);
+        }
+    };
+    match runtime.block_on(run(Cli::parse())) {
+        Ok(code) => std::process::ExitCode::from(code as u8),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::ExitCode::from(ExitCode::Error as u8)
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode> {
+    match cli.command {
+        Command::Scan(args) => scan(*args).await,
+        Command::Console(args) => {
+            console::serve(args).await?;
+            Ok(ExitCode::Ok)
+        }
+        Command::Doctor { json } => {
+            let report = doctor(DockerMode::Auto).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for d in &report {
+                    let opt = if d.opt_in {
+                        " (opt-in: --with-external)"
+                    } else {
+                        ""
+                    };
+                    println!("{:<12} {:<5} {}{opt}", d.scanner, d.domain, d.engine);
+                }
+            }
+            Ok(ExitCode::Ok)
+        }
+        Command::Scanners { json } => {
+            let list = scanner_list();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                for s in list {
+                    let opt = if s.opt_in { " [opt-in]" } else { "" };
+                    println!("{:<12} {:<5} {}{opt}", s.id, s.domain, s.description);
+                }
+            }
+            Ok(ExitCode::Ok)
+        }
+        Command::Findings(a) => {
+            let rep = report::load(&a.report)?;
+            let hits: Vec<_> = engine::query(
+                &rep,
+                a.min_severity,
+                a.scanner.as_deref(),
+                a.grep.as_deref(),
+                a.all,
+            )
+            .into_iter()
+            .take(a.limit)
+            .collect();
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            } else {
+                for f in hits {
+                    println!(
+                        "{:<8} {:<10} {}  {}",
+                        f.severity.as_str(),
+                        f.scanner,
+                        f.title,
+                        f.location
+                    );
+                }
+            }
+            Ok(ExitCode::Ok)
+        }
+        Command::Diff { base, head } => {
+            let (b, h) = (report::load(&base)?, report::load(&head)?);
+            println!("{}", serde_json::to_string_pretty(&engine::diff(&b, &h))?);
+            Ok(ExitCode::Ok)
+        }
+        Command::Mcp => {
+            mcp::serve().await?;
+            Ok(ExitCode::Ok)
+        }
+    }
+}
+
+fn load_config(explicit: Option<&Path>) -> Result<Config> {
+    match explicit {
+        Some(p) => config::load(p),
+        None if Path::new("reddog.toml").is_file() => config::load(Path::new("reddog.toml")),
+        None => Ok(Config::default()),
+    }
+}
+
+fn prompt_mode() -> Result<Mode> {
+    eprintln!("เลือกประเภทการสแกน / Select scan type:");
+    eprintln!("  1) เครื่อง (host)        — network services, TLS, web, SSH audit");
+    eprintln!("  2) Source code (code)    — secrets, SAST, dependencies, IaC");
+    eprintln!("  3) ทั้งหมด (all)");
+    eprint!("> ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(match line.trim() {
+        "1" | "host" => Mode::Host,
+        "2" | "code" => Mode::Code,
+        "3" | "all" => Mode::All,
+        other => bail!("unknown choice `{other}`"),
+    })
+}
+
+fn read_targets_file(p: &Path) -> Result<Vec<String>> {
+    let raw = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+    Ok(raw
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+async fn scan(a: ScanArgs) -> Result<ExitCode> {
+    let cfg = load_config(a.config.as_deref())?;
+    let mode = match (a.mode, cfg.mode.as_deref()) {
+        (Some(m), _) => m,
+        (None, Some(m)) => <Mode as clap::ValueEnum>::from_str(m, true)
+            .map_err(|e| anyhow::anyhow!("reddog.toml mode: {e}"))?,
+        (None, None) if std::io::stdin().is_terminal() && !a.json => prompt_mode()?,
+        (None, None) => bail!("--mode is required (host, code or all)"),
+    };
+
+    let mut req = ScanRequest::defaults(mode);
+    req.paths = if !a.paths.is_empty() {
+        a.paths
+    } else if !cfg.paths.is_empty() {
+        cfg.paths.iter().map(PathBuf::from).collect()
+    } else if a.images.is_empty() && cfg.container_images.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        // Image-only scans must not silently include the working directory.
+        Vec::new()
+    };
+    req.targets = if a.targets.is_empty() {
+        cfg.targets.clone()
+    } else {
+        a.targets
+    };
+    if let Some(f) = &a.targets_file {
+        req.targets.extend(read_targets_file(f)?);
+    }
+    req.ssh = if a.ssh.is_empty() {
+        cfg.ssh.clone()
+    } else {
+        a.ssh
+    };
+    req.images = if a.images.is_empty() {
+        cfg.container_images.clone()
+    } else {
+        a.images
+    };
+    req.sbom_format = a.sbom_format;
+    req.ports = a
+        .ports
+        .or(cfg.ports.clone())
+        .unwrap_or_else(|| "top".into());
+    req.authorized = a.authorized;
+    req.only = a.only;
+    req.skip = a.skip;
+    req.docker = a.docker;
+    req.out_dir = a.out_dir;
+    req.formats = a.format;
+    req.fail_on = a.fail_on.or(cfg.fail_on);
+    req.strict = a.strict;
+    req.fail_on_kev = a.fail_on_kev;
+    req.offline = a.offline;
+    req.with_external = a.with_external;
+    req.git_depth = a.git_depth;
+    req.baseline = a.baseline;
+    req.quiet = a.quiet;
+    req.concurrency = a.concurrency;
+    req.connect_timeout = Duration::from_millis(a.connect_timeout_ms);
+    req.tool_timeout = Duration::from_secs(a.tool_timeout);
+    req.max_hosts = a.max_hosts;
+    req.include_ignored = a.include_ignored;
+    req.ssh_trivy = a.ssh_trivy;
+    if !a.semgrep_config.is_empty() {
+        req.semgrep_config = a.semgrep_config;
+    }
+    req.nmap_scripts = a.nmap_scripts;
+
+    let json = a.json;
+    let quiet = req.quiet;
+    let out = engine::execute(req, &cfg).await?;
+    for w in &out.warnings {
+        eprintln!("warning: {w}");
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&engine::agent_summary(&out, 25))?
+        );
+    }
+    if !quiet {
+        eprintln!("{}", report::console_summary(&out.report));
+        for p in &out.written {
+            eprintln!("report: {}", p.display());
+        }
+        if out.gate.failed {
+            eprintln!(
+                "gate: FAILED (active findings at or above {})",
+                out.gate.fail_on.map(|s| s.as_str()).unwrap_or("-")
+            );
+        }
+    }
+    Ok(out.exit_code())
+}
+
+#[derive(Serialize)]
+pub struct ScannerInfo {
+    pub id: &'static str,
+    pub domain: &'static str,
+    pub description: &'static str,
+    pub external_tool: Option<&'static str>,
+    /// Third-party engine; runs only with --with-external or `external = true`.
+    pub opt_in: bool,
+}
+
+pub fn scanner_list() -> Vec<ScannerInfo> {
+    ScannerId::ALL
+        .into_iter()
+        .map(|s| ScannerInfo {
+            id: s.name(),
+            domain: match s.domain() {
+                scanners::Domain::Code => "code",
+                scanners::Domain::Host => "host",
+            },
+            description: s.description(),
+            external_tool: s.external_tool(),
+            opt_in: s.is_external(),
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+pub struct DoctorLine {
+    pub scanner: &'static str,
+    pub domain: &'static str,
+    pub available: bool,
+    pub engine: String,
+    pub opt_in: bool,
+}
+
+pub async fn doctor(mode: DockerMode) -> Vec<DoctorLine> {
+    let images = config::Images::default();
+    let mut out = Vec::new();
+    for info in scanner_list() {
+        let (available, engine) = match info.external_tool {
+            None => (true, "builtin".to_string()),
+            Some("ssh") => match runner::which("ssh") {
+                Some(p) => (true, format!("native:{}", p.display())),
+                None => (false, "`ssh` client not found".into()),
+            },
+            Some(bin) => {
+                let image = match bin {
+                    "semgrep" => images.semgrep.clone(),
+                    "trivy" => images.trivy.clone(),
+                    "gitleaks" => images.gitleaks.clone(),
+                    "nmap" => images.nmap.clone(),
+                    _ => images.nuclei.clone(),
+                };
+                let tool = runner::Tool {
+                    binary: bin,
+                    image,
+                    entrypoint: None,
+                };
+                match runner::resolve(&tool, mode).await {
+                    Ok(e) => (true, e.label()),
+                    Err(why) => (false, why),
+                }
+            }
+        };
+        out.push(DoctorLine {
+            scanner: info.id,
+            domain: info.domain,
+            available,
+            engine,
+            opt_in: info.opt_in,
+        });
+    }
+    out
+}

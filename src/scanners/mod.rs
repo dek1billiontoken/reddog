@@ -1,0 +1,497 @@
+//! Scanner registry and orchestration. Code and host phases run concurrently;
+//! inside the host phase, web/TLS checks wait for port discovery and nuclei
+//! waits for web discovery.
+
+pub mod code;
+pub mod host;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Images, LicensePolicy};
+use crate::model::{Finding, RunStatus, ScannerRun};
+use crate::runner::DockerMode;
+use host::ssh_audit::SshTarget;
+use host::targets::Target;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScannerId {
+    Secrets,
+    GitHistory,
+    Sast,
+    Iac,
+    Deps,
+    License,
+    Semgrep,
+    TrivyFs,
+    Gitleaks,
+    TrivyImage,
+    Sbom,
+    Ports,
+    Web,
+    Tls,
+    Nmap,
+    Nuclei,
+    SshAudit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Machines: network services, TLS, web, credentialed SSH audit.
+    Host,
+    /// Software supply chain: source code (secrets, SAST, dependencies, IaC,
+    /// licenses, SBOM) and container images.
+    Code,
+    /// Both.
+    All,
+}
+
+impl Mode {
+    pub fn includes(self, d: Domain) -> bool {
+        matches!(
+            (self, d),
+            (Mode::All, _) | (Mode::Host, Domain::Host) | (Mode::Code, Domain::Code)
+        )
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Host => "host",
+            Mode::Code => "code",
+            Mode::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Domain {
+    Code,
+    Host,
+}
+
+impl ScannerId {
+    pub const ALL: [ScannerId; 17] = [
+        ScannerId::Secrets,
+        ScannerId::GitHistory,
+        ScannerId::Sast,
+        ScannerId::Iac,
+        ScannerId::Deps,
+        ScannerId::License,
+        ScannerId::Semgrep,
+        ScannerId::TrivyFs,
+        ScannerId::Gitleaks,
+        ScannerId::TrivyImage,
+        ScannerId::Sbom,
+        ScannerId::Ports,
+        ScannerId::Web,
+        ScannerId::Tls,
+        ScannerId::Nmap,
+        ScannerId::Nuclei,
+        ScannerId::SshAudit,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ScannerId::Secrets => "secrets",
+            ScannerId::GitHistory => "git-history",
+            ScannerId::Sast => "sast",
+            ScannerId::Iac => "iac",
+            ScannerId::Deps => "deps",
+            ScannerId::License => "license",
+            ScannerId::Semgrep => "semgrep",
+            ScannerId::TrivyFs => "trivy-fs",
+            ScannerId::Gitleaks => "gitleaks",
+            ScannerId::TrivyImage => "trivy-image",
+            ScannerId::Sbom => "sbom",
+            ScannerId::Ports => "ports",
+            ScannerId::Web => "web",
+            ScannerId::Tls => "tls",
+            ScannerId::Nmap => "nmap",
+            ScannerId::Nuclei => "nuclei",
+            ScannerId::SshAudit => "ssh-audit",
+        }
+    }
+
+    pub fn domain(self) -> Domain {
+        match self {
+            ScannerId::Secrets
+            | ScannerId::GitHistory
+            | ScannerId::Sast
+            | ScannerId::Iac
+            | ScannerId::Deps
+            | ScannerId::License
+            | ScannerId::Semgrep
+            | ScannerId::TrivyFs
+            | ScannerId::Gitleaks
+            | ScannerId::TrivyImage
+            | ScannerId::Sbom => Domain::Code,
+            _ => Domain::Host,
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ScannerId::Secrets => "Built-in secret detection in the working tree",
+            ScannerId::GitHistory => "Built-in secret detection in added lines of git history",
+            ScannerId::Sast => {
+                "Built-in SAST rule pack (injection, XSS, unsafe deserialization, TLS off)"
+            }
+            ScannerId::Iac => "Built-in Dockerfile, docker-compose and Kubernetes misconfiguration",
+            ScannerId::Deps => "Built-in lockfile inventory matched against OSV.dev advisories",
+            ScannerId::License => {
+                "Built-in license detection and policy (LICENSE files, SPDX headers, lockfiles)"
+            }
+            ScannerId::Semgrep => "SAST rules (Semgrep)",
+            ScannerId::TrivyFs => {
+                "Dependency CVEs, IaC/Dockerfile misconfiguration, license compliance (Trivy)"
+            }
+            ScannerId::Gitleaks => "Secrets including git history (Gitleaks)",
+            ScannerId::TrivyImage => {
+                "Container image OS/package CVEs, embedded secrets, licenses (Trivy)"
+            }
+            ScannerId::Sbom => {
+                "Built-in CycloneDX or SPDX SBOM from lockfiles (images via Trivy, external)"
+            }
+            ScannerId::Ports => "Built-in TCP scan, risky exposure, unauthenticated service probes",
+            ScannerId::Web => "Built-in HTTP security headers, cookies, CORS, sensitive paths",
+            ScannerId::Tls => {
+                "Built-in certificate checks plus raw-handshake legacy protocol/weak cipher probe"
+            }
+            ScannerId::Nmap => "Service versions, vulners CVE match, legacy TLS (nmap)",
+            ScannerId::Nuclei => "Template-based vulnerability checks (Nuclei)",
+            ScannerId::SshAudit => "Credentialed Linux audit over SSH (patches, sshd, firewall)",
+        }
+    }
+
+    /// Third-party scanner engines. Off unless `--with-external` / `external = true`,
+    /// so a default scan executes no third-party scanner code or templates.
+    pub fn is_external(self) -> bool {
+        matches!(
+            self,
+            ScannerId::Semgrep
+                | ScannerId::TrivyFs
+                | ScannerId::Gitleaks
+                | ScannerId::TrivyImage
+                | ScannerId::Nmap
+                | ScannerId::Nuclei
+        )
+    }
+
+    /// External binary, if any. Built-in scanners return None.
+    pub fn external_tool(self) -> Option<&'static str> {
+        match self {
+            ScannerId::Semgrep => Some("semgrep"),
+            ScannerId::TrivyFs | ScannerId::TrivyImage => Some("trivy"),
+            ScannerId::Gitleaks => Some("gitleaks"),
+            ScannerId::Nmap => Some("nmap"),
+            ScannerId::Nuclei => Some("nuclei"),
+            ScannerId::SshAudit => Some("ssh"),
+            _ => None,
+        }
+    }
+}
+
+pub struct ScanContext {
+    pub mode: Mode,
+    pub paths: Vec<PathBuf>,
+    pub targets: Vec<Target>,
+    pub ssh_targets: Vec<SshTarget>,
+    pub port_spec: String,
+    pub ports: Vec<u16>,
+    pub docker: DockerMode,
+    pub concurrency: usize,
+    pub connect_timeout: Duration,
+    pub tool_timeout: Duration,
+    pub include_ignored: bool,
+    pub ssh_trivy: bool,
+    pub images: Images,
+    pub semgrep_config: Vec<String>,
+    pub nmap_scripts: String,
+    pub selected: Vec<ScannerId>,
+    /// Container image references (registry/name:tag or @digest).
+    pub container_images: Vec<String>,
+    pub license: LicensePolicy,
+    pub sbom_format: SbomFormat,
+    /// Where scanners may write artifacts (the per-scan report directory).
+    pub artifact_dir: PathBuf,
+    /// No network lookups (OSV, KEV, EPSS, deps.dev).
+    pub offline: bool,
+    /// OSV API base, overridable for an internal mirror.
+    pub osv_url: String,
+    /// Third-party engines allowed (also gates Trivy SBOMs for images).
+    pub external: bool,
+    /// Commits to inspect in git-history.
+    pub git_depth: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum SbomFormat {
+    Cyclonedx,
+    SpdxJson,
+}
+
+impl SbomFormat {
+    pub fn trivy_format(self) -> &'static str {
+        match self {
+            SbomFormat::Cyclonedx => "cyclonedx",
+            SbomFormat::SpdxJson => "spdx-json",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            SbomFormat::Cyclonedx => "cdx.json",
+            SbomFormat::SpdxJson => "spdx.json",
+        }
+    }
+}
+
+pub struct Outcome {
+    pub engine: String,
+    pub findings: Vec<Finding>,
+    pub errors: Vec<String>,
+    pub artifacts: Vec<PathBuf>,
+}
+
+impl Outcome {
+    pub fn new(engine: impl Into<String>, findings: Vec<Finding>) -> Self {
+        Outcome {
+            engine: engine.into(),
+            findings,
+            errors: Vec::new(),
+            artifacts: Vec::new(),
+        }
+    }
+}
+
+pub enum ScanError {
+    Skip(String),
+    Fail(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ScanError {
+    fn from(e: anyhow::Error) -> Self {
+        ScanError::Fail(e)
+    }
+}
+
+pub type ScanResult = Result<Outcome, ScanError>;
+
+/// Progress lines go to stderr so stdout stays machine-readable.
+async fn timed<F>(id: ScannerId, quiet: bool, fut: F) -> (ScannerRun, Vec<Finding>)
+where
+    F: Future<Output = ScanResult>,
+{
+    if !quiet {
+        eprintln!("[reddog] ▶ {}", id.name());
+    }
+    let start = Instant::now();
+    let result = fut.await;
+    let duration_ms = start.elapsed().as_millis();
+    let (engine, status, findings, artifacts) = match result {
+        Ok(o) => {
+            let status = if o.errors.is_empty() {
+                RunStatus::Completed
+            } else {
+                RunStatus::Partial { errors: o.errors }
+            };
+            let artifacts = o
+                .artifacts
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            (o.engine, status, o.findings, artifacts)
+        }
+        Err(ScanError::Skip(reason)) => (
+            "-".into(),
+            RunStatus::Skipped { reason },
+            Vec::new(),
+            Vec::new(),
+        ),
+        Err(ScanError::Fail(e)) => (
+            "-".into(),
+            RunStatus::Failed {
+                error: format!("{e:#}"),
+            },
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
+    if !quiet {
+        let state = match &status {
+            RunStatus::Completed => format!("{} findings", findings.len()),
+            RunStatus::Partial { errors } => {
+                format!("{} findings, {} errors", findings.len(), errors.len())
+            }
+            RunStatus::Skipped { reason } => format!("skipped: {reason}"),
+            RunStatus::Failed { error } => format!("FAILED: {error}"),
+        };
+        eprintln!(
+            "[reddog] ■ {} ({:.1}s) {state}",
+            id.name(),
+            duration_ms as f64 / 1000.0
+        );
+    }
+    (
+        ScannerRun {
+            scanner: id.name().into(),
+            engine,
+            status,
+            duration_ms,
+            findings: findings.len(),
+            artifacts,
+        },
+        findings,
+    )
+}
+
+pub async fn run_all(ctx: &ScanContext, quiet: bool) -> (Vec<ScannerRun>, Vec<Finding>) {
+    let on = |id: ScannerId| ctx.selected.contains(&id) && ctx.mode.includes(id.domain());
+
+    let code_phase = async {
+        let mut jobs: Vec<std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>>> = Vec::new();
+        if on(ScannerId::Secrets) {
+            jobs.push(Box::pin(timed(
+                ScannerId::Secrets,
+                quiet,
+                code::run_secrets(ctx),
+            )));
+        }
+        if on(ScannerId::GitHistory) {
+            jobs.push(Box::pin(timed(
+                ScannerId::GitHistory,
+                quiet,
+                code::run_git_history(ctx),
+            )));
+        }
+        if on(ScannerId::Sast) {
+            jobs.push(Box::pin(timed(ScannerId::Sast, quiet, code::run_sast(ctx))));
+        }
+        if on(ScannerId::Iac) {
+            jobs.push(Box::pin(timed(ScannerId::Iac, quiet, code::run_iac(ctx))));
+        }
+        if on(ScannerId::Deps) {
+            jobs.push(Box::pin(timed(ScannerId::Deps, quiet, code::run_deps(ctx))));
+        }
+        if on(ScannerId::License) {
+            jobs.push(Box::pin(timed(
+                ScannerId::License,
+                quiet,
+                code::run_license(ctx),
+            )));
+        }
+        if on(ScannerId::Semgrep) {
+            jobs.push(Box::pin(timed(
+                ScannerId::Semgrep,
+                quiet,
+                code::run_semgrep(ctx),
+            )));
+        }
+        if on(ScannerId::TrivyFs) {
+            jobs.push(Box::pin(timed(
+                ScannerId::TrivyFs,
+                quiet,
+                code::run_trivy_fs(ctx),
+            )));
+        }
+        if on(ScannerId::Gitleaks) {
+            jobs.push(Box::pin(timed(
+                ScannerId::Gitleaks,
+                quiet,
+                code::run_gitleaks(ctx),
+            )));
+        }
+        if on(ScannerId::TrivyImage) {
+            jobs.push(Box::pin(timed(
+                ScannerId::TrivyImage,
+                quiet,
+                code::run_trivy_image(ctx),
+            )));
+        }
+        if on(ScannerId::Sbom) {
+            jobs.push(Box::pin(timed(ScannerId::Sbom, quiet, code::run_sbom(ctx))));
+        }
+        futures::future::join_all(jobs).await
+    };
+
+    let host_phase = async {
+        let mut results = Vec::new();
+        let mut open = Vec::new();
+        let mut web = Vec::new();
+
+        let ports_job = async {
+            if on(ScannerId::Ports) {
+                Some(timed(ScannerId::Ports, quiet, host::run_ports(ctx, &mut open)).await)
+            } else {
+                None
+            }
+        };
+        let nmap_job = async {
+            if on(ScannerId::Nmap) {
+                Some(timed(ScannerId::Nmap, quiet, host::run_nmap(ctx)).await)
+            } else {
+                None
+            }
+        };
+        let ssh_job = async {
+            if on(ScannerId::SshAudit) {
+                Some(timed(ScannerId::SshAudit, quiet, host::run_ssh_audit(ctx)).await)
+            } else {
+                None
+            }
+        };
+        let (a, b, c) = tokio::join!(ports_job, nmap_job, ssh_job);
+        results.extend([a, b, c].into_iter().flatten());
+
+        let web_job = async {
+            if on(ScannerId::Web) {
+                Some(timed(ScannerId::Web, quiet, host::run_web(ctx, &open, &mut web)).await)
+            } else {
+                None
+            }
+        };
+        let tls_job = async {
+            if on(ScannerId::Tls) {
+                Some(timed(ScannerId::Tls, quiet, host::run_tls(ctx, &open)).await)
+            } else {
+                None
+            }
+        };
+        let (d, e) = tokio::join!(web_job, tls_job);
+        results.extend([d, e].into_iter().flatten());
+
+        if on(ScannerId::Nuclei) {
+            results.push(timed(ScannerId::Nuclei, quiet, host::run_nuclei(ctx, &web)).await);
+        }
+        results
+    };
+
+    let (code_results, host_results) = tokio::join!(code_phase, host_phase);
+    let mut runs = Vec::new();
+    let mut findings = Vec::new();
+    for (run, f) in code_results.into_iter().chain(host_results) {
+        runs.push(run);
+        findings.extend(f);
+    }
+    dedupe(&mut findings);
+    findings.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.location.to_string().cmp(&b.location.to_string()))
+    });
+    (runs, findings)
+}
+
+/// Several scanners can report the same issue at the same place (e.g. two
+/// paths to the same file); keep the first occurrence per fingerprint.
+fn dedupe(findings: &mut Vec<Finding>) {
+    let mut seen = std::collections::HashSet::new();
+    findings.retain(|f| seen.insert(f.fingerprint.clone()));
+}

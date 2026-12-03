@@ -1,0 +1,72 @@
+# reddog policy file. Copy to reddog.toml (auto-loaded) or pass --config.
+# CLI flags override values here.
+
+# host | code | all
+mode = "all"
+
+# Source directories (code / all)
+paths = ["."]
+
+# Network targets (host / all): IP, CIDR, hostname
+targets = ["192.168.10.20", "app.corp.local"]
+
+# Credentialed audit over SSH (key auth, BatchMode). [user@]host[:port] or ssh_config alias
+ssh = ["admin@192.168.10.20"]
+
+# Container images (code / all): CVEs, embedded secrets, licenses, SBOM
+container_images = ["registry.corp.local/team/api:1.4.2"]
+
+# top | all | "22,80,443,8000-8100"
+ports = "top"
+
+# CI gate: exit 2 when an active finding is at or above this severity
+fail_on = "high"
+
+# Scanners to never run here
+skip = ["nuclei"]
+
+# Semgrep rulesets (registry ids or local paths)
+semgrep_config = ["p/default", "p/owasp-top-ten"]
+
+# Third-party engines (semgrep, trivy-fs, trivy-image, gitleaks, nmap, nuclei)
+# are off by default; built-in scanners cover the same ground without running
+# third-party code or downloaded templates. Naming one in --only also enables it.
+external = false
+
+# Never call vulnerability-intelligence APIs (OSV, CISA KEV, FIRST EPSS).
+# Only advisory data is fetched, over certificate-validated HTTPS.
+offline = false
+
+# OSV API base; point at an internal mirror if outbound access is restricted.
+# osv_url = "https://osv-mirror.corp.local"
+
+# Guardrail for automation and AI agents: network targets outside these CIDRs
+# are refused. Also settable via REDDOG_ALLOWED_NETWORKS="10.0.0.0/8,192.168.0.0/16".
+allowed_networks = ["192.168.0.0/16"]
+
+# Open-source license compliance (built-in license scanner; Trivy when external).
+# SPDX ids, case-insensitive prefix match: "GPL-3.0" covers GPL-3.0-only / -or-later, not LGPL.
+[license]
+deny = ["AGPL-3.0", "GPL-3.0", "SSPL"]     # always reported as high
+allow = ["MIT", "Apache-2.0", "BSD", "ISC"] # never reported
+min_severity = "medium"                    # built-in: restricted (GPL/LGPL) and stricter
+
+# Pinned images for the opt-in external engines; point at an internal mirror if needed.
+[images]
+trivy = "aquasec/trivy:0.76.2"
+semgrep = "semgrep/semgrep:1.187.0"
+gitleaks = "zricethezav/gitleaks:v8.30.1"
+nmap = "instrumentisto/nmap:7.98"
+nuclei = "projectdiscovery/nuclei:v3.11.1"
+
+# Risk acceptance. Every suppression needs a reason; expired ones stop applying.
+# Match on any combination of fingerprint, rule_id and location prefix.
+[[suppress]]
+rule_id = "missing-csp"
+location = "intranet.corp.local"
+reason = "Legacy intranet app, CSP rollout tracked in SEC-1234"
+expires = "2027-03-31"
+
+[[suppress]]
+fingerprint = "0123456789abcdef0123456789abcdef"
+reason = "False positive: test certificate in fixtures"

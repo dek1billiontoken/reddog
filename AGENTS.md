@@ -1,0 +1,36 @@
+# reddog — agent notes
+
+Rust CLI + MCP server for vulnerability assessment (`host` / `code` / `all`). User docs: `README.md`.
+
+## Commands
+
+```bash
+cargo fmt && cargo clippy --all-targets && cargo test   # must stay warning-free
+cargo build --release                                   # target/release/reddog(.exe)
+```
+
+## Layout
+
+- `src/engine.rs` — the only entry point for scans (CLI and MCP both call `execute`). Validation, `--authorized`, `allowed_networks`, policy, gate live here. Do not bypass it.
+- `src/scanners/mod.rs` — registry (`ScannerId`) and orchestration. Host phase order: ports ∥ nmap ∥ ssh-audit → web ∥ tls → nuclei.
+- `src/scanners/{code,host}/` — one module per scanner. Built-in rules and external tool parsers are pure functions with tests; keep it that way when adding a scanner.
+- `src/scanners/code/inventory.rs` — lockfile parsers shared by `deps`, `license` and `sbom`.
+- `src/intel/` — strict HTTPS client (no reqwest), OSV client, CVSS v3 calculator, KEV/EPSS enrichment (applied in `engine::execute` after `run_all`).
+- `src/runner.rs` — native-or-Docker execution with timeout; Docker images are pinned in `config::Images`.
+- `src/scanners/host/audit.sh` — sent over SSH stdin. Must stay POSIX `sh`, read-only, LF line endings (`.gitattributes`).
+
+## Invariants
+
+- Fingerprints must not include line numbers or timestamps (baselines/suppressions depend on them).
+- Never emit full secret values; use `secrets::mask`.
+- Anything that becomes a process argument (targets, ssh destinations, ports) is validated first — no option injection.
+- stdout is reserved for `--json` output and MCP protocol; diagnostics go to stderr.
+- Verify crate/image versions before bumping (`cargo search`, Docker Hub tags API); never guess.
+- Supply chain: the default scan executes no third-party scanner code. Network access fetches data only (OSV, KEV, EPSS) over validated HTTPS; never download and run code or templates. New third-party engines must return true from `ScannerId::is_external` (opt-in via `--with-external`).
+- `--offline` must mean zero outbound requests.
+
+## Adding a scanner
+
+1. Add a variant to `ScannerId` (name, domain, description, external_tool, is_external).
+2. Implement `run_<name>(ctx) -> ScanResult` in the matching domain module; parse into `Finding` with a stable `rule_id`.
+3. Wire it into `run_all`, add a parser test, update README tables and the MCP enum (derived from `ScannerId::ALL`).

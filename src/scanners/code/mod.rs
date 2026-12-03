@@ -1,0 +1,451 @@
+pub mod deps;
+pub mod external;
+pub mod git_history;
+pub mod iac;
+pub mod inventory;
+pub mod license;
+pub mod sast;
+pub mod sbom;
+pub mod secrets;
+pub mod walk;
+
+use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use regex::Regex;
+
+use crate::model::Finding;
+use crate::runner::{self, Invocation, Tool};
+
+use super::{Outcome, SbomFormat, ScanContext, ScanError, ScanResult};
+use crate::intel::http::HttpClient;
+
+/// A scanner that had nothing to read must report "skipped", never a clean result.
+fn require_paths(ctx: &ScanContext) -> Result<(), ScanError> {
+    if ctx.paths.is_empty() {
+        Err(ScanError::Skip("no source paths given (--path)".into()))
+    } else {
+        Ok(())
+    }
+}
+
+type TreeScan = fn(&[PathBuf], bool) -> anyhow::Result<Vec<Finding>>;
+
+/// Runs a synchronous tree walker off the async runtime.
+async fn run_tree_scan(ctx: &ScanContext, scan: TreeScan) -> ScanResult {
+    require_paths(ctx)?;
+    let roots = ctx.paths.clone();
+    let include_ignored = ctx.include_ignored;
+    let findings = tokio::task::spawn_blocking(move || scan(&roots, include_ignored))
+        .await
+        .map_err(|e| ScanError::Fail(e.into()))??;
+    Ok(Outcome::new("builtin", findings))
+}
+
+pub async fn run_secrets(ctx: &ScanContext) -> ScanResult {
+    run_tree_scan(ctx, secrets::scan).await
+}
+
+pub async fn run_sast(ctx: &ScanContext) -> ScanResult {
+    run_tree_scan(ctx, sast::scan).await
+}
+
+pub async fn run_iac(ctx: &ScanContext) -> ScanResult {
+    run_tree_scan(ctx, iac::scan).await
+}
+
+pub async fn run_git_history(ctx: &ScanContext) -> ScanResult {
+    require_paths(ctx)?;
+    let repos: Vec<PathBuf> = ctx
+        .paths
+        .iter()
+        .filter(|p| p.join(".git").exists())
+        .cloned()
+        .collect();
+    if repos.is_empty() {
+        return Err(ScanError::Skip(
+            "no git repository at the given paths".into(),
+        ));
+    }
+    let (depth, timeout) = (ctx.git_depth, ctx.tool_timeout);
+    let results = tokio::task::spawn_blocking(move || {
+        repos
+            .iter()
+            .map(|r| {
+                (
+                    r.display().to_string(),
+                    git_history::scan_repo(r, depth, timeout),
+                )
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| ScanError::Fail(e.into()))?;
+    let mut outcome = Outcome::new("builtin", Vec::new());
+    for (repo, r) in results {
+        match r {
+            Ok(f) => outcome.findings.extend(f),
+            Err(e) => outcome.errors.push(format!("{repo}: {e:#}")),
+        }
+    }
+    if outcome.findings.is_empty() && !outcome.errors.is_empty() {
+        return Err(ScanError::Fail(anyhow::anyhow!(outcome.errors.join("; "))));
+    }
+    Ok(outcome)
+}
+
+async fn collect_inventory(
+    roots: Vec<PathBuf>,
+    include_ignored: bool,
+) -> Result<inventory::Inventory, ScanError> {
+    tokio::task::spawn_blocking(move || inventory::collect(&roots, include_ignored))
+        .await
+        .map_err(|e| ScanError::Fail(e.into()))
+}
+
+pub async fn run_deps(ctx: &ScanContext) -> ScanResult {
+    require_paths(ctx)?;
+    if ctx.offline {
+        return Err(ScanError::Skip(
+            "offline: OSV advisory lookup disabled".into(),
+        ));
+    }
+    let inv = collect_inventory(ctx.paths.clone(), ctx.include_ignored).await?;
+    if inv.lockfiles.is_empty() {
+        return Err(ScanError::Skip("no supported lockfile found".into()));
+    }
+    let http = HttpClient::new(Duration::from_secs(30))?;
+    let (findings, errors) = deps::scan(&http, &ctx.osv_url, &inv.packages).await?;
+    let mut outcome = Outcome::new(
+        format!("builtin+osv ({} packages)", inv.packages.len()),
+        findings,
+    );
+    outcome.errors = errors;
+    Ok(outcome)
+}
+
+pub async fn run_license(ctx: &ScanContext) -> ScanResult {
+    require_paths(ctx)?;
+    let inv = collect_inventory(ctx.paths.clone(), ctx.include_ignored).await?;
+    let roots = ctx.paths.clone();
+    let include_ignored = ctx.include_ignored;
+    let policy = ctx.license.clone();
+    let findings = tokio::task::spawn_blocking(move || {
+        license::scan(&roots, include_ignored, &inv.packages, &policy)
+    })
+    .await
+    .map_err(|e| ScanError::Fail(e.into()))??;
+    Ok(Outcome::new("builtin", findings))
+}
+
+pub async fn run_semgrep(ctx: &ScanContext) -> ScanResult {
+    require_paths(ctx)?;
+    let tool = Tool {
+        binary: "semgrep",
+        image: ctx.images.semgrep.clone(),
+        entrypoint: None,
+    };
+    let engine = runner::resolve(&tool, ctx.docker)
+        .await
+        .map_err(ScanError::Skip)?;
+    let label = engine.label();
+    let mut all = Vec::new();
+    for root in &ctx.paths {
+        let mut inv = Invocation::new(engine.clone());
+        let target = inv.map_path(root)?;
+        inv.args([
+            "scan",
+            "--json",
+            "--quiet",
+            "--metrics=off",
+            "--disable-version-check",
+        ]);
+        for c in &ctx.semgrep_config {
+            inv.arg("--config").arg(c);
+        }
+        inv.arg(&target);
+        // 0 = clean, 1 = findings reported.
+        let out = inv.run(ctx.tool_timeout, &[0, 1]).await?;
+        all.extend(external::parse_semgrep(&out.stdout, &target)?);
+    }
+    Ok(Outcome::new(label, all))
+}
+
+pub async fn run_trivy_fs(ctx: &ScanContext) -> ScanResult {
+    require_paths(ctx)?;
+    let tool = Tool {
+        binary: "trivy",
+        image: ctx.images.trivy.clone(),
+        entrypoint: None,
+    };
+    let engine = runner::resolve(&tool, ctx.docker)
+        .await
+        .map_err(ScanError::Skip)?;
+    let label = engine.label();
+    let mut all = Vec::new();
+    for root in &ctx.paths {
+        let mut inv = Invocation::new(engine.clone());
+        let target = inv.map_path(root)?;
+        inv.cache_volume("reddog-trivy-cache", "/root/.cache/trivy");
+        inv.args([
+            "fs",
+            "--scanners",
+            "vuln,misconfig,license",
+            "--format",
+            "json",
+            "--quiet",
+            "--exit-code",
+            "0",
+        ]);
+        inv.arg(&target);
+        let out = inv.run(ctx.tool_timeout, &[0]).await?;
+        all.extend(external::parse_trivy(
+            &out.stdout,
+            "trivy-fs",
+            "",
+            Some(&ctx.license),
+        )?);
+    }
+    Ok(Outcome::new(label, all))
+}
+
+fn trivy_engine(ctx: &ScanContext) -> Tool {
+    Tool {
+        binary: "trivy",
+        image: ctx.images.trivy.clone(),
+        entrypoint: None,
+    }
+}
+
+static IMAGE_REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._\-/:@]{0,254}$").expect("valid image ref regex")
+});
+
+/// Image references become trivy arguments; reject anything that could be
+/// read as an option or contains whitespace/shell syntax.
+pub fn validate_image_ref(raw: &str) -> anyhow::Result<()> {
+    if IMAGE_REF.is_match(raw) {
+        Ok(())
+    } else {
+        anyhow::bail!("invalid container image reference `{raw}`")
+    }
+}
+
+pub async fn run_trivy_image(ctx: &ScanContext) -> ScanResult {
+    if ctx.container_images.is_empty() {
+        return Err(ScanError::Skip(
+            "no container images given (--image)".into(),
+        ));
+    }
+    let engine = runner::resolve(&trivy_engine(ctx), ctx.docker)
+        .await
+        .map_err(ScanError::Skip)?;
+    let label = engine.label();
+    let mut outcome = Outcome::new(label, Vec::new());
+    for image in &ctx.container_images {
+        let mut inv = Invocation::new(engine.clone());
+        inv.cache_volume("reddog-trivy-cache", "/root/.cache/trivy");
+        inv.args([
+            "image",
+            "--scanners",
+            "vuln,secret,license",
+            "--format",
+            "json",
+            "--quiet",
+            "--exit-code",
+            "0",
+        ]);
+        inv.arg(image);
+        match inv.run(ctx.tool_timeout, &[0]).await {
+            Ok(out) => outcome.findings.extend(external::parse_trivy(
+                &out.stdout,
+                "trivy-image",
+                &format!("{image} "),
+                Some(&ctx.license),
+            )?),
+            Err(e) => outcome.errors.push(format!("{image}: {e:#}")),
+        }
+    }
+    if outcome.findings.is_empty() && outcome.errors.len() == ctx.container_images.len() {
+        return Err(ScanError::Fail(anyhow::anyhow!(outcome.errors.join("; "))));
+    }
+    Ok(outcome)
+}
+
+fn artifact_name(prefix: &str, raw: &str, ext: &str) -> String {
+    let safe: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("sbom-{prefix}-{}.{ext}", safe.trim_matches('_'))
+}
+
+pub async fn run_sbom(ctx: &ScanContext) -> ScanResult {
+    if ctx.paths.is_empty() && ctx.container_images.is_empty() {
+        return Err(ScanError::Skip("no paths or images to inventory".into()));
+    }
+    std::fs::create_dir_all(&ctx.artifact_dir).map_err(anyhow::Error::from)?;
+    let ext = ctx.sbom_format.extension();
+    let mut outcome = Outcome::new("builtin", Vec::new());
+
+    for (i, root) in ctx.paths.iter().enumerate() {
+        let inv = collect_inventory(vec![root.clone()], ctx.include_ignored).await?;
+        let dir_name = root
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "source".into());
+        let version = env!("CARGO_PKG_VERSION");
+        let doc = match ctx.sbom_format {
+            SbomFormat::Cyclonedx => sbom::cyclonedx(&inv.packages, &dir_name, version),
+            SbomFormat::SpdxJson => sbom::spdx(&inv.packages, &dir_name, version),
+        };
+        let path = ctx
+            .artifact_dir
+            .join(artifact_name("src", &format!("{i}-{dir_name}"), ext));
+        let bytes = serde_json::to_vec_pretty(&doc).map_err(anyhow::Error::from)?;
+        std::fs::write(&path, bytes).map_err(anyhow::Error::from)?;
+        if inv.lockfiles.is_empty() {
+            outcome.errors.push(format!(
+                "{}: no supported lockfile; SBOM is empty",
+                root.display()
+            ));
+        }
+        outcome.artifacts.push(path);
+    }
+
+    if !ctx.container_images.is_empty() {
+        if ctx.external {
+            image_sboms_with_trivy(ctx, &mut outcome).await;
+        } else {
+            outcome.errors.push(
+                "container image SBOMs need an image analyzer; rerun with --with-external".into(),
+            );
+        }
+    }
+    if outcome.artifacts.is_empty() {
+        return Err(ScanError::Skip(outcome.errors.join("; ")));
+    }
+    Ok(outcome)
+}
+
+/// Opt-in third-party path: Trivy is the only image analyzer reddog drives.
+async fn image_sboms_with_trivy(ctx: &ScanContext, outcome: &mut Outcome) {
+    let engine = match runner::resolve(&trivy_engine(ctx), ctx.docker).await {
+        Ok(e) => e,
+        Err(reason) => {
+            outcome.errors.push(format!("image SBOM: {reason}"));
+            return;
+        }
+    };
+    outcome.engine = format!("builtin+{}", engine.label());
+    let ext = ctx.sbom_format.extension();
+    for image in &ctx.container_images {
+        let mut inv = Invocation::new(engine.clone());
+        inv.cache_volume("reddog-trivy-cache", "/root/.cache/trivy");
+        inv.args([
+            "image",
+            "--format",
+            ctx.sbom_format.trivy_format(),
+            "--quiet",
+        ]);
+        inv.arg(image);
+        let file = artifact_name("image", image, ext);
+        match inv.run(ctx.tool_timeout, &[0]).await {
+            Ok(out) if out.stdout.trim_start().starts_with('{') => {
+                let path = ctx.artifact_dir.join(&file);
+                match std::fs::write(&path, out.stdout.as_bytes()) {
+                    Ok(()) => outcome.artifacts.push(path),
+                    Err(e) => outcome.errors.push(format!("{file}: {e}")),
+                }
+            }
+            Ok(_) => outcome
+                .errors
+                .push(format!("{file}: trivy produced no SBOM document")),
+            Err(e) => outcome.errors.push(format!("{file}: {e:#}")),
+        }
+    }
+}
+
+pub async fn run_gitleaks(ctx: &ScanContext) -> ScanResult {
+    require_paths(ctx)?;
+    let tool = Tool {
+        binary: "gitleaks",
+        image: ctx.images.gitleaks.clone(),
+        entrypoint: None,
+    };
+    let engine = runner::resolve(&tool, ctx.docker)
+        .await
+        .map_err(ScanError::Skip)?;
+    let label = engine.label();
+    let mut all: Vec<Finding> = Vec::new();
+    for root in &ctx.paths {
+        let root: PathBuf = root.clone();
+        let mut inv = Invocation::new(engine.clone());
+        let target = inv.map_path(&root)?;
+        // `git` mode also scans history; plain directories fall back to `dir`.
+        let sub = if external::is_git_repo(&root) {
+            "git"
+        } else {
+            "dir"
+        };
+        inv.args([
+            sub,
+            "--no-banner",
+            "--redact",
+            "--report-format",
+            "json",
+            "--report-path",
+            "-",
+        ]);
+        if inv.is_docker() && sub == "git" {
+            // Bind mounts are owned by another uid; git refuses "dubious ownership" otherwise.
+            inv.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "safe.directory")
+                .env("GIT_CONFIG_VALUE_0", "*");
+        }
+        inv.arg(&target);
+        // 0 = clean, 1 = leaks found.
+        let out = inv.run(ctx.tool_timeout, &[0, 1]).await?;
+        all.extend(external::parse_gitleaks(&out.stdout, &target)?);
+    }
+    Ok(Outcome::new(label, all))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_refs_are_validated() {
+        for ok in [
+            "nginx:1.27",
+            "registry.corp.local:5000/team/app@sha256:abc123",
+            "ghcr.io/org/app:v1.2.3",
+        ] {
+            assert!(validate_image_ref(ok).is_ok(), "{ok}");
+        }
+        for bad in ["--input=/etc/passwd", "app; rm", "a b", ""] {
+            assert!(validate_image_ref(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn artifact_names_are_filesystem_safe() {
+        assert_eq!(
+            artifact_name("image", "ghcr.io/org/app:v1@sha256:ab", "cdx.json"),
+            "sbom-image-ghcr.io_org_app_v1_sha256_ab.cdx.json"
+        );
+        assert_eq!(
+            artifact_name("src", "0-my repo", "spdx.json"),
+            "sbom-src-0-my_repo.spdx.json"
+        );
+    }
+}

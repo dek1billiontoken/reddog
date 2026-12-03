@@ -1,0 +1,521 @@
+//! Native dependency inventory from lockfiles. Lockfiles pin exact resolved
+//! versions, which is what vulnerability matching and SBOMs need; manifests
+//! with ranges (package.json, pom.xml without a lock) are intentionally
+//! ignored rather than guessed.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use serde_json::Value;
+
+use super::walk;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Package {
+    /// OSV ecosystem name (crates.io, npm, PyPI, Go, Packagist, RubyGems, Maven, NuGet).
+    pub ecosystem: &'static str,
+    pub name: String,
+    pub version: String,
+    /// Lockfile path relative to the scan root.
+    pub source: String,
+    /// License declared in the lockfile, when the format records it.
+    pub license: Option<String>,
+}
+
+impl Package {
+    /// Package URL (https://github.com/package-url/purl-spec).
+    pub fn purl(&self) -> String {
+        let (kind, ns_name) = match self.ecosystem {
+            "crates.io" => ("cargo", self.name.clone()),
+            "npm" => ("npm", self.name.replace('@', "%40")),
+            "PyPI" => ("pypi", self.name.to_ascii_lowercase().replace('_', "-")),
+            "Go" => ("golang", self.name.clone()),
+            "Packagist" => ("composer", self.name.clone()),
+            "RubyGems" => ("gem", self.name.clone()),
+            "Maven" => ("maven", self.name.replacen(':', "/", 1)),
+            "NuGet" => ("nuget", self.name.clone()),
+            other => (other, self.name.clone()),
+        };
+        format!("pkg:{kind}/{ns_name}@{}", self.version)
+    }
+}
+
+fn pkg(eco: &'static str, name: &str, version: &str, source: &str) -> Package {
+    Package {
+        ecosystem: eco,
+        name: name.trim().to_string(),
+        version: version.trim().to_string(),
+        source: source.to_string(),
+        license: None,
+    }
+}
+
+/// Lockfile parsers keyed by file name. Returns None for unsupported files.
+pub fn parse_lockfile(file_name: &str, source: &str, text: &str) -> Option<Vec<Package>> {
+    let lower = file_name.to_ascii_lowercase();
+    let parsed = match lower.as_str() {
+        "cargo.lock" => toml_packages(text, "crates.io", source, true),
+        "poetry.lock" | "uv.lock" => toml_packages(text, "PyPI", source, false),
+        "package-lock.json" | "npm-shrinkwrap.json" => npm_lock(text, source),
+        "yarn.lock" => yarn_lock(text, source),
+        "pnpm-lock.yaml" => pnpm_lock(text, source),
+        "pipfile.lock" => pipfile_lock(text, source),
+        "go.mod" => go_mod(text, source),
+        "composer.lock" => composer_lock(text, source),
+        "gemfile.lock" => gemfile_lock(text, source),
+        "gradle.lockfile" => gradle_lock(text, source),
+        "packages.lock.json" => nuget_lock(text, source),
+        n if n.starts_with("requirements") && n.ends_with(".txt") => requirements(text, source),
+        _ => return None,
+    };
+    Some(parsed)
+}
+
+fn toml_packages(text: &str, eco: &'static str, source: &str, cargo: bool) -> Vec<Package> {
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    doc.get("package")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let t = p.as_table()?;
+            // Cargo workspace members have no `source`; they are first-party code.
+            if cargo && !t.contains_key("source") {
+                return None;
+            }
+            if !cargo
+                && t.get("source")
+                    .and_then(|s| s.as_table())
+                    .is_some_and(|s| s.contains_key("editable") || s.contains_key("virtual"))
+            {
+                return None;
+            }
+            Some(pkg(
+                eco,
+                t.get("name")?.as_str()?,
+                t.get("version")?.as_str()?,
+                source,
+            ))
+        })
+        .collect()
+}
+
+fn npm_lock(text: &str, source: &str) -> Vec<Package> {
+    let Ok(doc) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(packages) = doc.get("packages").and_then(Value::as_object) {
+        // lockfileVersion 2/3: keys are install paths.
+        for (path, meta) in packages {
+            if path.is_empty() || meta.get("link").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let name = meta
+                .get("name")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| {
+                    path.rsplit_once("node_modules/")
+                        .map(|(_, n)| n.to_string())
+                });
+            let (Some(name), Some(version)) = (name, meta.get("version").and_then(Value::as_str))
+            else {
+                continue;
+            };
+            let mut p = pkg("npm", &name, version, source);
+            p.license = meta
+                .get("license")
+                .and_then(Value::as_str)
+                .map(String::from);
+            out.push(p);
+        }
+    } else if let Some(deps) = doc.get("dependencies").and_then(Value::as_object) {
+        // lockfileVersion 1: nested dependency tree.
+        fn walk_v1(deps: &serde_json::Map<String, Value>, source: &str, out: &mut Vec<Package>) {
+            for (name, meta) in deps {
+                if let Some(v) = meta.get("version").and_then(Value::as_str)
+                    && !v.starts_with("file:")
+                {
+                    out.push(pkg("npm", name, v, source));
+                }
+                if let Some(nested) = meta.get("dependencies").and_then(Value::as_object) {
+                    walk_v1(nested, source, out);
+                }
+            }
+        }
+        walk_v1(deps, source, &mut out);
+    }
+    out
+}
+
+/// `@scope/name@^1.0` / `name@npm:^1.0` → `@scope/name` / `name`.
+fn npm_spec_name(spec: &str) -> Option<&str> {
+    let spec = spec.trim().trim_matches('"');
+    let at = spec[1..].find('@')? + 1;
+    Some(&spec[..at])
+}
+
+fn yarn_lock(text: &str, source: &str) -> Vec<Package> {
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with(' ') && line.ends_with(':') {
+            let first = line.trim_end_matches(':').split(',').next().unwrap_or("");
+            current = npm_spec_name(first)
+                .filter(|n| !n.starts_with("__metadata"))
+                .map(String::from);
+            continue;
+        }
+        let t = line.trim();
+        // v1: `version "1.2.3"`; berry: `version: 1.2.3`
+        let version = t
+            .strip_prefix("version ")
+            .or_else(|| t.strip_prefix("version: "))
+            .map(|v| v.trim().trim_matches('"'));
+        if let (Some(name), Some(v)) = (current.take(), version) {
+            if !v.contains("0.0.0-use.local") {
+                out.push(pkg("npm", &name, v, source));
+            }
+        } else if version.is_none()
+            && let Some(name) = current.take()
+        {
+            current = Some(name);
+        }
+    }
+    out
+}
+
+fn pnpm_lock(text: &str, source: &str) -> Vec<Package> {
+    let mut out = Vec::new();
+    let mut in_packages = false;
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            in_packages = line.trim_end() == "packages:";
+            continue;
+        }
+        if !in_packages || !line.starts_with("  ") || line.starts_with("   ") {
+            continue;
+        }
+        let key = line.trim().trim_end_matches(':').trim_matches(['\'', '"']);
+        // v6: `/name@1.2.3` or `/@scope/name@1.2.3(peer@x)`; v9: `name@1.2.3`
+        let key = key.trim_start_matches('/');
+        let key = key.split('(').next().unwrap_or(key);
+        if let Some(name) = npm_spec_name(key) {
+            let version = &key[name.len() + 1..];
+            if !version.is_empty() {
+                out.push(pkg("npm", name, version, source));
+            }
+        }
+    }
+    out
+}
+
+fn requirements(text: &str, source: &str) -> Vec<Package> {
+    text.lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('-'))
+        .filter_map(|l| {
+            let l = l.split(';').next()?.trim();
+            let (name, version) = l.split_once("==")?;
+            let name = name.split('[').next()?.trim();
+            let version = version.split([',', ' ']).next()?.trim();
+            (!name.is_empty() && !version.is_empty()).then(|| pkg("PyPI", name, version, source))
+        })
+        .collect()
+}
+
+fn pipfile_lock(text: &str, source: &str) -> Vec<Package> {
+    let Ok(doc) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    ["default", "develop"]
+        .iter()
+        .filter_map(|k| doc.get(*k).and_then(Value::as_object))
+        .flatten()
+        .filter_map(|(name, meta)| {
+            let v = meta.get("version")?.as_str()?.trim_start_matches("==");
+            Some(pkg("PyPI", name, v, source))
+        })
+        .collect()
+}
+
+fn go_mod(text: &str, source: &str) -> Vec<Package> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for line in text.lines() {
+        let t = line.split("//").next().unwrap_or("").trim();
+        if t.starts_with("require (") {
+            in_block = true;
+            continue;
+        }
+        if in_block && t == ")" {
+            in_block = false;
+            continue;
+        }
+        let spec = if in_block {
+            t
+        } else if let Some(rest) = t.strip_prefix("require ") {
+            rest.trim()
+        } else {
+            continue;
+        };
+        let mut parts = spec.split_whitespace();
+        if let (Some(m), Some(v)) = (parts.next(), parts.next()) {
+            out.push(pkg("Go", m, v, source));
+        }
+    }
+    out
+}
+
+fn composer_lock(text: &str, source: &str) -> Vec<Package> {
+    let Ok(doc) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    ["packages", "packages-dev"]
+        .iter()
+        .filter_map(|k| doc.get(*k).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|p| {
+            let mut out = pkg(
+                "Packagist",
+                p.get("name")?.as_str()?,
+                p.get("version")?.as_str()?.trim_start_matches('v'),
+                source,
+            );
+            out.license = p
+                .get("license")
+                .and_then(Value::as_array)
+                .and_then(|l| l.first())
+                .and_then(Value::as_str)
+                .map(String::from);
+            Some(out)
+        })
+        .collect()
+}
+
+fn gemfile_lock(text: &str, source: &str) -> Vec<Package> {
+    let mut out = Vec::new();
+    let mut in_specs = false;
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            in_specs = false;
+            continue;
+        }
+        if line.trim() == "specs:" {
+            in_specs = true;
+            continue;
+        }
+        // Exactly four spaces: a resolved gem; deeper lines are its requirements.
+        if in_specs && line.starts_with("    ") && !line.starts_with("     ") {
+            let t = line.trim();
+            if let Some((name, rest)) = t.split_once(" (") {
+                let version = rest.trim_end_matches(')').split('-').next().unwrap_or("");
+                out.push(pkg("RubyGems", name, version, source));
+            }
+        }
+    }
+    out
+}
+
+fn gradle_lock(text: &str, source: &str) -> Vec<Package> {
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("empty="))
+        .filter_map(|l| {
+            let coords = l.split('=').next()?;
+            let mut parts = coords.split(':');
+            let (g, a, v) = (parts.next()?, parts.next()?, parts.next()?);
+            Some(pkg("Maven", &format!("{g}:{a}"), v, source))
+        })
+        .collect()
+}
+
+fn nuget_lock(text: &str, source: &str) -> Vec<Package> {
+    let Ok(doc) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    doc.get("dependencies")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|frameworks| frameworks.values())
+        .filter_map(Value::as_object)
+        .flatten()
+        .filter_map(|(name, meta)| {
+            if meta.get("type").and_then(Value::as_str) == Some("Project") {
+                return None;
+            }
+            Some(pkg("NuGet", name, meta.get("resolved")?.as_str()?, source))
+        })
+        .collect()
+}
+
+pub struct Inventory {
+    pub packages: Vec<Package>,
+    pub lockfiles: Vec<String>,
+}
+
+/// Collects packages from every supported lockfile under the roots,
+/// de-duplicated per (ecosystem, name, version, lockfile).
+pub fn collect(roots: &[PathBuf], include_ignored: bool) -> Inventory {
+    let mut set = BTreeSet::new();
+    let mut lockfiles = Vec::new();
+    for root in roots {
+        for path in walk::files(root, include_ignored) {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let rel = walk::display(root, &path);
+            let Some(text) = walk::read_text(&path) else {
+                continue;
+            };
+            if let Some(pkgs) = parse_lockfile(&name, &rel, &text) {
+                lockfiles.push(rel);
+                set.extend(pkgs.into_iter().filter(|p| !p.version.is_empty()));
+            }
+        }
+    }
+    Inventory {
+        packages: set.into_iter().collect(),
+        lockfiles,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(p: &[Package]) -> Vec<String> {
+        p.iter()
+            .map(|p| format!("{}@{}", p.name, p.version))
+            .collect()
+    }
+
+    #[test]
+    fn cargo_lock_skips_workspace_members() {
+        let t = r#"
+[[package]]
+name = "reddog"
+version = "0.1.0"
+
+[[package]]
+name = "serde"
+version = "1.0.229"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+        assert_eq!(
+            names(&parse_lockfile("Cargo.lock", "Cargo.lock", t).unwrap()),
+            vec!["serde@1.0.229"]
+        );
+    }
+
+    #[test]
+    fn npm_lock_v3_and_v1() {
+        let v3 = r#"{"lockfileVersion":3,"packages":{
+            "":{"name":"app","version":"1.0.0"},
+            "node_modules/lodash":{"version":"4.17.20","license":"MIT"},
+            "node_modules/a/node_modules/@scope/b":{"version":"2.0.0"},
+            "packages/local":{"link":true}}}"#;
+        // serde_json maps are key-ordered, so "node_modules/a/..." sorts first.
+        let p = parse_lockfile("package-lock.json", "x", v3).unwrap();
+        assert_eq!(names(&p), vec!["@scope/b@2.0.0", "lodash@4.17.20"]);
+        assert_eq!(p[1].license.as_deref(), Some("MIT"));
+        assert_eq!(p[0].purl(), "pkg:npm/%40scope/b@2.0.0");
+
+        let v1 = r#"{"lockfileVersion":1,"dependencies":{"a":{"version":"1.0.0",
+            "dependencies":{"b":{"version":"2.0.0"}}},"c":{"version":"file:../c"}}}"#;
+        assert_eq!(
+            names(&parse_lockfile("package-lock.json", "x", v1).unwrap()),
+            vec!["a@1.0.0", "b@2.0.0"]
+        );
+    }
+
+    #[test]
+    fn yarn_v1_and_berry() {
+        let v1 = "# yarn lockfile v1\n\n\"@babel/code-frame@^7.0.0\", \"@babel/code-frame@^7.10.4\":\n  version \"7.12.13\"\n  resolved \"https://x\"\n\nlodash@^4.17.0:\n  version \"4.17.21\"\n";
+        assert_eq!(
+            names(&parse_lockfile("yarn.lock", "x", v1).unwrap()),
+            vec!["@babel/code-frame@7.12.13", "lodash@4.17.21"]
+        );
+        let berry = "__metadata:\n  version: 6\n\n\"lodash@npm:^4.17.21\":\n  version: 4.17.21\n  resolution: \"lodash@npm:4.17.21\"\n\n\"app@workspace:.\":\n  version: 0.0.0-use.local\n";
+        assert_eq!(
+            names(&parse_lockfile("yarn.lock", "x", berry).unwrap()),
+            vec!["lodash@4.17.21"]
+        );
+    }
+
+    #[test]
+    fn pnpm_v6_and_v9() {
+        let t = "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: ^4\n\npackages:\n  /lodash@4.17.21:\n    resolution: {integrity: x}\n  '@scope/pkg@1.2.3(react@18.2.0)':\n    resolution: {integrity: y}\n  react@18.2.0:\n    resolution: {integrity: z}\n\nsnapshots:\n  lodash@4.17.21: {}\n";
+        assert_eq!(
+            names(&parse_lockfile("pnpm-lock.yaml", "x", t).unwrap()),
+            vec!["lodash@4.17.21", "@scope/pkg@1.2.3", "react@18.2.0"]
+        );
+    }
+
+    #[test]
+    fn python_formats() {
+        let req = "# deps\nDjango==3.2.0\nrequests[socks]==2.25.1 ; python_version > '3'\nflask>=2\n-r other.txt\n";
+        assert_eq!(
+            names(&parse_lockfile("requirements-dev.txt", "x", req).unwrap()),
+            vec!["Django@3.2.0", "requests@2.25.1"]
+        );
+        let poetry = "[[package]]\nname = \"django\"\nversion = \"3.2.0\"\n";
+        assert_eq!(
+            names(&parse_lockfile("poetry.lock", "x", poetry).unwrap()),
+            vec!["django@3.2.0"]
+        );
+        let pipfile = r#"{"default":{"django":{"version":"==3.2.0"}},"develop":{"pytest":{"version":"==7.0.0"}}}"#;
+        assert_eq!(
+            names(&parse_lockfile("Pipfile.lock", "x", pipfile).unwrap()),
+            vec!["django@3.2.0", "pytest@7.0.0"]
+        );
+    }
+
+    #[test]
+    fn go_composer_gem_gradle_nuget() {
+        let gomod = "module x\n\ngo 1.22\n\nrequire golang.org/x/net v0.17.0\n\nrequire (\n\tgithub.com/a/b v1.2.3 // indirect\n\tgithub.com/c/d v0.1.0\n)\n";
+        assert_eq!(
+            names(&parse_lockfile("go.mod", "x", gomod).unwrap()),
+            vec![
+                "golang.org/x/net@v0.17.0",
+                "github.com/a/b@v1.2.3",
+                "github.com/c/d@v0.1.0"
+            ]
+        );
+        let composer = r#"{"packages":[{"name":"monolog/monolog","version":"v2.9.1","license":["MIT"]}],"packages-dev":[]}"#;
+        let c = parse_lockfile("composer.lock", "x", composer).unwrap();
+        assert_eq!(names(&c), vec!["monolog/monolog@2.9.1"]);
+        assert_eq!(c[0].license.as_deref(), Some("MIT"));
+        let gem = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.0.4)\n      actionpack (= 7.0.4)\n    nokogiri (1.14.0-x86_64-linux)\n\nPLATFORMS\n  ruby\n";
+        assert_eq!(
+            names(&parse_lockfile("Gemfile.lock", "x", gem).unwrap()),
+            vec!["rails@7.0.4", "nokogiri@1.14.0"]
+        );
+        let gradle =
+            "# comment\norg.apache.logging.log4j:log4j-core:2.14.1=compileClasspath\nempty=\n";
+        let g = parse_lockfile("gradle.lockfile", "x", gradle).unwrap();
+        assert_eq!(
+            names(&g),
+            vec!["org.apache.logging.log4j:log4j-core@2.14.1"]
+        );
+        assert_eq!(
+            g[0].purl(),
+            "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+        );
+        let nuget = r#"{"version":1,"dependencies":{"net8.0":{"Newtonsoft.Json":{"type":"Direct","resolved":"12.0.1"},"MyLib":{"type":"Project"}}}}"#;
+        assert_eq!(
+            names(&parse_lockfile("packages.lock.json", "x", nuget).unwrap()),
+            vec!["Newtonsoft.Json@12.0.1"]
+        );
+    }
+
+    #[test]
+    fn unsupported_files_are_ignored() {
+        assert!(parse_lockfile("package.json", "x", "{}").is_none());
+    }
+}

@@ -1,0 +1,68 @@
+---
+name: reddog
+description: Run an enterprise vulnerability assessment with the reddog CLI against machines (host), source code (code) or both (all), then triage the JSON report. Use when asked to VA-scan a repo, server, IP range or web service, check for exposed secrets/CVEs/misconfigurations, or verify that a remediation fixed earlier findings.
+---
+
+# reddog — VA scanning from the shell
+
+`reddog` is a Rust CLI on PATH (`cargo install --path D:/PROMPT/PROJECT/reddog`).
+Progress goes to stderr; `--json` prints a compact summary on stdout. Never interactive when `--json` is set.
+
+## 1. Check what can run
+
+```bash
+reddog doctor --json
+```
+
+Default scanners are all built-in (secrets, git-history, sast, iac, deps, license, sbom, ports, web, tls, ssh-audit) and need nothing installed.
+Third-party engines (semgrep, trivy-fs, trivy-image, gitleaks, nmap, nuclei) are **opt-in** (`--with-external`) because running external scanner code is itself a supply-chain risk. Only add `--with-external` when the user asks for it or needs container-image CVEs.
+`deps` and KEV/EPSS enrichment fetch advisory data from OSV/CISA/FIRST over HTTPS; use `--offline` on air-gapped machines or when the user forbids outbound traffic.
+
+## 2. Pick the mode
+
+| User wants | Command |
+|---|---|
+| source code / repo | `reddog scan -m code -p <dir> --json -q` (secrets + history, SAST, IaC, dependency CVEs, licenses, SBOM) |
+| container image | `reddog scan -m code --image <registry/name:tag> --with-external --json -q` (needs Trivy/Docker) |
+| machines / IPs / URLs | `reddog scan -m host -t <ip|cidr|host> --authorized --json -q` |
+| credentialed Linux audit | add `--ssh user@host` (key auth only; `--ssh-trivy` for package CVEs) |
+| everything | `reddog scan -m all -p <dir> -t <host> --authorized --json -q` |
+
+Rules:
+- **Host scans: only pass `--authorized` when the user has confirmed they own or are permitted to test every target.** If unclear, ask first. Never widen scope (CIDR, extra hosts) beyond what the user named.
+- Prefer `--ports top` (default). Use `all` only when asked; it is slow and noisy.
+- Add `--fail-on high` when the result gates a decision; exit code 2 means the threshold was hit (not a tool error).
+- Add `--fail-on-kev` to block any finding whose CVE is in CISA KEV (actively exploited).
+- For DOPA/DOEB/AMR/TPA servers, scans from this workstation reach only what the network allows; report unreachable hosts instead of guessing.
+
+## 3. Triage
+
+The summary lists `reports` (JSON/SARIF/HTML paths), per-scanner `status`, and `top_findings`
+(sorted by severity, then `kev: true`, then `epss`). Fix KEV findings first — they are exploited in the wild.
+Dig in without re-scanning:
+
+```bash
+reddog findings --report <json> --min-severity high --json
+reddog findings --report <json> --scanner deps --grep CVE-2024 --json
+```
+
+Report skipped/failed scanners explicitly — a clean result from a scanner that did not run is not clean.
+Secrets are masked in reports; never try to recover or print the full value.
+
+## 4. Verify a fix
+
+Re-run the same scan, then:
+
+```bash
+reddog diff --base <old json> --head <new json>
+```
+
+`fixed` = resolved, `new` = regressions.
+
+## 5. Accept risk
+
+Add a `[[suppress]]` entry with `reason` and `expires` to `reddog.toml` (see `reddog.example.toml`) only when the user decides to accept a finding. Use `--baseline <old json>` to gate only on new findings.
+
+## Exit codes
+
+0 ok · 1 error · 2 `--fail-on` threshold reached · 3 scanner failed with `--strict`

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="th">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>reddog · ผลสแกน</title>
+<link rel="icon" href="../assets/reddog.png">
+<style>
+  :root { color-scheme: light; font-family: system-ui, sans-serif; color: #231b18; background: #f6efe1; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  header { background: #211a18; color: #fff5e7; border-bottom: 6px solid #c63a2b; }
+  .bar, main { max-width: 1080px; margin: auto; padding: 1rem clamp(1rem, 4vw, 3rem); }
+  .bar { display: flex; align-items: center; gap: .8rem; }
+  .bar img { width: 62px; height: 62px; object-fit: contain; }
+  .brand { font: 900 2.4rem/1 Georgia, serif; letter-spacing: -.06em; }
+  h1 { margin: 1.1rem 0 .4rem; font-size: clamp(1.8rem, 5vw, 3rem); }
+  h2 { margin-bottom: .5rem; }
+  p { line-height: 1.55; }
+  .muted { color: #5d4e47; }
+  .panel { background: #fffaf0; padding: clamp(1rem, 3vw, 1.5rem); border: 1px solid #bcae9b; border-radius: 12px; margin-block: 1rem; }
+  label { display: grid; gap: .4rem; font-weight: 650; min-width: 0; }
+  input, select { max-width: 100%; padding: .65rem; font: inherit; color: inherit; background: #fffdf8; border: 1px solid #8c7e71; border-radius: 6px; }
+  button, input::file-selector-button { font: inherit; font-weight: 650; background: #952d22; color: white; border: 0; padding: .55rem .85rem; border-radius: 4px; cursor: pointer; }
+  input::file-selector-button { margin-right: .65rem; }
+  button:disabled { background: #5d4e47; cursor: wait; }
+  :focus-visible { outline: 3px solid #982b22; outline-offset: 3px; }
+  .filters { display: grid; grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)); gap: .8rem; }
+  .counts { display: flex; flex-wrap: wrap; gap: .5rem; padding: 0; list-style: none; }
+  .badge { display: inline-block; font-size: .82rem; font-weight: 750; padding: .2rem .54rem; border-radius: 4px; background: #e8ded1; }
+  .critical { background: #81231d; color: white; }
+  .high { background: #f5d7cb; color: #79251b; }
+  .medium { background: #f7e4ba; color: #614100; }
+  .low { background: #e3e8d6; color: #3c4c25; }
+  details { border-top: 1px solid #d8cbbb; padding: .8rem 0; overflow-wrap: anywhere; }
+  summary { cursor: pointer; line-height: 1.65; font-weight: 650; }
+  summary .badge { margin-inline-end: .6rem; }
+  .detail-text { white-space: pre-wrap; }
+  code { overflow-wrap: anywhere; }
+  [data-error="true"] { color: #81231d; font-weight: 650; }
+  @media (max-width: 620px) { .filters { grid-template-columns: 1fr; } }
+</style>
+<header><div class="bar"><img src="../assets/reddog.png" alt=""><span class="brand">reddog</span></div></header>
+<main>
+  <h1>ผลสแกนช่องโหว่</h1>
+  <p class="muted">เปิดรายงาน JSON จาก reddog ไฟล์จะถูกอ่านในเบราว์เซอร์ของคุณ</p>
+  <section id="console" class="panel" hidden aria-labelledby="scan-heading">
+    <h2 id="scan-heading">สแกนซอร์สโค้ด</h2>
+    <p><code id="source-path"></code></p>
+    <button id="scan" type="button">เริ่มสแกน</button>
+    <p id="scan-status" role="status"></p>
+    <ul id="scan-output"></ul>
+  </section>
+  <section class="panel" aria-label="เปิดรายงาน">
+    <label>ไฟล์รายงาน <input id="file" type="file" accept=".json,application/json"></label>
+    <p id="message" role="status">เลือกไฟล์ <code>reddog-report.json</code> เพื่อดูผล</p>
+  </section>
+  <section id="report" hidden aria-label="รายงาน">
+    <div class="panel">
+      <h2>ภาพรวม</h2>
+      <p id="metadata" class="muted"></p>
+      <ul id="counts" class="counts"></ul>
+      <details><summary id="run-summary">สถานะเครื่องมือตรวจ</summary><ul id="runs"></ul></details>
+    </div>
+    <div class="panel">
+      <h2>รายการที่ตรวจพบ</h2>
+      <div class="filters">
+        <label>ค้นหา <input id="search" type="search" placeholder="ชื่อ, CVE, กฎ หรือไฟล์"></label>
+        <label>ความรุนแรง <select id="severity"><option value="">ทุกระดับ</option></select></label>
+        <label>สถานะ <select id="status">
+          <option value="">ทั้งหมด</option><option value="active">Active</option>
+          <option value="baseline">Baseline</option><option value="suppressed">Suppressed</option>
+        </select></label>
+      </div>
+      <p id="result" role="status" class="muted"></p>
+      <div id="findings"></div>
+    </div>
+  </section>
+</main>
+<script src="report.js" defer></script>
+</html>

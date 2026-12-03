@@ -1,0 +1,204 @@
+# reddog
+
+<img src="assets/reddog.png" width="180" alt="มาสคอต reddog หมาแดงยิ้มกวนสไตล์การ์ตูนย้อนยุค">
+
+[ดาวน์โหลดโลโก้ PNG พื้นหลังโปร่งใส](assets/reddog.png)
+
+เครื่องมือ Vulnerability Assessment ระดับองค์กร เขียนด้วย Rust — เลือกสแกนได้ 3 แบบ
+
+| mode | สแกนอะไร |
+|---|---|
+| `host` (เครื่อง) | TCP ports + บริการเสี่ยง, probe บริการที่ไม่มี auth (Redis/Docker API/Elasticsearch/…), TLS certificate + **SSLv3/TLS 1.0/1.1/cipher อ่อน** (raw handshake), HTTP security headers/cookies/CORS/ไฟล์อ่อนไหว, audit ภายในเครื่องผ่าน SSH |
+| `code` (source code / supply chain) | Secrets (working tree + **git history**), **SAST**, **IaC** (Dockerfile/compose/k8s), **CVE ของ dependency** (lockfile → OSV), **license compliance**, **SBOM** CycloneDX/SPDX, container image (`--image`, ต้อง `--with-external`) |
+| `all` | ทั้งสองอย่าง (รันพร้อมกัน) |
+
+ผลลัพธ์รวมเป็นโมเดลเดียว (severity, fingerprint คงที่, remediation, **KEV/EPSS**) แล้วออกเป็น **JSON / SARIF 2.1.0 / HTML** ในโฟลเดอร์ `reddog-reports/<scan-id>/`
+
+## ติดตั้ง
+
+```bash
+cargo install --path .        # ได้ไบนารี reddog ใน ~/.cargo/bin
+reddog doctor                 # ดูว่าแต่ละ scanner จะรันแบบไหน
+```
+
+## เปิดผลสแกนบนเว็บ
+
+### สแกนโค้ดจากหน้าเว็บ
+
+```bash
+reddog console --path . --authorized
+```
+
+เปิด URL ที่แสดงในเทอร์มินัล แล้วกดสแกน หน้าเว็บใช้ตัวสแกนโค้ดแบบออฟไลน์ของ reddog กับโฟลเดอร์ที่ระบุใน `--path` เมื่อสแกนเสร็จจะเปิดผลบนหน้าเว็บและบันทึกรายงานลง `reddog-reports/` สั่งหยุดเว็บด้วย Ctrl+C ในเทอร์มินัล
+
+### เปิดรายงานที่มีอยู่
+
+เปิด [web/index.html](web/index.html) ในเบราว์เซอร์ แล้วเลือกไฟล์ `reddog-report.json` จากโฟลเดอร์ผลสแกน หน้าเว็บอ่านไฟล์บนเครื่องและใช้ได้แบบออฟไลน์ ค้นหาด้วย CVE หรือชื่อไฟล์ กรองตามความรุนแรงและสถานะ แล้วกดที่รายการเพื่อดูรายละเอียดและวิธีแก้ไขได้
+
+```bash
+reddog scan -m code -p . --offline -f json
+```
+
+## Supply-chain: ไม่รันโค้ดของ scanner ภายนอกโดยค่าเริ่มต้น
+
+เครื่องมือสแกนเองก็เป็นเป้าโจมตีได้ (binary/image/template ถูกแก้ไขแล้วรันด้วยสิทธิ์ของเรา)
+reddog จึงทำ scanner หลักทั้งหมดเป็น **built-in Rust** และสิ่งที่ดึงจากภายนอกมีแค่ **ข้อมูล** — ไม่ดาวน์โหลดโค้ดหรือ template มารันเด็ดขาด
+
+| ดึงอะไร | จากไหน | ใช้ทำอะไร |
+|---|---|---|
+| advisory (JSON) | OSV.dev (`osv_url` ชี้ mirror ภายในได้) | จับคู่ CVE กับ package ใน lockfile |
+| KEV feed (JSON, cache 24 ชม.) | CISA | finding ที่ CVE ถูกโจมตีจริงจะขึ้น `[KEV]` และอย่างน้อย high |
+| EPSS (JSON) | FIRST | โอกาสถูกโจมตีใน 30 วัน ใช้จัดลำดับ |
+
+- HTTPS ตรวจ certificate เต็ม (webpki roots + `REDDOG_CA_BUNDLE` สำหรับ CA องค์กร), รองรับ `HTTPS_PROXY`/`NO_PROXY`
+- `--offline` / `offline = true` = ไม่ออกเน็ตเลย (`deps` จะ skip, ไม่มี KEV/EPSS)
+- Engine ภายนอก (Semgrep, Trivy, Gitleaks, nmap, Nuclei) **ปิดไว้** เปิดด้วย `--with-external` / `external = true`
+  หรือระบุชื่อใน `--only` — ใช้ไบนารีในเครื่องก่อน ไม่มีจึงใช้ Docker image ที่ pin เวอร์ชัน (`--cap-drop ALL`, read-only mount)
+
+| scanner | domain | engine | ค่าเริ่มต้น |
+|---|---|---|---|
+| secrets | code | built-in | ✅ |
+| git-history | code | built-in (เรียก `git log` แบบปิด pager/fsmonitor/external diff) | ✅ |
+| sast | code | built-in rule pack (JS/TS, Python, Go, Java, PHP, C#, Rust) | ✅ |
+| iac | code | built-in (Dockerfile, docker-compose, Kubernetes) | ✅ |
+| deps | code | built-in lockfile parser + OSV | ✅ (ต้องออกเน็ต) |
+| license | code | built-in (LICENSE/COPYING, SPDX header, license ใน lockfile) | ✅ |
+| sbom | code | built-in (CycloneDX 1.6 / SPDX 2.3 พร้อม purl) | ✅ |
+| ports, web, tls | host | built-in | ✅ |
+| ssh-audit | host | OpenSSH client (key auth) | ✅ |
+| semgrep | code | `semgrep` / `semgrep/semgrep:1.187.0` | opt-in |
+| trivy-fs, trivy-image | code | `trivy` / `aquasec/trivy:0.76.2` | opt-in |
+| gitleaks | code | `gitleaks` / `zricethezav/gitleaks:v8.30.1` | opt-in |
+| nmap | host | `nmap` / `instrumentisto/nmap:7.98` | opt-in |
+| nuclei | host | `nuclei` / `projectdiscovery/nuclei:v3.11.1` | opt-in |
+
+Lockfile ที่รองรับ: `Cargo.lock`, `package-lock.json`/`npm-shrinkwrap.json` (v1–v3), `yarn.lock` (v1/berry), `pnpm-lock.yaml`,
+`requirements*.txt` (`==`), `poetry.lock`, `Pipfile.lock`, `uv.lock`, `go.mod`, `composer.lock`, `Gemfile.lock`,
+`gradle.lockfile`, `packages.lock.json` (NuGet) — manifest ที่มีแต่ช่วงเวอร์ชัน (`package.json`, `pom.xml` ไม่มี lock) จะไม่เดา
+
+## ใช้งาน
+
+```bash
+# ไม่ใส่ --mode บน terminal จะมีเมนูให้เลือก เครื่อง / source code / ทั้งหมด
+reddog scan
+
+# Source code
+reddog scan -m code -p ./my-service --fail-on high
+
+# เครื่อง (ต้องยืนยันสิทธิ์ทดสอบด้วย --authorized)
+reddog scan -m host -t 192.168.10.20 -t 10.0.5.0/28 --authorized
+reddog scan -m host --ssh admin@192.168.10.20 --ssh-trivy --authorized   # credentialed audit
+
+# ห้ามปล่อย CVE ที่ถูกโจมตีจริง (CISA KEV) เข้า main
+reddog scan -m code -p . --fail-on-kev --fail-on critical
+
+# เครื่องที่ไม่มีเน็ต (ไม่เรียก OSV/KEV/EPSS)
+reddog scan -m code -p . --offline
+
+# Container image + SBOM แบบ SPDX (image ต้องใช้ Trivy จึงต้อง opt-in)
+reddog scan -m code --image registry.corp.local/team/api:1.4.2 --sbom-format spdx-json --with-external
+
+# ทั้งหมด
+reddog scan -m all -p . -t app.corp.local --authorized --ports top
+
+# ดู/กรองผลจากรายงานเดิมโดยไม่ต้องสแกนใหม่
+reddog findings --report reddog-reports/<id>/reddog-report.json --min-severity high
+reddog diff --base old/reddog-report.json --head new/reddog-report.json   # new / fixed
+```
+
+### Exit codes
+
+| code | ความหมาย |
+|---|---|
+| 0 | สำเร็จ |
+| 1 | error (input ผิด, config ผิด, …) |
+| 2 | มี finding ที่ active ≥ `--fail-on` หรืออยู่ใน CISA KEV (`--fail-on-kev`) |
+| 3 | มี scanner ล้มเหลว (เมื่อใช้ `--strict`) |
+
+## Policy (`reddog.toml`)
+
+ดู [`reddog.example.toml`](reddog.example.toml) — รองรับ
+- **suppression พร้อมเหตุผลและวันหมดอายุ** (match ด้วย fingerprint / rule_id / location prefix) — หมดอายุแล้วจะกลับมานับใหม่และเตือน
+- **baseline** (`--baseline report.json`) — finding เดิมไม่นับใน gate เห็นแค่ของใหม่
+- **`allowed_networks`** — guardrail จำกัดขอบเขต target (หรือ env `REDDOG_ALLOWED_NETWORKS`)
+- **license policy** (`[license]` deny / allow / min_severity) — ตรวจ GPL/AGPL/SSPL ตามนโยบายองค์กร
+- **image mirror** สำหรับ registry ภายใน
+
+## เทียบกับ Black Duck
+
+ข้อมูลฝั่ง Black Duck อ้างอิงจากความสามารถของผลิตภัณฑ์ที่เปิดเผยทั่วไป ควรตรวจกับเวอร์ชัน/สัญญาที่ใช้จริง
+
+| ความสามารถ | reddog | Black Duck | หมายเหตุ |
+|---|---|---|---|
+| CVE ของ dependency (lockfile) | ✅ `deps` built-in + OSV | ✅ | Black Duck มีฐาน BDSA ของตัวเอง; OSV รวม GHSA/PyPA/RustSec/Go/NVD alias |
+| ลำดับความสำคัญตามการโจมตีจริง | ✅ CISA KEV + EPSS ทุก finding ที่มี CVE, `--fail-on-kev` | ✅ | |
+| Container image (OS + app packages) | ⚠️ `trivy-image` (opt-in) | ✅ | ส่วนเดียวที่ยังพึ่ง engine ภายนอก |
+| License compliance + policy | ✅ `license` built-in + `[license]` | ✅ | Black Duck มี legal report และ obligation tracking ละเอียดกว่า |
+| SBOM CycloneDX / SPDX | ✅ `sbom` built-in (purl) | ✅ | |
+| Policy, ข้อยกเว้นมีวันหมดอายุ, baseline | ✅ `reddog.toml`, `--baseline` | ✅ | Black Duck มี approval workflow บน UI |
+| CI gate | ✅ exit code + SARIF | ✅ | |
+| SAST | ⚠️ `sast` rule pack แบบ regex (Semgrep opt-in) | ➕ Coverity (ขายแยก) | ยังไม่มี data-flow/taint analysis |
+| Secrets (รวม git history) | ✅ `secrets` + `git-history` built-in | ⚠️ จำกัด | |
+| IaC / Dockerfile / k8s | ✅ `iac` built-in | ⚠️ จำกัด | |
+| สแกนเครื่อง / network / TLS / web | ✅ host mode (รวม legacy TLS probe) | ❌ | นอกขอบเขต Black Duck |
+| AI agent (MCP) + guardrail | ✅ | ❌ | |
+| ไม่ต้องรันโค้ด scanner ของบุคคลที่สาม | ✅ ค่าเริ่มต้น | ❌ agent ของผู้ขาย | |
+| Snippet scanning (โค้ด copy-paste) | ❌ | ✅ | ต้องใช้ knowledge base ขนาดใหญ่ ไม่มีของ open source เทียบได้ |
+| Binary analysis (ไฟล์ไม่มี manifest) | ❌ (เฉพาะ image ผ่าน Trivy opt-in) | ✅ | |
+| Dashboard กลางหลายทีม / RBAC | ❌ ไฟล์รายงาน (ส่งต่อเข้า DefectDojo/GitHub ผ่าน SARIF ได้) | ✅ | |
+| ค่าใช้จ่าย | ฟรี | License เชิงพาณิชย์ | |
+
+## ใช้กับ AI agent / automation
+
+ออกแบบให้ agent เรียกผ่าน shell ได้โดยตรง:
+- `--json` พิมพ์สรุปแบบ machine-readable บน **stdout** (progress ไปที่ stderr), ไม่มี prompt เมื่อไม่ใช่ TTY
+- `reddog findings --json`, `reddog diff`, `reddog doctor --json`, `reddog scanners --json`
+- exit code คงที่สำหรับตัดสินใจต่อ
+
+หรือรันเป็น **MCP server** (stdio):
+
+```bash
+reddog mcp
+```
+
+Tools: `reddog_scan`, `reddog_findings`, `reddog_diff`, `reddog_doctor`
+ลงทะเบียนใน Claude Code: `claude mcp add reddog -- reddog mcp`
+
+ข้อจำกัดด้านความปลอดภัยที่บังคับในโค้ด (ไม่ได้พึ่งคำสั่งใน prompt):
+- host scan ต้องมี `authorized: true` ทุกครั้ง
+- target ถูก validate (IP/CIDR/hostname เท่านั้น — กัน option injection เข้า nmap/ssh) และจำกัดจำนวน host (`--max-hosts`)
+- `allowed_networks` จำกัดขอบเขตเมื่อให้ agent รันเอง
+- ไม่มี tool "รันคำสั่ง shell อิสระ" ใน MCP; arguments ที่ไม่รู้จักถูกปฏิเสธ
+- secret ในรายงานถูก mask เสมอ (`AKIA…[20 chars]`), gitleaks รันด้วย `--redact`
+- container รันด้วย `--cap-drop ALL --security-opt no-new-privileges` และ mount source แบบ read-only
+
+## CI ตัวอย่าง (GitHub Actions)
+
+```yaml
+- run: cargo install --git <repo-url> reddog
+- run: reddog scan -m code -p . --fail-on high --fail-on-kev -f sarif,html -o out
+- uses: github/codeql-action/upload-sarif@<commit-sha>   # pin actions to a commit SHA
+  if: always()
+  with: { sarif_file: out }
+```
+
+## ข้อจำกัด
+
+- `sast` เป็น rule แบบบรรทัด (regex) — จับรูปแบบอันตรายที่เห็นชัด ไม่ตาม data-flow; ข้ามบรรทัดด้วย comment `reddog:ignore`
+- `deps` อ่านเฉพาะ lockfile; ถ้าโปรเจกต์ไม่มี lockfile จะ skip (ไม่เดาเวอร์ชันจาก range)
+- `license` ตรวจจาก LICENSE/SPDX header/lockfile เท่านั้น — package ที่ lockfile ไม่บอก license (เช่น PyPI, Cargo) ยังไม่ได้ lookup ออนไลน์
+- legacy TLS probe ส่ง ClientHello ดิบแล้วอ่าน ServerHello แรก — ยืนยันว่าเซิร์ฟเวอร์ "ยอม" protocol/cipher แต่ไม่ได้ทำ handshake จนจบ
+- CVE จาก nmap/vulners (opt-in) เป็นการจับคู่จากเวอร์ชัน (อาจ false positive ถ้า distro backport patch)
+- `ssh-audit` รองรับเฉพาะ Linux/POSIX; การตรวจที่ต้องใช้สิทธิ์ root จะข้ามถ้าไม่มี passwordless sudo
+- ยังไม่มี UDP scan (ทั้ง built-in และ nmap ใช้ TCP connect `-sT`)
+
+## พัฒนา
+
+```bash
+cargo fmt && cargo clippy --all-targets && cargo test
+```
+
+โครงสร้าง: `src/scanners/{code,host}` (scanner แต่ละตัวมี parser/rule เป็น pure function + test),
+`src/intel/` (HTTPS client, OSV, CVSS v3 calculator, KEV/EPSS — ดึงข้อมูลเท่านั้น),
+`src/engine.rs` (validation/guardrail/enrichment/gate ใช้ร่วมกันระหว่าง CLI และ MCP), `src/report/` (JSON/SARIF/HTML),
+`src/runner.rs` (รัน engine ภายนอกแบบ native หรือ Docker พร้อม timeout)
