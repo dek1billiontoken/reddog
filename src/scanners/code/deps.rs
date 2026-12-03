@@ -2,12 +2,14 @@
 //! OSV.dev advisories. Only advisory *data* is fetched; nothing is executed.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::Result;
 
 use super::inventory::Package;
 use crate::intel::cvss;
 use crate::intel::http::HttpClient;
+use crate::intel::offline_osv::OfflineOsvDb;
 use crate::intel::osv::{OsvClient, Query, Vuln};
 use crate::model::{Category, Finding, Location, Severity};
 
@@ -155,6 +157,22 @@ pub async fn scan(
     Ok((build_findings(packages, &ids, &vulns), errors))
 }
 
+/// Matches packages against a local offline OSV database in `intel_dir`.
+/// Returns `Ok(None)` when no offline OSV data exists in `intel_dir`.
+pub fn scan_offline(
+    intel_dir: &Path,
+    packages: &[Package],
+) -> Result<Option<(Vec<Finding>, Vec<String>)>> {
+    let Some((db, warnings)) = OfflineOsvDb::load(intel_dir)? else {
+        return Ok(None);
+    };
+    if packages.is_empty() {
+        return Ok(Some((Vec::new(), warnings)));
+    }
+    let ids = db.match_packages(packages);
+    Ok(Some((build_findings(packages, &ids, &db.vulns), warnings)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +228,32 @@ mod tests {
         assert_eq!(f[0].cve, vec!["CVE-2021-1"]);
         assert!(f[0].remediation.as_deref().unwrap().contains("3.2.5"));
         assert!(f[2].description.contains("no severity rating"));
+    }
+
+    #[test]
+    fn offline_scan_reads_local_osv_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkgs = vec![Package {
+            ecosystem: "npm",
+            name: "lodash".into(),
+            version: "4.17.20".into(),
+            source: "package-lock.json".into(),
+            license: None,
+        }];
+        assert!(scan_offline(dir.path(), &pkgs).unwrap().is_none());
+
+        let osv_dir = dir.path().join("osv");
+        std::fs::create_dir_all(&osv_dir).unwrap();
+        std::fs::write(
+            osv_dir.join("advisories.jsonl"),
+            r#"{"id":"GHSA-35jh-r3h4-6jhm","summary":"Command Injection in lodash","aliases":["CVE-2021-23337"],"severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H"}],"affected":[{"package":{"name":"lodash","ecosystem":"npm"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"4.17.21"}]}]}]}"#,
+        )
+        .unwrap();
+
+        let (findings, warnings) = scan_offline(dir.path(), &pkgs).unwrap().unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "GHSA-35jh-r3h4-6jhm");
+        assert_eq!(findings[0].cve, vec!["CVE-2021-23337"]);
     }
 }

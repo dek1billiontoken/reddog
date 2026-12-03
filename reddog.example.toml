@@ -33,12 +33,22 @@ semgrep_config = ["p/default", "p/owasp-top-ten"]
 # third-party code or downloaded templates. Naming one in --only also enables it.
 external = false
 
-# Never call vulnerability-intelligence APIs (OSV, CISA KEV, FIRST EPSS).
-# Only advisory data is fetched, over certificate-validated HTTPS.
+# Never make outbound requests to vulnerability-intelligence APIs (OSV, CISA KEV, FIRST EPSS).
+# When offline = true, reddog still reads local caches/bundles from intel_dir if present.
 offline = false
 
-# OSV API base; point at an internal mirror if outbound access is restricted.
+# Local directory holding offline vulnerability intelligence (kev.json, epss.json/csv, osv/).
+# Also settable via --intel-dir or REDDOG_INTEL_DIR.
+# intel_dir = "/opt/reddog-intel"
+
+# Internal HTTPS mirrors if direct outbound access is restricted.
 # osv_url = "https://osv-mirror.corp.local"
+# kev_url = "https://intel.corp.local/cisa/known_exploited_vulnerabilities.json"
+# epss_url = "https://intel.corp.local/first/epss"
+
+# Local caches/templates for opt-in external engines in offline environments.
+# trivy_cache_dir = "/opt/trivy-cache"
+# nuclei_templates = "/opt/nuclei-templates"
 
 # Guardrail for automation and AI agents: network targets outside these CIDRs
 # are refused. Also settable via REDDOG_ALLOWED_NETWORKS="10.0.0.0/8,192.168.0.0/16".

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::http::HttpClient;
@@ -20,7 +20,7 @@ pub struct Query<'a> {
     pub version: &'a str,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Vuln {
     pub id: String,
     #[serde(default)]
@@ -39,24 +39,26 @@ pub struct Vuln {
     pub database_specific: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SeverityEntry {
     #[serde(rename = "type")]
     pub kind: String,
     pub score: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Affected {
     #[serde(default)]
     pub package: Option<AffectedPackage>,
     #[serde(default)]
     pub ranges: Vec<Range>,
     #[serde(default)]
+    pub versions: Vec<String>,
+    #[serde(default)]
     pub database_specific: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AffectedPackage {
     #[serde(default)]
     pub name: String,
@@ -64,13 +66,15 @@ pub struct AffectedPackage {
     pub ecosystem: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Range {
+    #[serde(rename = "type", default)]
+    pub kind: String,
     #[serde(default)]
     pub events: Vec<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Reference {
     #[serde(default)]
     pub url: String,

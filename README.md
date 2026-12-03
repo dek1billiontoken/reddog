@@ -50,8 +50,10 @@ reddog จึงทำ scanner หลักทั้งหมดเป็น **b
 | KEV feed (JSON, cache 24 ชม.) | CISA | finding ที่ CVE ถูกโจมตีจริงจะขึ้น `[KEV]` และอย่างน้อย high |
 | EPSS (JSON) | FIRST | โอกาสถูกโจมตีใน 30 วัน ใช้จัดลำดับ |
 
-- HTTPS ตรวจ certificate เต็ม (webpki roots + `REDDOG_CA_BUNDLE` สำหรับ CA องค์กร), รองรับ `HTTPS_PROXY`/`NO_PROXY`
-- `--offline` / `offline = true` = ไม่ออกเน็ตเลย (`deps` จะ skip, ไม่มี KEV/EPSS)
+- HTTPS ตรวจ certificate เต็ม (webpki roots + `REDDOG_CA_BUNDLE` สำหรับ CA องค์กร), รองรับ `HTTPS_PROXY`/`NO_PROXY` และตั้ง mirror ภายในได้ครบทั้ง `osv_url`, `kev_url`, `epss_url`
+- `--offline` / `offline = true` = ไม่ออกเน็ตเลย:
+  - อ่านฐานข้อมูลท้องถิ่นจาก `--intel-dir` / `intel_dir` / `REDDOG_INTEL_DIR` (`kev.json`, `epss.json`/`epss.csv`, `osv/`) โดยอัตโนมัติ (ถ้าไม่มี local OSV DB ตัว `deps` จึงจะ skip)
+  - Engine ภายนอกจะถูกบังคับโหมดออฟไลน์อัตโนมัติ (`trivy` ส่ง `--offline-scan --skip-db-update --skip-java-db-update`, `nuclei` ส่ง `-no-interactsh`, `nmap` ตัด `vulners`, `semgrep` รับเฉพาะ rule path บนเครื่อง)
 - Engine ภายนอก (Semgrep, Trivy, Gitleaks, nmap, Nuclei) **ปิดไว้** เปิดด้วย `--with-external` / `external = true`
   หรือระบุชื่อใน `--only` — ใช้ไบนารีในเครื่องก่อน ไม่มีจึงใช้ Docker image ที่ pin เวอร์ชัน (`--cap-drop ALL`, read-only mount)
 
@@ -92,8 +94,14 @@ reddog scan -m host --ssh admin@192.168.10.20 --ssh-trivy --authorized   # crede
 # ห้ามปล่อย CVE ที่ถูกโจมตีจริง (CISA KEV) เข้า main
 reddog scan -m code -p . --fail-on-kev --fail-on critical
 
-# เครื่องที่ไม่มีเน็ต (ไม่เรียก OSV/KEV/EPSS)
+# เครื่องที่ไม่มีเน็ต — รันแบบออฟไลน์ล้วน หรืออ่าน bundle จาก --intel-dir
 reddog scan -m code -p . --offline
+reddog scan -m code -p . --offline --intel-dir ./offline-intel
+
+# เตรียม Offline Intel Bundle จากเครื่องที่มีเน็ต (ดึง KEV + EPSS + OSV จาก lockfile/SBOM)
+reddog intel sync --path . --out ./offline-intel
+reddog intel sync --sbom reddog-reports/<id>/sbom-src-app.cdx.json --out ./offline-intel
+reddog intel status --intel-dir ./offline-intel
 
 # Container image + SBOM แบบ SPDX (image ต้องใช้ Trivy จึงต้อง opt-in)
 reddog scan -m code --image registry.corp.local/team/api:1.4.2 --sbom-format spdx-json --with-external
@@ -141,7 +149,7 @@ reddog diff --base old/reddog-report.json --head new/reddog-report.json   # new 
 | Secrets (รวม git history) | ✅ `secrets` + `git-history` built-in | ⚠️ จำกัด | |
 | IaC / Dockerfile / k8s | ✅ `iac` built-in | ⚠️ จำกัด | |
 | สแกนเครื่อง / network / TLS / web | ✅ host mode (รวม legacy TLS probe) | ❌ | นอกขอบเขต Black Duck |
-| AI agent (MCP) + guardrail | ✅ | ❌ | |
+| AI agent (`--json` CLI) + guardrail | ✅ | ❌ | |
 | ไม่ต้องรันโค้ด scanner ของบุคคลที่สาม | ✅ ค่าเริ่มต้น | ❌ agent ของผู้ขาย | |
 | Snippet scanning (โค้ด copy-paste) | ❌ | ✅ | ต้องใช้ knowledge base ขนาดใหญ่ ไม่มีของ open source เทียบได้ |
 | Binary analysis (ไฟล์ไม่มี manifest) | ❌ (เฉพาะ image ผ่าน Trivy opt-in) | ✅ | |
@@ -155,20 +163,10 @@ reddog diff --base old/reddog-report.json --head new/reddog-report.json   # new 
 - `reddog findings --json`, `reddog diff`, `reddog doctor --json`, `reddog scanners --json`
 - exit code คงที่สำหรับตัดสินใจต่อ
 
-หรือรันเป็น **MCP server** (stdio):
-
-```bash
-reddog mcp
-```
-
-Tools: `reddog_scan`, `reddog_findings`, `reddog_diff`, `reddog_doctor`
-ลงทะเบียนใน Claude Code: `claude mcp add reddog -- reddog mcp`
-
 ข้อจำกัดด้านความปลอดภัยที่บังคับในโค้ด (ไม่ได้พึ่งคำสั่งใน prompt):
 - host scan ต้องมี `authorized: true` ทุกครั้ง
 - target ถูก validate (IP/CIDR/hostname เท่านั้น — กัน option injection เข้า nmap/ssh) และจำกัดจำนวน host (`--max-hosts`)
 - `allowed_networks` จำกัดขอบเขตเมื่อให้ agent รันเอง
-- ไม่มี tool "รันคำสั่ง shell อิสระ" ใน MCP; arguments ที่ไม่รู้จักถูกปฏิเสธ
 - secret ในรายงานถูก mask เสมอ (`AKIA…[20 chars]`), gitleaks รันด้วย `--redact`
 - container รันด้วย `--cap-drop ALL --security-opt no-new-privileges` และ mount source แบบ read-only
 
@@ -200,5 +198,5 @@ cargo fmt && cargo clippy --all-targets && cargo test
 
 โครงสร้าง: `src/scanners/{code,host}` (scanner แต่ละตัวมี parser/rule เป็น pure function + test),
 `src/intel/` (HTTPS client, OSV, CVSS v3 calculator, KEV/EPSS — ดึงข้อมูลเท่านั้น),
-`src/engine.rs` (validation/guardrail/enrichment/gate ใช้ร่วมกันระหว่าง CLI และ MCP), `src/report/` (JSON/SARIF/HTML),
+`src/engine.rs` (validation/guardrail/enrichment/gate), `src/report/` (JSON/SARIF/HTML),
 `src/runner.rs` (รัน engine ภายนอกแบบ native หรือ Docker พร้อม timeout)

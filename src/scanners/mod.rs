@@ -224,6 +224,12 @@ pub struct ScanContext {
     pub offline: bool,
     /// OSV API base, overridable for an internal mirror.
     pub osv_url: String,
+    /// Local directory holding offline intel files (kev.json, epss.csv/json, osv/).
+    pub intel_dir: PathBuf,
+    /// Optional pre-synced Trivy cache directory for offline external scans.
+    pub trivy_cache_dir: Option<PathBuf>,
+    /// Optional local Nuclei templates directory or file.
+    pub nuclei_templates: Option<PathBuf>,
     /// Third-party engines allowed (also gates Trivy SBOMs for images).
     pub external: bool,
     /// Commits to inspect in git-history.
@@ -271,6 +277,7 @@ impl Outcome {
     }
 }
 
+#[derive(Debug)]
 pub enum ScanError {
     Skip(String),
     Fail(anyhow::Error),

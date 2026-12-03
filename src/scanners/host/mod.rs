@@ -70,6 +70,21 @@ fn nmap_port_arg(spec: &str) -> String {
     }
 }
 
+pub fn filter_offline_nmap_scripts(spec: &str, offline: bool) -> String {
+    if !offline {
+        return spec.to_string();
+    }
+    spec.split(',')
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("vulners")
+                && !s.to_ascii_lowercase().starts_with("vulners.")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 pub async fn run_nmap(ctx: &ScanContext) -> ScanResult {
     if ctx.targets.is_empty() {
         return Err(ScanError::Skip(
@@ -89,7 +104,10 @@ pub async fn run_nmap(ctx: &ScanContext) -> ScanResult {
     // -sT: connect scan works unprivileged and inside a capability-dropped container.
     inv.args(["-sT", "-sV", "-Pn", "-T4", "--open", "-oX", "-"]);
     inv.arg("-p").arg(nmap_port_arg(&ctx.port_spec));
-    inv.arg("--script").arg(&ctx.nmap_scripts);
+    let scripts = filter_offline_nmap_scripts(&ctx.nmap_scripts, ctx.offline);
+    if !scripts.is_empty() {
+        inv.arg("--script").arg(scripts);
+    }
     inv.args(ctx.targets.iter().map(|t| t.name.clone()));
     let out = inv.run(ctx.tool_timeout, &[0]).await?;
     Ok(Outcome::new(label, nmap::parse_xml(&out.stdout)?))
@@ -129,6 +147,13 @@ pub async fn run_nuclei(ctx: &ScanContext, web: &[WebService]) -> ScanResult {
         "-timeout",
         "10",
     ]);
+    if ctx.offline {
+        inv.arg("-no-interactsh");
+    }
+    if let Some(templates) = &ctx.nuclei_templates {
+        let mapped = inv.map_path(templates)?;
+        inv.arg("-t").arg(mapped);
+    }
     inv.stdin(inputs.join("\n") + "\n");
     let out = inv.run(ctx.tool_timeout, &[0]).await?;
     Ok(Outcome::new(label, nuclei::parse_jsonl(&out.stdout)?))
@@ -198,5 +223,18 @@ mod tests {
         assert_eq!(nmap_port_arg("all"), "1-65535");
         assert_eq!(nmap_port_arg("22, 80-90"), "22,80-90");
         assert!(nmap_port_arg("top").starts_with("21,22,"));
+    }
+
+    #[test]
+    fn offline_strips_vulners_nmap_script() {
+        assert_eq!(
+            filter_offline_nmap_scripts("vulners,ssl-enum-ciphers", false),
+            "vulners,ssl-enum-ciphers"
+        );
+        assert_eq!(
+            filter_offline_nmap_scripts("vulners,ssl-enum-ciphers", true),
+            "ssl-enum-ciphers"
+        );
+        assert_eq!(filter_offline_nmap_scripts("vulners", true), "");
     }
 }

@@ -2,7 +2,6 @@ mod config;
 mod console;
 mod engine;
 mod intel;
-mod mcp;
 mod model;
 mod report;
 mod runner;
@@ -60,8 +59,55 @@ enum Command {
         #[arg(long)]
         head: PathBuf,
     },
-    /// Run as an MCP server on stdio so AI agents can call reddog as tools.
-    Mcp,
+    /// Manage offline vulnerability intelligence (sync KEV/EPSS/OSV or inspect status).
+    Intel {
+        #[command(subcommand)]
+        action: IntelCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum IntelCommand {
+    /// Download KEV, EPSS, and OSV advisories into a local offline bundle.
+    Sync(IntelSyncArgs),
+    /// Show the status of local offline vulnerability intelligence.
+    Status {
+        /// Directory holding offline intelligence files (defaults to config/env/cache).
+        #[arg(long)]
+        intel_dir: Option<PathBuf>,
+        /// Policy file (default: ./reddog.toml when present).
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+struct IntelSyncArgs {
+    /// Destination directory for the offline intel bundle (defaults to config/env/cache).
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    /// Source directory whose lockfiles should be synced with OSV (repeatable).
+    #[arg(short, long = "path")]
+    paths: Vec<PathBuf>,
+    /// CycloneDX or SPDX JSON SBOM file whose PURLs should be synced with OSV (repeatable).
+    #[arg(long = "sbom")]
+    sboms: Vec<PathBuf>,
+    /// Saved reddog JSON report whose CVEs should be synced with EPSS (repeatable).
+    #[arg(long = "report")]
+    reports: Vec<PathBuf>,
+    /// Policy file (default: ./reddog.toml when present).
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+    #[arg(long)]
+    skip_kev: bool,
+    #[arg(long)]
+    skip_epss: bool,
+    #[arg(long)]
+    skip_osv: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -121,9 +167,12 @@ struct ScanArgs {
     /// Exit with code 3 when any scanner fails.
     #[arg(long)]
     strict: bool,
-    /// No network lookups (OSV advisories, KEV, EPSS); deps is skipped.
+    /// No outbound network lookups; read local intel_dir cache if available.
     #[arg(long)]
     offline: bool,
+    /// Directory containing offline vulnerability intelligence (kev.json, epss.*, osv/).
+    #[arg(long)]
+    intel_dir: Option<PathBuf>,
     /// Also run third-party engines (semgrep, trivy-*, gitleaks, nmap, nuclei).
     #[arg(long)]
     with_external: bool,
@@ -269,8 +318,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&engine::diff(&b, &h))?);
             Ok(ExitCode::Ok)
         }
-        Command::Mcp => {
-            mcp::serve().await?;
+        Command::Intel { action } => {
+            run_intel(action).await?;
             Ok(ExitCode::Ok)
         }
     }
@@ -282,6 +331,86 @@ fn load_config(explicit: Option<&Path>) -> Result<Config> {
         None if Path::new("reddog.toml").is_file() => config::load(Path::new("reddog.toml")),
         None => Ok(Config::default()),
     }
+}
+
+async fn run_intel(action: IntelCommand) -> Result<()> {
+    match action {
+        IntelCommand::Sync(a) => {
+            let cfg = load_config(a.config.as_deref())?;
+            let out_dir = intel::resolve_intel_dir(a.out.as_deref(), cfg.intel_dir.as_deref());
+            let req = intel::sync::SyncRequest {
+                out_dir: out_dir.clone(),
+                paths: a.paths,
+                sboms: a.sboms,
+                reports: a.reports,
+                osv_url: cfg
+                    .osv_url
+                    .unwrap_or_else(|| intel::DEFAULT_OSV_URL.to_string()),
+                kev_url: cfg
+                    .kev_url
+                    .unwrap_or_else(|| intel::DEFAULT_KEV_URL.to_string()),
+                epss_url: cfg
+                    .epss_url
+                    .unwrap_or_else(|| intel::DEFAULT_EPSS_URL.to_string()),
+                skip_kev: a.skip_kev,
+                skip_epss: a.skip_epss,
+                skip_osv: a.skip_osv,
+            };
+            let manifest = intel::sync::sync(req).await?;
+            for w in &manifest.warnings {
+                eprintln!("warning: {w}");
+            }
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            } else {
+                eprintln!(
+                    "synced intel to {} (kev={}, epss={}, osv_advisories={}, osv_queries={})",
+                    out_dir.display(),
+                    manifest.kev_entries,
+                    manifest.epss_entries,
+                    manifest.osv_advisories,
+                    manifest.osv_queries
+                );
+            }
+        }
+        IntelCommand::Status {
+            intel_dir,
+            config,
+            json,
+        } => {
+            let cfg = load_config(config.as_deref())?;
+            let dir = intel::resolve_intel_dir(intel_dir.as_deref(), cfg.intel_dir.as_deref());
+            let st = intel::sync::status(&dir)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("intel_dir:      {}", st.intel_dir);
+                if let Some(m) = &st.manifest {
+                    println!("synced_at:      {}", m.synced_at);
+                }
+                println!(
+                    "kev:            {} ({} entries)",
+                    if st.kev_present { "present" } else { "missing" },
+                    st.kev_entries
+                );
+                println!(
+                    "epss:           {} ({} entries)",
+                    if st.epss_present {
+                        "present"
+                    } else {
+                        "missing"
+                    },
+                    st.epss_entries
+                );
+                println!(
+                    "osv:            {} ({} advisories)",
+                    if st.osv_present { "present" } else { "missing" },
+                    st.osv_advisories
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn prompt_mode() -> Result<Mode> {
@@ -365,6 +494,7 @@ async fn scan(a: ScanArgs) -> Result<ExitCode> {
     req.strict = a.strict;
     req.fail_on_kev = a.fail_on_kev;
     req.offline = a.offline;
+    req.intel_dir = a.intel_dir;
     req.with_external = a.with_external;
     req.git_depth = a.git_depth;
     req.baseline = a.baseline;

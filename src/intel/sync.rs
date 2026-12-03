@@ -1,0 +1,355 @@
+//! Offline vulnerability intelligence synchronization (`reddog intel sync`)
+//! and bundle inspection (`reddog intel status`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::exploit::{self, EpssResponse, EpssRow};
+use super::http::HttpClient;
+use super::offline_osv::{OfflineOsvDb, QueryIndex, query_key};
+use super::osv::{OsvClient, Query, Vuln};
+use crate::report;
+use crate::scanners::code::inventory::{self, Package};
+
+#[derive(Debug, Clone)]
+pub struct SyncRequest {
+    pub out_dir: PathBuf,
+    pub paths: Vec<PathBuf>,
+    pub sboms: Vec<PathBuf>,
+    pub reports: Vec<PathBuf>,
+    pub osv_url: String,
+    pub kev_url: String,
+    pub epss_url: String,
+    pub skip_kev: bool,
+    pub skip_epss: bool,
+    pub skip_osv: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct IntelManifest {
+    pub synced_at: String,
+    pub kev_entries: usize,
+    pub epss_entries: usize,
+    pub osv_advisories: usize,
+    pub osv_queries: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IntelStatus {
+    pub intel_dir: String,
+    pub manifest: Option<IntelManifest>,
+    pub kev_present: bool,
+    pub kev_entries: usize,
+    pub epss_present: bool,
+    pub epss_entries: usize,
+    pub osv_present: bool,
+    pub osv_advisories: usize,
+}
+
+pub fn status(intel_dir: &Path) -> Result<IntelStatus> {
+    let manifest = std::fs::read(intel_dir.join("manifest.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<IntelManifest>(&b).ok());
+    let kev = exploit::load_local_kev(intel_dir);
+    let epss = exploit::load_local_epss(intel_dir, None);
+    let osv = OfflineOsvDb::load(intel_dir)?;
+    let osv_advisories = osv.as_ref().map(|(db, _)| db.vulns.len()).unwrap_or(0);
+    Ok(IntelStatus {
+        intel_dir: intel_dir.display().to_string(),
+        manifest,
+        kev_present: kev.is_some(),
+        kev_entries: kev.as_ref().map_or(0, HashMap::len),
+        epss_present: !epss.is_empty()
+            || intel_dir.join("epss.json").is_file()
+            || intel_dir.join("epss.csv").is_file(),
+        epss_entries: epss.len(),
+        osv_present: osv.is_some(),
+        osv_advisories,
+    })
+}
+
+pub async fn sync(req: SyncRequest) -> Result<IntelManifest> {
+    super::http::Url::parse(&req.osv_url).context("osv_url")?;
+    super::http::Url::parse(&req.kev_url).context("kev_url")?;
+    super::http::Url::parse(&req.epss_url).context("epss_url")?;
+
+    std::fs::create_dir_all(&req.out_dir)
+        .with_context(|| format!("creating {}", req.out_dir.display()))?;
+    let http = HttpClient::new(Duration::from_secs(60))?;
+    let mut warnings = Vec::new();
+    let mut cves: HashSet<String> = HashSet::new();
+
+    // 1. CISA KEV
+    let mut kev_entries = 0usize;
+    if !req.skip_kev {
+        let resp = http
+            .get(&req.kev_url)
+            .await
+            .context("fetching KEV feed")?
+            .ok()?;
+        let parsed = exploit::parse_kev(&resp.body)?;
+        kev_entries = parsed.len();
+        cves.extend(parsed.keys().cloned());
+        std::fs::write(req.out_dir.join("kev.json"), &resp.body).context("writing kev.json")?;
+    } else if let Some(existing) = exploit::load_local_kev(&req.out_dir) {
+        kev_entries = existing.len();
+        cves.extend(existing.keys().cloned());
+    }
+
+    // 2. OSV advisories from lockfiles (`--path`) and SBOMs (`--sbom`)
+    let mut packages = Vec::new();
+    if !req.paths.is_empty() {
+        let inv = inventory::collect(&req.paths, false);
+        packages.extend(inv.packages);
+    }
+    for sbom_path in &req.sboms {
+        packages.extend(packages_from_sbom(sbom_path)?);
+    }
+
+    let mut osv_advisories = 0usize;
+    let mut osv_queries = 0usize;
+    if !req.skip_osv && !packages.is_empty() {
+        let osv_dir = req.out_dir.join("osv");
+        std::fs::create_dir_all(&osv_dir)?;
+
+        // Merge with existing local advisories/index so repeated syncs accumulate cleanly.
+        let mut vulns_by_id: BTreeMap<String, Vuln> = BTreeMap::new();
+        let mut query_entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some((existing_db, existing_warnings)) = OfflineOsvDb::load(&req.out_dir)? {
+            warnings.extend(existing_warnings);
+            for (id, v) in existing_db.vulns {
+                vulns_by_id.insert(id, v);
+            }
+        }
+        let idx_path = osv_dir.join("query-index.json");
+        if idx_path.is_file()
+            && let Ok(bytes) = std::fs::read(&idx_path)
+            && let Ok(idx) = serde_json::from_slice::<QueryIndex>(&bytes)
+        {
+            for (k, v) in idx.entries {
+                query_entries.insert(k, v);
+            }
+        }
+
+        let client = OsvClient::new(&http, &req.osv_url);
+        let queries: Vec<Query<'_>> = packages
+            .iter()
+            .map(|p| Query {
+                ecosystem: p.ecosystem,
+                name: &p.name,
+                version: &p.version,
+            })
+            .collect();
+        let ids_per_pkg = client.query_batch(&queries).await?;
+        let mut to_fetch = HashSet::new();
+        for (pkg, ids) in packages.iter().zip(&ids_per_pkg) {
+            let key = query_key(pkg.ecosystem, &pkg.name, &pkg.version);
+            query_entries.insert(key, ids.clone());
+            for id in ids {
+                if !vulns_by_id.contains_key(id) {
+                    to_fetch.insert(id.clone());
+                }
+            }
+        }
+        let (fetched, errs) = client.fetch_all(to_fetch).await;
+        warnings.extend(errs);
+        for (id, v) in fetched {
+            vulns_by_id.insert(id, v);
+        }
+
+        for v in vulns_by_id.values() {
+            if v.id.starts_with("CVE-") {
+                cves.insert(v.id.to_ascii_uppercase());
+            }
+            for a in &v.aliases {
+                if a.starts_with("CVE-") {
+                    cves.insert(a.to_ascii_uppercase());
+                }
+            }
+        }
+
+        let mut jsonl = String::new();
+        for v in vulns_by_id.values() {
+            jsonl.push_str(&serde_json::to_string(v)?);
+            jsonl.push('\n');
+        }
+        std::fs::write(osv_dir.join("advisories.jsonl"), jsonl)
+            .context("writing osv/advisories.jsonl")?;
+
+        let idx = QueryIndex {
+            entries: query_entries.into_iter().collect(),
+        };
+        osv_queries = idx.entries.len();
+        osv_advisories = vulns_by_id.len();
+        std::fs::write(&idx_path, serde_json::to_vec_pretty(&idx)?)
+            .context("writing osv/query-index.json")?;
+    } else if let Some((existing_db, _)) = OfflineOsvDb::load(&req.out_dir)? {
+        osv_advisories = existing_db.vulns.len();
+        for v in existing_db.vulns.values() {
+            if v.id.starts_with("CVE-") {
+                cves.insert(v.id.to_ascii_uppercase());
+            }
+            for a in &v.aliases {
+                if a.starts_with("CVE-") {
+                    cves.insert(a.to_ascii_uppercase());
+                }
+            }
+        }
+    }
+
+    // 3. Collect CVEs from any saved reports passed via `--report`
+    for rep_path in &req.reports {
+        let rep = report::load(rep_path)?;
+        for f in &rep.findings {
+            for cve in &f.cve {
+                cves.insert(cve.to_ascii_uppercase());
+            }
+        }
+    }
+
+    // 4. FIRST EPSS for all known CVEs (KEV + OSV + reports)
+    let mut epss_map = exploit::load_local_epss(&req.out_dir, None);
+    if !req.skip_epss && !cves.is_empty() {
+        let mut cve_list: Vec<String> = cves.into_iter().collect();
+        cve_list.sort();
+        let (fetched, err) = exploit::fetch_epss(&http, &req.epss_url, &cve_list).await;
+        if let Some(e) = err {
+            warnings.push(e);
+        }
+        epss_map.extend(fetched);
+        let mut rows: Vec<EpssRow> = epss_map
+            .iter()
+            .map(|(cve, (epss, pct))| EpssRow {
+                cve: cve.clone(),
+                epss: format!("{epss:.6}"),
+                percentile: format!("{pct:.6}"),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.cve.cmp(&b.cve));
+        let payload = EpssResponse { data: rows };
+        std::fs::write(
+            req.out_dir.join("epss.json"),
+            serde_json::to_vec_pretty(&payload)?,
+        )
+        .context("writing epss.json")?;
+    }
+
+    let manifest = IntelManifest {
+        synced_at: Utc::now().to_rfc3339(),
+        kev_entries,
+        epss_entries: epss_map.len(),
+        osv_advisories,
+        osv_queries,
+        warnings,
+    };
+    std::fs::write(
+        req.out_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )
+    .context("writing manifest.json")?;
+    Ok(manifest)
+}
+
+/// Extracts `Package` items from CycloneDX or SPDX JSON SBOMs via `purl` references.
+pub fn packages_from_sbom(path: &Path) -> Result<Vec<Package>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading SBOM {}", path.display()))?;
+    let doc: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing SBOM JSON {}", path.display()))?;
+    let source = path.display().to_string();
+    let mut out = Vec::new();
+
+    if let Some(components) = doc.get("components").and_then(Value::as_array) {
+        for c in components {
+            if let Some(purl) = c.get("purl").and_then(Value::as_str)
+                && let Some(pkg) = parse_purl(purl, &source)
+            {
+                out.push(pkg);
+            }
+        }
+    }
+    if let Some(packages) = doc.get("packages").and_then(Value::as_array) {
+        for p in packages {
+            if let Some(refs) = p.get("externalRefs").and_then(Value::as_array) {
+                for r in refs {
+                    if r.get("referenceType").and_then(Value::as_str) == Some("purl")
+                        && let Some(purl) = r.get("referenceLocator").and_then(Value::as_str)
+                        && let Some(pkg) = parse_purl(purl, &source)
+                    {
+                        out.push(pkg);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parses a `pkg:<type>/<namespace>/<name>@<version>` PURL into a `Package`.
+pub fn parse_purl(raw: &str, source: &str) -> Option<Package> {
+    let rest = raw.strip_prefix("pkg:")?;
+    let no_qual = rest.split(['?', '#']).next()?;
+    let (body, version) = no_qual.rsplit_once('@')?;
+    let (kind, name_part) = body.split_once('/')?;
+    if name_part.is_empty() || version.is_empty() {
+        return None;
+    }
+    let decoded_name = name_part.replace("%40", "@").replace("%2F", "/");
+    let (ecosystem, name) = match kind.to_ascii_lowercase().as_str() {
+        "cargo" => ("crates.io", decoded_name),
+        "npm" => ("npm", decoded_name),
+        "pypi" => ("PyPI", decoded_name),
+        "golang" => ("Go", decoded_name),
+        "composer" => ("Packagist", decoded_name),
+        "gem" => ("RubyGems", decoded_name),
+        "maven" => ("Maven", decoded_name.replacen('/', ":", 1)),
+        "nuget" => ("NuGet", decoded_name),
+        _ => return None,
+    };
+    Some(Package {
+        ecosystem,
+        name,
+        version: version.to_string(),
+        source: source.to_string(),
+        license: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cyclonedx_and_spdx_purls() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdx = dir.path().join("app.cdx.json");
+        std::fs::write(
+            &cdx,
+            r#"{"bomFormat":"CycloneDX","components":[
+                {"name":"lodash","version":"4.17.20","purl":"pkg:npm/lodash@4.17.20"},
+                {"name":"core","version":"2.14.1","purl":"pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"},
+                {"name":"scope","version":"1.0.0","purl":"pkg:npm/%40types/node@1.0.0"}
+            ]}"#,
+        )
+        .unwrap();
+        let pkgs = packages_from_sbom(&cdx).unwrap();
+        assert_eq!(pkgs.len(), 3);
+        assert_eq!(
+            (pkgs[0].ecosystem, pkgs[0].name.as_str()),
+            ("npm", "lodash")
+        );
+        assert_eq!(
+            (pkgs[1].ecosystem, pkgs[1].name.as_str()),
+            ("Maven", "org.apache.logging.log4j:log4j-core")
+        );
+        assert_eq!(pkgs[2].name, "@types/node");
+    }
+}

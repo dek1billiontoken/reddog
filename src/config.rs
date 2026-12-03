@@ -1,7 +1,7 @@
 //! Optional `reddog.toml` policy file. CLI flags take precedence over it.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
@@ -49,6 +49,16 @@ pub struct Config {
     pub offline: bool,
     /// OSV API base URL, e.g. an internal mirror. HTTPS only.
     pub osv_url: Option<String>,
+    /// CISA KEV feed URL, e.g. an internal mirror. HTTPS only.
+    pub kev_url: Option<String>,
+    /// FIRST EPSS API URL, e.g. an internal mirror. HTTPS only.
+    pub epss_url: Option<String>,
+    /// Directory holding offline vulnerability intelligence (kev.json, epss.csv/json, osv/).
+    pub intel_dir: Option<PathBuf>,
+    /// Pre-synced Trivy cache directory for offline external scans.
+    pub trivy_cache_dir: Option<PathBuf>,
+    /// Local Nuclei templates directory or file for offline external scans.
+    pub nuclei_templates: Option<PathBuf>,
 }
 
 /// Pinned scanner images. Override to use an internal registry mirror.

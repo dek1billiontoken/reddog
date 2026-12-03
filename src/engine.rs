@@ -1,5 +1,5 @@
-//! Application layer shared by the CLI and the MCP server: validates a scan
-//! request, enforces scope guardrails, runs scanners and writes reports.
+//! Application layer for the CLI: validates a scan request, enforces scope
+//! guardrails, runs scanners and writes reports.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -47,8 +47,10 @@ pub struct ScanRequest {
     pub fail_on_kev: bool,
     pub strict: bool,
     pub quiet: bool,
-    /// Skip OSV/KEV/EPSS lookups.
+    /// Skip outbound OSV/KEV/EPSS lookups (use local intel_dir cache if present).
     pub offline: bool,
+    /// Directory containing offline vulnerability intelligence (kev.json, epss.*, osv/).
+    pub intel_dir: Option<PathBuf>,
     /// Allow third-party scanner engines.
     pub with_external: bool,
     pub git_depth: usize,
@@ -84,6 +86,7 @@ impl ScanRequest {
             strict: false,
             quiet: false,
             offline: false,
+            intel_dir: None,
             with_external: false,
             git_depth: 1000,
         }
@@ -197,6 +200,18 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         .clone()
         .unwrap_or_else(|| crate::intel::DEFAULT_OSV_URL.to_string());
     crate::intel::http::Url::parse(&osv_url).context("osv_url")?;
+    let kev_url = cfg
+        .kev_url
+        .clone()
+        .unwrap_or_else(|| crate::intel::DEFAULT_KEV_URL.to_string());
+    crate::intel::http::Url::parse(&kev_url).context("kev_url")?;
+    let epss_url = cfg
+        .epss_url
+        .clone()
+        .unwrap_or_else(|| crate::intel::DEFAULT_EPSS_URL.to_string());
+    crate::intel::http::Url::parse(&epss_url).context("epss_url")?;
+    let intel_dir =
+        crate::intel::resolve_intel_dir(req.intel_dir.as_deref(), cfg.intel_dir.as_deref());
     // Naming an external scanner in --only is an explicit opt-in for it.
     let selected: Vec<ScannerId> = ScannerId::ALL
         .into_iter()
@@ -245,18 +260,38 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         artifact_dir: out_dir.clone(),
         offline,
         osv_url,
+        intel_dir: intel_dir.clone(),
+        trivy_cache_dir: cfg.trivy_cache_dir.clone(),
+        nuclei_templates: cfg.nuclei_templates.clone(),
         external,
         git_depth: req.git_depth,
     };
     let (runs, mut findings) = scanners::run_all(&ctx, req.quiet).await;
 
     let mut intel_warnings = Vec::new();
-    if !offline && findings.iter().any(|f| !f.cve.is_empty()) {
-        match crate::intel::http::HttpClient::new(Duration::from_secs(30)) {
-            Ok(http) => {
-                intel_warnings = crate::intel::exploit::enrich(&http, &mut findings).await;
+    if findings.iter().any(|f| !f.cve.is_empty()) {
+        if offline {
+            intel_warnings = crate::intel::exploit::enrich_offline(&intel_dir, &mut findings);
+        } else {
+            match crate::intel::http::HttpClient::new(Duration::from_secs(30)) {
+                Ok(http) => {
+                    intel_warnings = crate::intel::exploit::enrich_with_urls(
+                        &http,
+                        &intel_dir,
+                        &kev_url,
+                        &epss_url,
+                        &mut findings,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    intel_warnings.push(format!("exploit intelligence unavailable: {e:#}"));
+                    intel_warnings.extend(crate::intel::exploit::enrich_offline(
+                        &intel_dir,
+                        &mut findings,
+                    ));
+                }
             }
-            Err(e) => intel_warnings.push(format!("exploit intelligence unavailable: {e:#}")),
         }
     }
 
@@ -468,7 +503,7 @@ pub fn diff<'a>(base: &'a Report, head: &'a Report) -> Diff<'a> {
     }
 }
 
-/// Filters findings from a saved report (used by `reddog findings` and MCP).
+/// Filters findings from a saved report (used by `reddog findings`).
 pub fn query<'a>(
     report: &'a Report,
     min: Severity,

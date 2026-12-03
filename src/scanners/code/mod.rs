@@ -9,7 +9,7 @@ pub mod sbom;
 pub mod secrets;
 pub mod walk;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -106,14 +106,29 @@ async fn collect_inventory(
 
 pub async fn run_deps(ctx: &ScanContext) -> ScanResult {
     require_paths(ctx)?;
-    if ctx.offline {
-        return Err(ScanError::Skip(
-            "offline: OSV advisory lookup disabled".into(),
-        ));
-    }
     let inv = collect_inventory(ctx.paths.clone(), ctx.include_ignored).await?;
     if inv.lockfiles.is_empty() {
         return Err(ScanError::Skip("no supported lockfile found".into()));
+    }
+    if ctx.offline {
+        let intel_dir = ctx.intel_dir.clone();
+        let packages = inv.packages;
+        let count = packages.len();
+        let res = tokio::task::spawn_blocking(move || deps::scan_offline(&intel_dir, &packages))
+            .await
+            .map_err(|e| ScanError::Fail(e.into()))??;
+        return match res {
+            Some((findings, warnings)) => {
+                let mut outcome =
+                    Outcome::new(format!("builtin+osv-offline ({count} packages)"), findings);
+                outcome.errors = warnings;
+                Ok(outcome)
+            }
+            None => Err(ScanError::Skip(format!(
+                "offline: no local OSV database in {} (run `reddog intel sync`)",
+                ctx.intel_dir.join("osv").display()
+            ))),
+        };
     }
     let http = HttpClient::new(Duration::from_secs(30))?;
     let (findings, errors) = deps::scan(&http, &ctx.osv_url, &inv.packages).await?;
@@ -141,6 +156,7 @@ pub async fn run_license(ctx: &ScanContext) -> ScanResult {
 
 pub async fn run_semgrep(ctx: &ScanContext) -> ScanResult {
     require_paths(ctx)?;
+    let configs = resolve_semgrep_configs(&ctx.semgrep_config, ctx.offline)?;
     let tool = Tool {
         binary: "semgrep",
         image: ctx.images.semgrep.clone(),
@@ -161,8 +177,13 @@ pub async fn run_semgrep(ctx: &ScanContext) -> ScanResult {
             "--metrics=off",
             "--disable-version-check",
         ]);
-        for c in &ctx.semgrep_config {
-            inv.arg("--config").arg(c);
+        for c in &configs {
+            let arg = if Path::new(c).exists() {
+                inv.map_path(Path::new(c))?
+            } else {
+                c.clone()
+            };
+            inv.arg("--config").arg(arg);
         }
         inv.arg(&target);
         // 0 = clean, 1 = findings reported.
@@ -172,13 +193,40 @@ pub async fn run_semgrep(ctx: &ScanContext) -> ScanResult {
     Ok(Outcome::new(label, all))
 }
 
+fn resolve_semgrep_configs(configs: &[String], offline: bool) -> Result<Vec<String>, ScanError> {
+    if !offline {
+        return Ok(configs.to_vec());
+    }
+    let local: Vec<String> = configs
+        .iter()
+        .filter(|c| Path::new(c).exists())
+        .cloned()
+        .collect();
+    if local.is_empty() {
+        return Err(ScanError::Skip(
+            "offline: semgrep_config uses remote ruleset(s); provide local rule path(s)".into(),
+        ));
+    }
+    Ok(local)
+}
+
+fn configure_trivy(inv: &mut Invocation, ctx: &ScanContext, offline_scan_flag: bool) {
+    if inv.is_docker() {
+        inv.cache_volume("reddog-trivy-cache", "/root/.cache/trivy");
+    } else if let Some(dir) = &ctx.trivy_cache_dir {
+        inv.env("TRIVY_CACHE_DIR", &dir.display().to_string());
+    }
+    if ctx.offline {
+        if offline_scan_flag {
+            inv.arg("--offline-scan");
+        }
+        inv.args(["--skip-db-update", "--skip-java-db-update"]);
+    }
+}
+
 pub async fn run_trivy_fs(ctx: &ScanContext) -> ScanResult {
     require_paths(ctx)?;
-    let tool = Tool {
-        binary: "trivy",
-        image: ctx.images.trivy.clone(),
-        entrypoint: None,
-    };
+    let tool = trivy_engine(ctx);
     let engine = runner::resolve(&tool, ctx.docker)
         .await
         .map_err(ScanError::Skip)?;
@@ -187,7 +235,6 @@ pub async fn run_trivy_fs(ctx: &ScanContext) -> ScanResult {
     for root in &ctx.paths {
         let mut inv = Invocation::new(engine.clone());
         let target = inv.map_path(root)?;
-        inv.cache_volume("reddog-trivy-cache", "/root/.cache/trivy");
         inv.args([
             "fs",
             "--scanners",
@@ -198,6 +245,7 @@ pub async fn run_trivy_fs(ctx: &ScanContext) -> ScanResult {
             "--exit-code",
             "0",
         ]);
+        configure_trivy(&mut inv, ctx, true);
         inv.arg(&target);
         let out = inv.run(ctx.tool_timeout, &[0]).await?;
         all.extend(external::parse_trivy(
@@ -245,7 +293,6 @@ pub async fn run_trivy_image(ctx: &ScanContext) -> ScanResult {
     let mut outcome = Outcome::new(label, Vec::new());
     for image in &ctx.container_images {
         let mut inv = Invocation::new(engine.clone());
-        inv.cache_volume("reddog-trivy-cache", "/root/.cache/trivy");
         inv.args([
             "image",
             "--scanners",
@@ -256,6 +303,7 @@ pub async fn run_trivy_image(ctx: &ScanContext) -> ScanResult {
             "--exit-code",
             "0",
         ]);
+        configure_trivy(&mut inv, ctx, true);
         inv.arg(image);
         match inv.run(ctx.tool_timeout, &[0]).await {
             Ok(out) => outcome.findings.extend(external::parse_trivy(
@@ -349,13 +397,13 @@ async fn image_sboms_with_trivy(ctx: &ScanContext, outcome: &mut Outcome) {
     let ext = ctx.sbom_format.extension();
     for image in &ctx.container_images {
         let mut inv = Invocation::new(engine.clone());
-        inv.cache_volume("reddog-trivy-cache", "/root/.cache/trivy");
         inv.args([
             "image",
             "--format",
             ctx.sbom_format.trivy_format(),
             "--quiet",
         ]);
+        configure_trivy(&mut inv, ctx, false);
         inv.arg(image);
         let file = artifact_name("image", image, ext);
         match inv.run(ctx.tool_timeout, &[0]).await {
@@ -447,5 +495,20 @@ mod tests {
             artifact_name("src", "0-my repo", "spdx.json"),
             "sbom-src-0-my_repo.spdx.json"
         );
+    }
+
+    #[test]
+    fn offline_semgrep_skips_remote_rulesets_and_keeps_local_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_rule = dir.path().join("rules.yml");
+        std::fs::write(&local_rule, "rules: []\n").unwrap();
+
+        assert!(resolve_semgrep_configs(&["p/default".into()], true).is_err());
+        let kept = resolve_semgrep_configs(
+            &["p/default".into(), local_rule.display().to_string()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(kept, vec![local_rule.display().to_string()]);
     }
 }
