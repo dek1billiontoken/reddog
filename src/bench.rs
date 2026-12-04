@@ -292,6 +292,49 @@ pub struct FixtureScore {
     pub recall: Option<f64>,
     pub precision: Option<f64>,
     pub f1: Option<f64>,
+    /// Class keys of the labels that were matched, for per-class counts.
+    #[serde(skip)]
+    pub matched_classes: Vec<String>,
+}
+
+/// Raw counts for one detection class (a rule id, or a CVE for CVE-only labels).
+#[derive(Debug, Default, Serialize, PartialEq)]
+pub struct ClassCounts {
+    pub tp: usize,
+    pub fp: usize,
+    pub missed: usize,
+    pub recall: Option<f64>,
+    pub precision: Option<f64>,
+}
+
+impl Expectation {
+    fn class(&self) -> String {
+        self.rule_id
+            .clone()
+            .or_else(|| self.cve.as_ref().map(|cve| cve.to_ascii_uppercase()))
+            .unwrap_or_default()
+    }
+}
+
+/// Per-class counts across fixtures, so one strong class cannot mask a weak one.
+fn class_counts(scores: &[FixtureScore]) -> std::collections::BTreeMap<String, ClassCounts> {
+    let mut classes: std::collections::BTreeMap<String, ClassCounts> = Default::default();
+    for score in scores {
+        for class in &score.matched_classes {
+            classes.entry(class.clone()).or_default().tp += 1;
+        }
+        for miss in &score.missed {
+            classes.entry(miss.class()).or_default().missed += 1;
+        }
+        for extra in &score.extra {
+            classes.entry(extra.rule_id.clone()).or_default().fp += 1;
+        }
+    }
+    for counts in classes.values_mut() {
+        counts.recall = ratio(counts.tp, counts.tp + counts.missed);
+        counts.precision = ratio(counts.tp, counts.tp + counts.fp);
+    }
+    classes
 }
 
 #[derive(Debug, Serialize)]
@@ -314,6 +357,7 @@ struct Thresholds {
 #[derive(Serialize)]
 struct BenchOutput<'a> {
     aggregate: &'a Score,
+    classes: std::collections::BTreeMap<String, ClassCounts>,
     fixtures: &'a [FixtureScore],
     thresholds: Thresholds,
     passed: bool,
@@ -365,6 +409,7 @@ pub async fn run(args: BenchArgs, cfg: &Config) -> Result<ExitCode> {
             "{}",
             serde_json::to_string_pretty(&BenchOutput {
                 aggregate: &aggregate,
+                classes: class_counts(&scores),
                 fixtures: &scores,
                 thresholds: Thresholds {
                     min_recall: args.min_recall,
@@ -474,6 +519,11 @@ fn score_fixture(fixture: &Fixture, findings: &[Finding]) -> FixtureScore {
     }
     let tp = fixture.expect.len() - missed.len();
     let fp = findings.len() - tp;
+    let matched_classes = assigned
+        .iter()
+        .flatten()
+        .map(|&label| fixture.expect[label].class())
+        .collect();
     let extra = findings
         .iter()
         .enumerate()
@@ -499,6 +549,7 @@ fn score_fixture(fixture: &Fixture, findings: &[Finding]) -> FixtureScore {
         recall,
         precision,
         f1,
+        matched_classes,
     }
 }
 
@@ -606,6 +657,24 @@ fn print_table(scores: &[FixtureScore], aggregate: &Score) {
         metric(aggregate.precision, true),
         metric(aggregate.f1, false)
     );
+    let classes = class_counts(scores);
+    let width = classes.keys().map(String::len).max().unwrap_or(5).max(5);
+    println!();
+    println!(
+        "{:<width$}  {:>3}  {:>3}  {:>3}  {:>7}  {:>9}",
+        "class", "tp", "fp", "fn", "recall", "precision"
+    );
+    for (class, counts) in &classes {
+        println!(
+            "{:<width$}  {:>3}  {:>3}  {:>3}  {:>7}  {:>9}",
+            class,
+            counts.tp,
+            counts.fp,
+            counts.missed,
+            metric(counts.recall, true),
+            metric(counts.precision, true)
+        );
+    }
 }
 
 fn metric(value: Option<f64>, percent: bool) -> String {
@@ -941,6 +1010,36 @@ mod tests {
         ];
         let score = score_fixture(&fixture(vec![expectation("r")]), &findings);
         assert_eq!((score.tp, score.fp), (1, 3));
+    }
+
+    #[test]
+    fn class_counts_split_tp_fp_and_missed_by_rule() {
+        let a = score_fixture(
+            &fixture(vec![expectation("r"), expectation("s")]),
+            &[
+                vulnerability("r", Severity::High),
+                vulnerability("x", Severity::Low),
+            ],
+        );
+        let b = score_fixture(
+            &fixture(vec![Expectation {
+                rule_id: None,
+                cve: Some("cve-2024-1".into()),
+                ..expectation("r")
+            }]),
+            &[vulnerability("r", Severity::High)],
+        );
+        let classes = class_counts(&[a, b]);
+        let get = |k: &str| {
+            let c = &classes[k];
+            (c.tp, c.fp, c.missed)
+        };
+        assert_eq!(get("r"), (1, 1, 0));
+        assert_eq!(get("s"), (0, 0, 1));
+        assert_eq!(get("x"), (0, 1, 0));
+        assert_eq!(get("CVE-2024-1"), (0, 0, 1));
+        assert_eq!(classes["s"].precision, None);
+        assert_eq!(classes["x"].recall, None);
     }
 
     #[test]
