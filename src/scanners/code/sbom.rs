@@ -1,5 +1,5 @@
-//! Native SBOM generation (CycloneDX 1.6 and SPDX 2.3 JSON) from the lockfile
-//! inventory. Output is deterministic apart from timestamp, serial number and
+//! Native SBOM generation (CycloneDX 1.6 and SPDX 2.3 JSON) from lockfiles and
+//! supported pack declarations. Output is deterministic apart from timestamp, serial number and
 //! namespace. A package locked by several lockfiles appears once, because
 //! CycloneDX `bom-ref` values must be unique.
 
@@ -81,6 +81,7 @@ fn group_and_name(package: &Package) -> (Option<&str>, &str) {
     let split = match package.ecosystem {
         "npm" if package.name.starts_with('@') => package.name.split_once('/'),
         "Maven" => package.name.split_once(':'),
+        "generic" | "github" | "conan" => package.name.split_once('/'),
         _ => None,
     };
     match split {
@@ -100,7 +101,13 @@ fn cyclonedx_component(c: &Component<'_>) -> Value {
         "properties": c
             .lockfiles
             .iter()
-            .map(|l| json!({"name": "reddog:lockfile", "value": l}))
+            .map(|l| json!({"name": if l.to_ascii_lowercase().ends_with(".pdsc") {
+                "reddog:cmsis-pdsc"
+            } else if c.package.is_osv_supported() {
+                "reddog:lockfile"
+            } else {
+                "reddog:source"
+            }, "value": l}))
             .collect::<Vec<_>>(),
     });
     if let Some(group) = group {
@@ -217,6 +224,29 @@ pub fn spdx(packages: &[Package], document_name: &str, tool_version: &str) -> Va
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn identifies_cmsis_pack_from_top_level_release() {
+        let xml = r#"<package>
+            <vendor>Acme</vendor><name>sample_pack</name>
+            <environments><releases><release version="99.0.0"/></releases></environments>
+            <releases><release version="2.1.0"/><release version="1.0.0"/></releases>
+        </package>"#;
+        let pack = crate::scanners::code::vendored::cmsis_pack(xml, "Acme.sample_pack.pdsc".into())
+            .unwrap();
+        assert_eq!(pack.purl(), "pkg:generic/Acme/sample_pack@2.1.0");
+        let bom = super::cyclonedx(&[pack], "fixture", "0.1.0");
+        let component = &bom["components"][0];
+        assert_eq!(component["name"], "sample_pack");
+        assert_eq!(component["properties"][0]["name"], "reddog:cmsis-pdsc");
+        assert!(
+            crate::scanners::code::vendored::cmsis_pack(
+                "<package><vendor>Acme</vendor></package>",
+                "bad.pdsc".into()
+            )
+            .is_none()
+        );
+    }
+
     use super::*;
 
     fn package(
@@ -231,6 +261,7 @@ mod tests {
             version: version.into(),
             source: "lock".into(),
             license: license.map(String::from),
+            purl_qualifiers: None,
         }
     }
 

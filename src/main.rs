@@ -59,6 +59,13 @@ enum Command {
         #[arg(long)]
         head: PathBuf,
     },
+    /// Compare package coverage between two CycloneDX or SPDX JSON SBOMs.
+    CompareSbom {
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        candidate: PathBuf,
+    },
     /// Manage offline vulnerability intelligence (sync KEV/EPSS/OSV or inspect status).
     Intel {
         #[command(subcommand)]
@@ -316,6 +323,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Diff { base, head } => {
             let (b, h) = (report::load(&base)?, report::load(&head)?);
             println!("{}", serde_json::to_string_pretty(&engine::diff(&b, &h))?);
+            Ok(ExitCode::Ok)
+        }
+        Command::CompareSbom {
+            reference,
+            candidate,
+        } => {
+            println!(
+                "{}",
+                report::sbom_compare::compare_json(&reference, &candidate)?
+            );
             Ok(ExitCode::Ok)
         }
         Command::Intel { action } => {

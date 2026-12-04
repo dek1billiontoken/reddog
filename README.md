@@ -83,7 +83,7 @@ reddog จึงทำ scanner หลักทั้งหมดเป็น **b
 | git-history | code | built-in (เรียก `git log` แบบปิด pager/fsmonitor/external diff) | ✅ |
 | sast | code | built-in rule pack (JS/TS, Python, Go, Java, PHP, C#, Rust) | ✅ |
 | iac | code | built-in (Dockerfile, docker-compose, Kubernetes) | ✅ |
-| deps | code | built-in lockfile parser + OSV | ✅ (ต้องออกเน็ต) |
+| deps | code | inventory จาก lockfile และซอร์ส + OSV | ✅ (ออนไลน์หรือใช้ฐาน OSV ในเครื่อง) |
 | license | code | built-in (LICENSE/COPYING, SPDX header, license ใน lockfile) | ✅ |
 | sbom | code | built-in (CycloneDX 1.6 / SPDX 2.3 พร้อม purl) | ✅ |
 | ports, web, tls | host | built-in | ✅ |
@@ -154,6 +154,30 @@ reddog diff --base old/reddog-report.json --head new/reddog-report.json   # new 
 
 ## เทียบกับ Black Duck
 
+### วัดความครอบคลุมของรายการแพ็กเกจ
+
+ใช้ซอร์ส commit เดียวกันและตั้งขอบเขต dependency ให้ตรงกันทั้งสองฝั่ง จากนั้นส่งออก SBOM จาก Black Duck เป็น CycloneDX หรือ SPDX 2.x JSON แล้วเทียบกับ SBOM ของ reddog บนเครื่องได้โดยไม่ใช้เครือข่าย
+
+```bash
+reddog scan -m code -p . --offline --only sbom
+reddog compare-sbom --reference blackduck.cdx.json --candidate reddog-reports/<scan-id>/sbom-src-0-reddog.cdx.json
+```
+
+`reference_coverage` คือสัดส่วน PURL แบบระบุเวอร์ชันของฝั่งอ้างอิงที่พบทั้งสองฝั่ง มีค่าระหว่าง 0–1 หรือ `null` เมื่อฝั่งอ้างอิงไม่มี PURL ที่จับคู่ได้ ผล JSON แสดงรายการที่ตรงกัน รายการที่มีเฉพาะแต่ละฝั่ง และรายการที่จับคู่ไม่ได้แยกกัน คำสั่งนี้วัดรายการแพ็กเกจ ส่วน CVE และเงื่อนไข license ต้องเทียบจากรายงานของแต่ละระบบเพิ่มเติม
+
+ผล `normalized_matches` นับคู่ชื่อและเวอร์ชันหลังปรับชื่อเรียกและรูปแบบเวอร์ชัน เช่น `FreeRTOS-Kernel` กับ `FreeRTOS` ส่วน `name_version_candidates` แสดงรายการอ้างอิงที่ไม่มี PURL และมีคู่ให้ตรวจทาน ทั้งสองช่องรายงานแยกจาก `matched` และ `reference_coverage` ซึ่งใช้ PURL แบบระบุเวอร์ชัน โดยตัด qualifier และ subpath ก่อนเทียบ
+
+Inventory แบบออฟไลน์อ่านหลักฐานใน `vendor/` และ `dist/` ด้วย รองรับ FreeRTOS, mbed TLS, lwIP, cJSON, littlefs, ThreadX/FileX/LevelX/USBX, TraceRecorder, MQTT-C, jQuery, CMSIS-Pack (`*.pdsc`), Git submodule และเวอร์ชันที่ระบุแน่นอนใน `vcpkg.json` / `conanfile.txt` เวอร์ชัน submodule มาจาก tag หรือ commit ในเครื่อง รายการที่ตรวจพบเข้า SBOM และใช้จับคู่กับฐาน OSV ในเครื่องได้ ส่วน `license` ใช้ข้อมูล license ที่พบจากหลักฐานในเครื่อง
+
+ผลเทียบกับ Black Duck จากซอร์สในเครื่อง โดยใช้ตัวเปรียบเทียบรุ่นเดียวกันกับ SBOM ก่อนและหลังปรับ inventory
+
+| ชุดซอร์ส | PURL ตรงกัน | ชื่อและเวอร์ชันหลังปรับรูปแบบ |
+|---|---:|---:|
+| X-CUBE-ST67W61 | 0 → 2 จาก 2 | 0 → 5 |
+| STM32CubeC0 | 0 → 1 จาก 6 | 1 → 2 |
+
+ชุด STM32CubeC0 มี commit ที่ Git ระบุไว้สำหรับ submodule แต่ยังไม่มีไฟล์ checkout ให้ตรวจเวอร์ชันจาก header
+
 ข้อมูลฝั่ง Black Duck อ้างอิงจากความสามารถของผลิตภัณฑ์ที่เปิดเผยทั่วไป ควรตรวจกับเวอร์ชัน/สัญญาที่ใช้จริง
 
 | ความสามารถ | reddog | Black Duck | หมายเหตุ |
@@ -203,8 +227,8 @@ reddog diff --base old/reddog-report.json --head new/reddog-report.json   # new 
 ## ข้อจำกัด
 
 - `sast` เป็น rule แบบบรรทัด (regex) — จับรูปแบบอันตรายที่เห็นชัด ไม่ตาม data-flow; ข้ามบรรทัดด้วย comment `reddog:ignore`
-- `deps` อ่านเฉพาะ lockfile; ถ้าโปรเจกต์ไม่มี lockfile จะ skip (ไม่เดาเวอร์ชันจาก range)
-- `license` ตรวจจาก LICENSE/SPDX header/lockfile เท่านั้น — package ที่ lockfile ไม่บอก license (เช่น PyPI, Cargo) ยังไม่ได้ lookup ออนไลน์
+- `deps` ส่งเฉพาะ ecosystem ที่รองรับไปยัง OSV ออนไลน์ และใช้รายการ inventory ทั้งหมดเมื่อจับคู่กับฐาน OSV ในเครื่อง เวอร์ชันต้องมีหลักฐานแน่นอน
+- `license` ใช้ LICENSE, SPDX header และข้อมูล license จาก inventory ในเครื่อง
 - legacy TLS probe ส่ง ClientHello ดิบแล้วอ่าน ServerHello แรก — ยืนยันว่าเซิร์ฟเวอร์ "ยอม" protocol/cipher แต่ไม่ได้ทำ handshake จนจบ
 - CVE จาก nmap/vulners (opt-in) เป็นการจับคู่จากเวอร์ชัน (อาจ false positive ถ้า distro backport patch)
 - `ssh-audit` รองรับเฉพาะ Linux/POSIX; การตรวจที่ต้องใช้สิทธิ์ root จะข้ามถ้าไม่มี passwordless sudo

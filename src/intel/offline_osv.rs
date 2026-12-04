@@ -355,6 +355,7 @@ mod tests {
             version: version.into(),
             source: "lock".into(),
             license: None,
+            purl_qualifiers: None,
         }
     }
 

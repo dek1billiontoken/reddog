@@ -8,21 +8,29 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::walk;
+use super::{vendored, walk};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Package {
-    /// OSV ecosystem name (crates.io, npm, PyPI, Go, Packagist, RubyGems, Maven, NuGet).
+    /// OSV ecosystem name or PURL type for other components.
     pub ecosystem: &'static str,
     pub name: String,
     pub version: String,
-    /// Lockfile path relative to the scan root.
+    /// Evidence path relative to the scan root.
     pub source: String,
     /// License declared in the lockfile, when the format records it.
     pub license: Option<String>,
+    pub purl_qualifiers: Option<String>,
 }
 
 impl Package {
+    pub fn is_osv_supported(&self) -> bool {
+        matches!(
+            self.ecosystem,
+            "crates.io" | "npm" | "PyPI" | "Go" | "Packagist" | "RubyGems" | "Maven" | "NuGet"
+        )
+    }
+
     /// Package URL (https://github.com/package-url/purl-spec).
     pub fn purl(&self) -> String {
         let (kind, ns_name) = match self.ecosystem {
@@ -34,41 +42,54 @@ impl Package {
             "RubyGems" => ("gem", self.name.clone()),
             "Maven" => ("maven", self.name.replacen(':', "/", 1)),
             "NuGet" => ("nuget", self.name.clone()),
+            "github" => ("github", self.name.clone()),
             other => (other, self.name.clone()),
         };
-        format!("pkg:{kind}/{ns_name}@{}", self.version)
+        let mut purl = format!("pkg:{kind}/{ns_name}@{}", self.version);
+        if let Some(qualifiers) = &self.purl_qualifiers {
+            purl.push('?');
+            purl.push_str(qualifiers);
+        }
+        purl
     }
 }
 
-fn pkg(eco: &'static str, name: &str, version: &str, source: &str) -> Package {
+pub(super) fn pkg(eco: &'static str, name: &str, version: &str, source: &str) -> Package {
     Package {
         ecosystem: eco,
         name: name.trim().to_string(),
         version: version.trim().to_string(),
         source: source.to_string(),
         license: None,
+        purl_qualifiers: None,
     }
 }
 
 /// Lockfile parsers keyed by file name. Returns None for unsupported files.
-pub fn parse_lockfile(file_name: &str, source: &str, text: &str) -> Option<Vec<Package>> {
+#[cfg(test)]
+fn parse_lockfile(file_name: &str, source: &str, text: &str) -> Option<Vec<Package>> {
     let lower = file_name.to_ascii_lowercase();
-    let parsed = match lower.as_str() {
-        "cargo.lock" => toml_packages(text, "crates.io", source, true),
-        "poetry.lock" | "uv.lock" => toml_packages(text, "PyPI", source, false),
-        "package-lock.json" | "npm-shrinkwrap.json" => npm_lock(text, source),
-        "yarn.lock" => yarn_lock(text, source),
-        "pnpm-lock.yaml" => pnpm_lock(text, source),
-        "pipfile.lock" => pipfile_lock(text, source),
-        "go.mod" => go_mod(text, source),
-        "composer.lock" => composer_lock(text, source),
-        "gemfile.lock" => gemfile_lock(text, source),
-        "gradle.lockfile" => gradle_lock(text, source),
-        "packages.lock.json" => nuget_lock(text, source),
-        n if n.starts_with("requirements") && n.ends_with(".txt") => requirements(text, source),
+    Some(lockfile_kind(&lower)?(text, source))
+}
+
+type LockfileParser = fn(&str, &str) -> Vec<Package>;
+
+fn lockfile_kind(lower: &str) -> Option<LockfileParser> {
+    Some(match lower {
+        "cargo.lock" => |text, source| toml_packages(text, "crates.io", source, true),
+        "poetry.lock" | "uv.lock" => |text, source| toml_packages(text, "PyPI", source, false),
+        "package-lock.json" | "npm-shrinkwrap.json" => npm_lock,
+        "yarn.lock" => yarn_lock,
+        "pnpm-lock.yaml" => pnpm_lock,
+        "pipfile.lock" => pipfile_lock,
+        "go.mod" => go_mod,
+        "composer.lock" => composer_lock,
+        "gemfile.lock" => gemfile_lock,
+        "gradle.lockfile" => gradle_lock,
+        "packages.lock.json" => nuget_lock,
+        n if n.starts_with("requirements") && n.ends_with(".txt") => requirements,
         _ => return None,
-    };
-    Some(parsed)
+    })
 }
 
 fn toml_packages(text: &str, eco: &'static str, source: &str, cargo: bool) -> Vec<Package> {
@@ -359,23 +380,33 @@ pub struct Inventory {
     pub lockfiles: Vec<String>,
 }
 
-/// Collects packages from every supported lockfile under the roots,
-/// de-duplicated per (ecosystem, name, version, lockfile).
+/// Collects packages from supported lockfiles and source evidence under the roots.
 pub fn collect(roots: &[PathBuf], include_ignored: bool) -> Inventory {
     let mut set = BTreeSet::new();
     let mut lockfiles = Vec::new();
     for root in roots {
-        for path in walk::files(root, include_ignored) {
+        for path in walk::inventory_files(root, include_ignored) {
             let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
+            let source_kind = vendored::supports(&path, &name);
+            let lockfile = lockfile_kind(&name.to_ascii_lowercase());
+            if !source_kind && lockfile.is_none() {
+                continue;
+            }
             let rel = walk::display(root, &path);
             let Some(text) = walk::read_text(&path) else {
                 continue;
             };
-            if let Some(pkgs) = parse_lockfile(&name, &rel, &text) {
+            if let Some(parse) = lockfile {
+                set.extend(
+                    parse(&text, &rel)
+                        .into_iter()
+                        .filter(|p| !p.version.is_empty()),
+                );
                 lockfiles.push(rel);
-                set.extend(pkgs.into_iter().filter(|p| !p.version.is_empty()));
+            } else {
+                set.extend(vendored::parse_file(&path, &name, &rel, &text));
             }
         }
     }

@@ -23,14 +23,24 @@ pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Files under `root`, honouring .gitignore unless `include_ignored`.
 pub fn files(root: &Path, include_ignored: bool) -> Vec<PathBuf> {
+    walk(root, include_ignored, false)
+}
+
+pub fn inventory_files(root: &Path, include_ignored: bool) -> Vec<PathBuf> {
+    walk(root, include_ignored, true)
+}
+
+fn walk(root: &Path, include_ignored: bool, inventory: bool) -> Vec<PathBuf> {
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(!include_ignored)
         .git_exclude(!include_ignored)
         .ignore(!include_ignored)
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
+            let name = e.file_name().to_string_lossy();
             !(e.file_type().is_some_and(|t| t.is_dir())
-                && ALWAYS_SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
+                && ALWAYS_SKIP_DIRS.contains(&name.as_ref())
+                && !(inventory && matches!(name.as_ref(), "vendor" | "dist")))
         })
         .build();
     let mut out = Vec::new();

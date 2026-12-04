@@ -132,13 +132,18 @@ pub fn build_findings(
     out
 }
 
-/// Queries OSV for every package. Returns findings plus non-fatal warnings
+/// Queries OSV for packages in supported ecosystems. Returns findings plus non-fatal warnings
 /// (advisories that could not be fetched).
 pub async fn scan(
     http: &HttpClient,
     osv_url: &str,
     packages: &[Package],
 ) -> Result<(Vec<Finding>, Vec<String>)> {
+    let packages: Vec<_> = packages
+        .iter()
+        .filter(|p| p.is_osv_supported())
+        .cloned()
+        .collect();
     if packages.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -154,7 +159,7 @@ pub async fn scan(
     let ids = client.query_batch(&queries).await?;
     let all: HashSet<String> = ids.iter().flatten().cloned().collect();
     let (vulns, errors) = client.fetch_all(all).await;
-    Ok((build_findings(packages, &ids, &vulns), errors))
+    Ok((build_findings(&packages, &ids, &vulns), errors))
 }
 
 /// Matches packages against a local offline OSV database in `intel_dir`.
@@ -189,6 +194,7 @@ mod tests {
             version: "3.2.0".into(),
             source: "requirements.txt".into(),
             license: None,
+            purl_qualifiers: None,
         };
         let ghsa = vuln(
             r#"{"id":"GHSA-aaaa","summary":"SQL injection","aliases":["CVE-2021-1","PYSEC-1"],
@@ -239,6 +245,7 @@ mod tests {
             version: "4.17.20".into(),
             source: "package-lock.json".into(),
             license: None,
+            purl_qualifiers: None,
         }];
         assert!(scan_offline(dir.path(), &pkgs).unwrap().is_none());
 

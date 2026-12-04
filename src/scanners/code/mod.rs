@@ -7,6 +7,7 @@ pub mod license;
 pub mod sast;
 pub mod sbom;
 pub mod secrets;
+mod vendored;
 pub mod walk;
 
 use std::path::{Path, PathBuf};
@@ -107,8 +108,10 @@ async fn collect_inventory(
 pub async fn run_deps(ctx: &ScanContext) -> ScanResult {
     require_paths(ctx)?;
     let inv = collect_inventory(ctx.paths.clone(), ctx.include_ignored).await?;
-    if inv.lockfiles.is_empty() {
-        return Err(ScanError::Skip("no supported lockfile found".into()));
+    if inv.lockfiles.is_empty() && inv.packages.is_empty() {
+        return Err(ScanError::Skip(
+            "no supported dependency evidence found".into(),
+        ));
     }
     if ctx.offline {
         let intel_dir = ctx.intel_dir.clone();
@@ -360,9 +363,9 @@ pub async fn run_sbom(ctx: &ScanContext) -> ScanResult {
             .join(artifact_name("src", &format!("{i}-{dir_name}"), ext));
         let bytes = serde_json::to_vec_pretty(&doc).map_err(anyhow::Error::from)?;
         std::fs::write(&path, bytes).map_err(anyhow::Error::from)?;
-        if inv.lockfiles.is_empty() {
+        if inv.lockfiles.is_empty() && inv.packages.is_empty() {
             outcome.errors.push(format!(
-                "{}: no supported lockfile; SBOM is empty",
+                "{}: no supported dependency evidence; SBOM is empty",
                 root.display()
             ));
         }

@@ -925,6 +925,7 @@ mod tests {
             version: "1.0.0".into(),
             source: "package-lock.json".into(),
             license: license.map(String::from),
+            purl_qualifiers: None,
         };
         let packages = [
             package("copyleft", Some("GPL-3.0-or-later")),

@@ -114,6 +114,7 @@ pub async fn sync(req: SyncRequest) -> Result<IntelManifest> {
         packages.extend(packages_from_sbom(sbom_path)?);
     }
 
+    packages.retain(Package::is_osv_supported);
     let mut osv_advisories = 0usize;
     let mut osv_queries = 0usize;
     if !req.skip_osv && !packages.is_empty() {
@@ -296,7 +297,10 @@ pub fn packages_from_sbom(path: &Path) -> Result<Vec<Package>> {
 /// Parses a `pkg:<type>/<namespace>/<name>@<version>` PURL into a `Package`.
 pub fn parse_purl(raw: &str, source: &str) -> Option<Package> {
     let rest = raw.strip_prefix("pkg:")?;
-    let no_qual = rest.split(['?', '#']).next()?;
+    let base = rest.split('#').next()?;
+    let (no_qual, qualifiers) = base
+        .split_once('?')
+        .map_or((base, None), |(p, q)| (p, Some(q)));
     let (body, version) = no_qual.rsplit_once('@')?;
     let (kind, name_part) = body.split_once('/')?;
     if name_part.is_empty() || version.is_empty() {
@@ -312,6 +316,10 @@ pub fn parse_purl(raw: &str, source: &str) -> Option<Package> {
         "gem" => ("RubyGems", decoded_name),
         "maven" => ("Maven", decoded_name.replacen('/', ":", 1)),
         "nuget" => ("NuGet", decoded_name),
+        "github" => ("github", decoded_name),
+        "generic" => ("generic", decoded_name),
+        "conan" => ("conan", decoded_name),
+        "vcpkg" => ("vcpkg", decoded_name),
         _ => return None,
     };
     Some(Package {
@@ -320,6 +328,9 @@ pub fn parse_purl(raw: &str, source: &str) -> Option<Package> {
         version: version.to_string(),
         source: source.to_string(),
         license: None,
+        purl_qualifiers: qualifiers
+            .filter(|_| matches!(ecosystem, "conan" | "vcpkg"))
+            .map(str::to_owned),
     })
 }
 
