@@ -1,8 +1,9 @@
 "use strict";
 
 const levels = ["critical", "high", "medium", "low", "info"];
+const priorities = ["now", "soon", "track"];
 const get = (id) => document.getElementById(id);
-const filters = ["search", "severity", "status"].map(get);
+const filters = ["search", "severity", "status", "priority"].map(get);
 let findings = [];
 let loadId = 0;
 const latestReports = new Map();
@@ -16,7 +17,8 @@ function element(tag, text, className) {
 }
 
 function badge(level, text = level) {
-  return element("span", text, `badge ${levels.includes(level) ? level : ""}`);
+  const known = levels.includes(level) || priorities.includes(level);
+  return element("span", text, `badge ${known ? level : ""}`);
 }
 
 function locationText(location) {
@@ -33,22 +35,28 @@ function locationText(location) {
 }
 
 function renderFindings() {
-  const [search, severity, status] = filters.map((input) => input.value);
+  const [search, severity, status, priority] = filters.map((input) => input.value);
   const terms = search.toLowerCase().trim().split(/\s+/).filter(Boolean);
   const matches = findings.filter((finding) =>
     (!severity || finding.level === severity) &&
     (!status || finding.state === status) &&
+    (!priority || finding.priority === priority) &&
     terms.every((term) => finding.searchText.includes(term)));
   const rows = document.createDocumentFragment();
   for (const item of matches) {
-    const { raw, level, state, location } = item;
+    const { raw, level, state, location, priority: order } = item;
     const details = element("details", "");
     const summary = element("summary", "");
-    summary.append(badge(level), raw.title);
+    summary.append(badge(level));
+    if (order) summary.append(badge(order, order));
+    summary.append(document.createTextNode(raw.title));
     details.append(summary);
     const identifiers = [raw.scanner, raw.rule_id, location, state, ...item.cves];
     if (raw.exploit?.kev === true) identifiers.push("CISA KEV");
     details.append(element("p", identifiers.filter(Boolean).join(" · "), "muted"));
+    const reasons = Array.isArray(raw.triage?.reasons) ? raw.triage.reasons : [];
+    if (reasons.length > 0) details.append(element("p", `เหตุผล: ${reasons.join(", ")}`, "muted"));
+    if (raw.duplicate_of) details.append(element("p", `ซ้ำกับรายการอื่น (fp ${raw.duplicate_of})`, "muted"));
     if (raw.description) details.append(element("p", raw.description, "detail-text"));
     if (raw.remediation) {
       details.append(element("strong", "วิธีแก้ไข"), element("p", raw.remediation, "detail-text"));
@@ -77,18 +85,27 @@ function loadReport(report) {
     const location = locationText(raw.location);
     const cves = Array.isArray(raw.cve) ? raw.cve.filter((id) => typeof id === "string") : [];
     const state = raw.status?.kind || "active";
+    const priority = typeof raw.triage?.priority === "string" ? raw.triage.priority : "";
     const searchText = [raw.title, raw.description, raw.scanner, raw.rule_id, location, ...cves]
       .filter((item) => typeof item === "string").join(" ").toLowerCase();
-    return { raw, level, location, cves, state, searchText };
-  }).sort((a, b) => levels.indexOf(a.level) - levels.indexOf(b.level));
+    return { raw, level, location, cves, state, priority, searchText };
+  }).sort((a, b) => levels.indexOf(a.level) - levels.indexOf(b.level) ||
+    priorities.indexOf(a.priority) - priorities.indexOf(b.priority));
 
   const totals = Object.fromEntries(levels.map((level) => [level, 0]));
   for (const finding of findings) totals[finding.level]++;
+  const extra = [];
+  const now = findings.filter((finding) => finding.priority === "now").length;
+  const soon = findings.filter((finding) => finding.priority === "soon").length;
+  const duplicates = findings.filter((finding) => finding.raw.duplicate_of).length;
+  if (now > 0) extra.push(badge("now", `now ${now}`));
+  if (soon > 0) extra.push(badge("soon", `soon ${soon}`));
+  if (duplicates > 0) extra.push(badge("track", `ซ้ำ ${duplicates}`));
   get("counts").replaceChildren(...levels.map((level) => {
     const item = element("li", "");
     item.append(badge(level, `${level} ${totals[level]}`));
     return item;
-  }));
+  }), ...extra);
   const targets = Array.isArray(report.targets) ? report.targets : [];
   get("metadata").textContent = [report.tool, report.scan_id, report.mode, report.finished_at, ...targets]
     .filter((item) => typeof item === "string" && item).join(" · ");
@@ -177,10 +194,13 @@ function renderPortfolio() {
     if (state !== "ตรวจสำเร็จ" && state !== "นำเข้ารายงานภายนอก") incomplete++;
     if (entry.report.gate?.failed === true) failedGates.push(entry);
     const active = entry.report.findings.filter((finding) => !finding.status);
-    const severity = levels.find((level) => active.some((finding) => finding.severity === level));
+    // Duplicates are the same issue seen by another scanner; counting them
+    // would inflate every portfolio number.
+    const unique = active.filter((finding) => !finding.duplicate_of);
+    const severity = levels.find((level) => unique.some((finding) => finding.severity === level));
     if (severity === "critical" || severity === "high") urgentScopes++;
 
-    for (const finding of active) {
+    for (const finding of unique) {
       counts[finding.severity]++;
       if (finding.category === "license") {
         const key = finding.rule_id || finding.title;
@@ -197,7 +217,7 @@ function renderPortfolio() {
       if (levels.indexOf(finding.severity) < levels.indexOf(item.severity)) item.severity = finding.severity;
       packages.set(key, item);
     }
-    return { entry, severity, state, total: active.length };
+    return { entry, severity, state, total: unique.length };
   });
 
   get("portfolio-metrics").replaceChildren(...[

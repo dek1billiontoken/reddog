@@ -114,6 +114,9 @@ pub async fn run_nmap(ctx: &ScanContext) -> ScanResult {
         .map_err(ScanError::Skip)?;
     let label = engine.label();
     let mut inv = Invocation::new(engine);
+    if ctx.offline {
+        inv.offline();
+    }
     // -sT: connect scan works unprivileged and inside a capability-dropped container.
     inv.args(["-sT", "-sV", "-Pn", "-T4", "--open", "-oX", "-"]);
     inv.arg("-p").arg(nmap_port_arg(&ctx.port_spec));
@@ -147,6 +150,9 @@ pub async fn run_nuclei(ctx: &ScanContext, web: &[WebService]) -> ScanResult {
         .map_err(ScanError::Skip)?;
     let label = engine.label();
     let mut inv = Invocation::new(engine);
+    if ctx.offline {
+        inv.offline();
+    }
     inv.cache_volume("reddog-nuclei-home", "/root");
     inv.args([
         "-jsonl",

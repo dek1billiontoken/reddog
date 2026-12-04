@@ -292,6 +292,9 @@ pub async fn run_semgrep(ctx: &ScanContext) -> ScanResult {
     let mut all = Vec::new();
     for root in &ctx.paths {
         let mut inv = Invocation::new(engine.clone());
+        if ctx.offline {
+            inv.offline();
+        }
         let target = inv.map_path(root)?;
         inv.args([
             "scan",
@@ -357,6 +360,9 @@ pub async fn run_trivy_fs(ctx: &ScanContext) -> ScanResult {
     let mut all = Vec::new();
     for root in &ctx.paths {
         let mut inv = Invocation::new(engine.clone());
+        if ctx.offline {
+            inv.offline();
+        }
         let target = inv.map_path(root)?;
         inv.args([
             "fs",
@@ -416,6 +422,9 @@ pub async fn run_trivy_image(ctx: &ScanContext) -> ScanResult {
     let mut outcome = Outcome::new(label, Vec::new());
     for image in &ctx.container_images {
         let mut inv = Invocation::new(engine.clone());
+        if ctx.offline {
+            inv.offline();
+        }
         inv.args([
             "image",
             "--scanners",
@@ -530,6 +539,9 @@ pub async fn run_gitleaks(ctx: &ScanContext) -> ScanResult {
     for root in &ctx.paths {
         let root: PathBuf = root.clone();
         let mut inv = Invocation::new(engine.clone());
+        if ctx.offline {
+            inv.offline();
+        }
         let target = inv.map_path(&root)?;
         // `git` mode also scans history; plain directories fall back to `dir`.
         let sub = if external::is_git_repo(&root) {

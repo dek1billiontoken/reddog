@@ -204,8 +204,9 @@ impl ScannerId {
         }
     }
 
-    /// Third-party scanner engines. Off unless `--with-external` / `external = true`,
-    /// so a default scan executes no third-party scanner code or templates.
+    /// Third-party scanner engines (installed binary, else pinned Docker
+    /// image). They run by default; `--no-external` restricts a scan to the
+    /// built-in Rust scanners.
     pub fn is_external(self) -> bool {
         matches!(
             self,

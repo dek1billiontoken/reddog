@@ -6,6 +6,7 @@ mod model;
 mod report;
 mod runner;
 mod scanners;
+mod triage;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ use serde::Serialize;
 
 use config::Config;
 use engine::{ExitCode, ScanRequest};
-use model::Severity;
+use model::{Priority, Severity};
 use report::Format;
 use runner::DockerMode;
 use scanners::{Mode, ScannerId};
@@ -188,9 +189,14 @@ struct ScanArgs {
     /// Directory containing offline vulnerability intelligence (kev.json, epss.*, osv/).
     #[arg(long)]
     intel_dir: Option<PathBuf>,
-    /// Also run third-party engines (semgrep, trivy-*, gitleaks, nmap, nuclei).
+    /// Force third-party engines on (they already run by default unless the
+    /// config sets `external = false`).
     #[arg(long)]
     with_external: bool,
+    /// Run only the built-in Rust scanners; skip semgrep, trivy, gitleaks, nmap
+    /// and nuclei.
+    #[arg(long, conflicts_with = "with_external")]
+    no_external: bool,
     /// Commits inspected by git-history.
     #[arg(long, default_value_t = 1000)]
     git_depth: usize,
@@ -240,6 +246,12 @@ struct FindingsArgs {
     /// Case-insensitive text filter over title, rule, location and CVE.
     #[arg(long)]
     grep: Option<String>,
+    /// Only findings with this fix priority.
+    #[arg(long, value_enum)]
+    priority: Option<Priority>,
+    /// Include findings that duplicate another one.
+    #[arg(long)]
+    include_duplicates: bool,
     /// Include suppressed and baseline findings.
     #[arg(long)]
     all: bool,
@@ -279,12 +291,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 for d in &report {
-                    let opt = if d.opt_in {
-                        " (opt-in: --with-external)"
-                    } else {
-                        ""
-                    };
-                    println!("{:<12} {:<5} {}{opt}", d.scanner, d.domain, d.engine);
+                    let kind = if d.third_party { " (third-party)" } else { "" };
+                    println!("{:<12} {:<5} {}{kind}", d.scanner, d.domain, d.engine);
                 }
             }
             Ok(ExitCode::Ok)
@@ -295,8 +303,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else {
                 for s in list {
-                    let opt = if s.opt_in { " [opt-in]" } else { "" };
-                    println!("{:<12} {:<5} {}{opt}", s.id, s.domain, s.description);
+                    let kind = if s.third_party { " [third-party]" } else { "" };
+                    println!("{:<12} {:<5} {}{kind}", s.id, s.domain, s.description);
                 }
             }
             Ok(ExitCode::Ok)
@@ -305,10 +313,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let rep = report::load(&a.report)?;
             let hits: Vec<_> = engine::query(
                 &rep,
-                a.min_severity,
-                a.scanner.as_deref(),
-                a.grep.as_deref(),
-                a.all,
+                &engine::Query {
+                    min: a.min_severity,
+                    scanner: a.scanner.as_deref(),
+                    text: a.grep.as_deref(),
+                    include_inactive: a.all,
+                    priority: a.priority,
+                    include_duplicates: a.include_duplicates,
+                },
             )
             .into_iter()
             .take(a.limit)
@@ -317,9 +329,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 println!("{}", serde_json::to_string_pretty(&hits)?);
             } else {
                 for f in hits {
+                    let priority = f
+                        .triage
+                        .as_ref()
+                        .map(|t| t.priority.as_str())
+                        .unwrap_or("-");
                     println!(
-                        "{:<8} {:<10} {}  {}",
+                        "{:<8} {:<6} {:<10} {}  {}",
                         f.severity.as_str(),
+                        priority,
                         f.scanner,
                         f.title,
                         f.location
@@ -549,6 +567,7 @@ async fn scan(a: ScanArgs) -> Result<ExitCode> {
     req.offline = a.offline;
     req.intel_dir = a.intel_dir;
     req.with_external = a.with_external;
+    req.no_external = a.no_external;
     req.git_depth = a.git_depth;
     req.baseline = a.baseline;
     req.quiet = a.quiet;
@@ -596,8 +615,8 @@ pub struct ScannerInfo {
     pub domain: &'static str,
     pub description: &'static str,
     pub external_tool: Option<&'static str>,
-    /// Third-party engine; runs only with --with-external or `external = true`.
-    pub opt_in: bool,
+    /// Third-party engine that runs by default (disable with `--no-external`).
+    pub third_party: bool,
 }
 
 pub fn scanner_list() -> Vec<ScannerInfo> {
@@ -612,7 +631,7 @@ pub fn scanner_list() -> Vec<ScannerInfo> {
             },
             description: s.description(),
             external_tool: s.external_tool(),
-            opt_in: s.is_external(),
+            third_party: s.is_external(),
         })
         .collect()
 }
@@ -623,7 +642,7 @@ pub struct DoctorLine {
     pub domain: &'static str,
     pub available: bool,
     pub engine: String,
-    pub opt_in: bool,
+    pub third_party: bool,
 }
 
 pub async fn doctor(mode: DockerMode) -> Vec<DoctorLine> {
@@ -663,7 +682,7 @@ pub async fn doctor(mode: DockerMode) -> Vec<DoctorLine> {
             domain: info.domain,
             available,
             engine,
-            opt_in: info.opt_in,
+            third_party: info.third_party,
         });
     }
     out

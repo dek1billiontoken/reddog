@@ -39,11 +39,10 @@ pub struct Config {
     pub license: LicensePolicy,
     #[serde(default)]
     pub suppress: Vec<Suppression>,
-    /// Allow third-party scanner engines (Semgrep, Trivy, Gitleaks, nmap,
-    /// Nuclei). Off by default: built-in scanners cover the same ground
-    /// without executing third-party code or downloaded templates.
+    /// Third-party scanner engines (Semgrep, Trivy, Gitleaks, nmap, Nuclei).
+    /// Enabled by default; set `false` to run only the built-in Rust scanners.
     #[serde(default)]
-    pub external: bool,
+    pub external: Option<bool>,
     /// Never call vulnerability-intelligence APIs (OSV, KEV, EPSS).
     #[serde(default)]
     pub offline: bool,

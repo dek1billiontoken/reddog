@@ -122,6 +122,8 @@ pub struct Invocation {
     volumes: Vec<(String, String)>,
     envs: Vec<(String, String)>,
     stdin: Option<Vec<u8>>,
+    /// Never let Docker pull an image (offline scans).
+    offline: bool,
 }
 
 #[derive(Debug)]
@@ -139,7 +141,14 @@ impl Invocation {
             volumes: Vec::new(),
             envs: Vec::new(),
             stdin: None,
+            offline: false,
         }
+    }
+
+    /// Forbid Docker from pulling the image, so `--offline` makes no requests.
+    pub fn offline(&mut self) -> &mut Self {
+        self.offline = true;
+        self
     }
 
     /// Environment variable for the tool process (or container).
@@ -226,6 +235,9 @@ impl Invocation {
             Engine::Docker { image, entrypoint } => {
                 let mut c = Command::new("docker");
                 c.args(["run", "--rm", "--name", &container_name]);
+                if self.offline {
+                    c.arg("--pull=never");
+                }
                 c.args(["--security-opt", "no-new-privileges", "--cap-drop", "ALL"]);
                 if stdin_data.is_some() {
                     c.arg("-i");

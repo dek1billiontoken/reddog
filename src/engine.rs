@@ -10,12 +10,13 @@ use ipnet::IpNet;
 use serde::Serialize;
 
 use crate::config::{self, Config};
-use crate::model::{Finding, Gate, Report, RunStatus, Severity, Summary};
+use crate::model::{Finding, Gate, Priority, Report, RunStatus, Severity, Summary};
 use crate::report::{self, Format};
 use crate::runner::DockerMode;
 use crate::scanners::code::validate_image_ref;
 use crate::scanners::host::{ports, ssh_audit, targets};
 use crate::scanners::{self, Mode, SbomFormat, ScanContext, ScannerId};
+use crate::triage;
 
 #[derive(Debug, Clone)]
 pub struct ScanRequest {
@@ -53,8 +54,11 @@ pub struct ScanRequest {
     pub offline: bool,
     /// Directory containing offline vulnerability intelligence (kev.json, epss.*, osv/).
     pub intel_dir: Option<PathBuf>,
-    /// Allow third-party scanner engines.
+    /// Allow third-party scanner engines (deprecated: they run by default;
+    /// this still forces them on when the config disables them).
     pub with_external: bool,
+    /// Skip third-party scanner engines and run only built-in Rust scanners.
+    pub no_external: bool,
     pub git_depth: usize,
 }
 
@@ -91,6 +95,7 @@ impl ScanRequest {
             offline: false,
             intel_dir: None,
             with_external: false,
+            no_external: false,
             git_depth: 1000,
         }
     }
@@ -133,6 +138,16 @@ fn allowed_networks(cfg: &Config) -> Result<Vec<IpNet>> {
         }
     }
     Ok(nets)
+}
+
+/// Third-party engines run by default; the config can opt out and the flags
+/// can override either way. `--no-external` always wins.
+fn external_enabled(with_external: bool, no_external: bool, config: Option<bool>) -> bool {
+    if no_external {
+        false
+    } else {
+        with_external || config.unwrap_or(true)
+    }
 }
 
 pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
@@ -200,7 +215,7 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         Vec::new()
     };
 
-    let external = req.with_external || cfg.external;
+    let external = external_enabled(req.with_external, req.no_external, cfg.external);
     let offline = req.offline || cfg.offline;
     let osv_url = cfg
         .osv_url
@@ -219,13 +234,32 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
     crate::intel::http::Url::parse(&epss_url).context("epss_url")?;
     let intel_dir =
         crate::intel::resolve_intel_dir(req.intel_dir.as_deref(), cfg.intel_dir.as_deref());
-    // Naming an external scanner in --only is an explicit opt-in for it.
+    // Naming an external scanner in --only is enough to run it, unless
+    // --no-external forbids third-party engines outright.
     let selected: Vec<ScannerId> = ScannerId::ALL
         .into_iter()
         .filter(|id| req.only.is_empty() || req.only.contains(id))
-        .filter(|id| external || !id.is_external() || req.only.contains(id))
+        .filter(|id| !id.is_external() || (!req.no_external && (external || req.only.contains(id))))
         .filter(|id| !req.skip.contains(id) && !cfg.skip.contains(id))
         .collect();
+
+    // Say so when --no-external silently drops a scanner the user named,
+    // otherwise an empty result looks like a clean scan.
+    let mut selection_warnings = Vec::new();
+    if req.no_external {
+        let dropped: Vec<&str> = req
+            .only
+            .iter()
+            .filter(|id| id.is_external())
+            .map(|id| id.name())
+            .collect();
+        if !dropped.is_empty() {
+            selection_warnings.push(format!(
+                "--no-external skipped requested third-party scanner(s): {}",
+                dropped.join(", ")
+            ));
+        }
+    }
 
     let started_at = Utc::now();
     let scan_id = format!(
@@ -307,13 +341,16 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
     }
 
     let baseline = req.baseline.as_deref().map(report::load).transpose()?;
-    let mut warnings = config::apply_policy(
+    let mut warnings = selection_warnings;
+    warnings.extend(config::apply_policy(
         &mut findings,
         &cfg.suppress,
         baseline.as_ref(),
         started_at.date_naive(),
-    );
+    ));
     warnings.extend(intel_warnings);
+
+    triage::annotate(&mut findings);
 
     let mut scope = Vec::new();
     if code_scan {
@@ -412,6 +449,9 @@ pub struct CompactFinding<'a> {
     /// FIRST EPSS exploitation probability (0-1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub epss: Option<f64>,
+    /// Fix order: `now`, `soon` or `track`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<&'a str>,
 }
 
 impl<'a> CompactFinding<'a> {
@@ -426,15 +466,33 @@ impl<'a> CompactFinding<'a> {
             remediation: f.remediation.as_deref(),
             kev: f.exploit.as_ref().is_some_and(|e| e.kev),
             epss: f.exploit.as_ref().and_then(|e| e.epss),
+            priority: f.triage.as_ref().map(|t| t.priority.as_str()),
         }
     }
 }
 
-/// Triage order: severity, then known exploitation, then exploit likelihood.
-fn triage_key(f: &Finding) -> (Severity, bool, u32) {
+/// Fix order: the triage priority first, then severity, then exploitation.
+fn triage_key(
+    f: &Finding,
+) -> (
+    Priority,
+    std::cmp::Reverse<Severity>,
+    bool,
+    std::cmp::Reverse<u32>,
+) {
+    let priority = f
+        .triage
+        .as_ref()
+        .map(|t| t.priority)
+        .unwrap_or(Priority::Track);
     let kev = f.exploit.as_ref().is_some_and(|e| e.kev);
     let epss = f.exploit.as_ref().and_then(|e| e.epss).unwrap_or(0.0);
-    (f.severity, kev, (epss * 1_000_000.0) as u32)
+    (
+        priority,
+        std::cmp::Reverse(f.severity),
+        kev,
+        std::cmp::Reverse((epss * 1_000_000.0) as u32),
+    )
 }
 
 pub fn agent_summary(out: &ScanOutput, top: usize) -> AgentSummary<'_> {
@@ -468,9 +526,11 @@ pub fn agent_summary(out: &ScanOutput, top: usize) -> AgentSummary<'_> {
                 .report
                 .findings
                 .iter()
-                .filter(|f| f.is_active() && f.severity >= Severity::Medium)
+                .filter(|f| {
+                    f.is_active() && f.duplicate_of.is_none() && f.severity >= Severity::Medium
+                })
                 .collect();
-            active.sort_by_key(|f| std::cmp::Reverse(triage_key(f)));
+            active.sort_by_key(|f| triage_key(f));
             active
                 .into_iter()
                 .take(top)
@@ -524,19 +584,32 @@ pub fn diff<'a>(base: &'a Report, head: &'a Report) -> Diff<'a> {
 }
 
 /// Filters findings from a saved report (used by `reddog findings`).
-pub fn query<'a>(
-    report: &'a Report,
-    min: Severity,
-    scanner: Option<&str>,
-    text: Option<&str>,
-    include_inactive: bool,
-) -> Vec<&'a Finding> {
+pub struct Query<'a> {
+    pub min: Severity,
+    pub scanner: Option<&'a str>,
+    pub text: Option<&'a str>,
+    pub include_inactive: bool,
+    pub priority: Option<Priority>,
+    pub include_duplicates: bool,
+}
+
+pub fn query<'a>(report: &'a Report, q: &Query<'_>) -> Vec<&'a Finding> {
+    let Query {
+        min,
+        scanner,
+        text,
+        include_inactive,
+        priority,
+        include_duplicates,
+    } = *q;
     let text = text.map(str::to_ascii_lowercase);
     report
         .findings
         .iter()
         .filter(|f| include_inactive || f.is_active())
         .filter(|f| f.severity >= min)
+        .filter(|f| include_duplicates || f.duplicate_of.is_none())
+        .filter(|f| priority.is_none_or(|p| f.triage.as_ref().is_some_and(|t| t.priority == p)))
         .filter(|f| scanner.is_none_or(|s| f.scanner == s))
         .filter(|f| {
             text.as_ref().is_none_or(|t| {
@@ -552,4 +625,19 @@ pub fn query<'a>(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::external_enabled;
+
+    #[test]
+    fn third_party_engines_default_on_and_flags_win() {
+        assert!(external_enabled(false, false, None));
+        assert!(external_enabled(false, false, Some(true)));
+        assert!(!external_enabled(false, false, Some(false)));
+        assert!(external_enabled(true, false, Some(false)));
+        assert!(!external_enabled(true, true, Some(true)));
+        assert!(!external_enabled(false, true, None));
+    }
 }

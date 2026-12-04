@@ -29,9 +29,9 @@ skip = ["nuclei"]
 semgrep_config = ["p/default", "p/owasp-top-ten"]
 
 # Third-party engines (semgrep, trivy-fs, trivy-image, gitleaks, nmap, nuclei)
-# are off by default; built-in scanners cover the same ground without running
-# third-party code or downloaded templates. Naming one in --only also enables it.
-external = false
+# run by default: the native binary when installed, otherwise the pinned Docker
+# image. Set false to run only the built-in Rust scanners.
+# external = true
 
 # Never make outbound requests to vulnerability-intelligence APIs (OSV, CISA KEV, FIRST EPSS).
 # When offline = true, reddog still reads local caches/bundles from intel_dir if present.
@@ -46,7 +46,7 @@ offline = false
 # kev_url = "https://intel.corp.local/cisa/known_exploited_vulnerabilities.json"
 # epss_url = "https://intel.corp.local/first/epss"
 
-# Local caches/templates for opt-in external engines in offline environments.
+# Local caches/templates for the external engines in offline environments.
 # trivy_cache_dir = "/opt/trivy-cache"
 # nuclei_templates = "/opt/nuclei-templates"
 
@@ -61,7 +61,7 @@ deny = ["AGPL-3.0", "GPL-3.0", "SSPL"]     # always reported as high
 allow = ["MIT", "Apache-2.0", "BSD", "ISC"] # never reported
 min_severity = "medium"                    # built-in: restricted (GPL/LGPL) and stricter
 
-# Pinned images for the opt-in external engines; point at an internal mirror if needed.
+# Pinned images for the external engines; point at an internal mirror if needed.
 [images]
 trivy = "aquasec/trivy:0.76.2"
 semgrep = "semgrep/semgrep:1.187.0"

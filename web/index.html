@@ -24,13 +24,19 @@
   input::file-selector-button { margin-right: .65rem; }
   button:disabled { background: #5d4e47; cursor: wait; }
   :focus-visible { outline: 3px solid #982b22; outline-offset: 3px; }
-  .filters { display: grid; grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)); gap: .8rem; }
+  .filters { display: grid; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); gap: .8rem; }
   .counts { display: flex; flex-wrap: wrap; gap: .5rem; padding: 0; list-style: none; }
   .badge { display: inline-block; font-size: .82rem; font-weight: 750; padding: .2rem .54rem; border-radius: 4px; background: #e8ded1; }
-  .critical { background: #81231d; color: white; }
-  .high { background: #f5d7cb; color: #79251b; }
-  .medium { background: #f7e4ba; color: #614100; }
-  .low { background: #e3e8d6; color: #3c4c25; }
+  .badge.critical { background: #81231d; color: white; }
+  .badge.high { background: #f5d7cb; color: #79251b; }
+  .badge.medium { background: #f7e4ba; color: #614100; }
+  .badge.low { background: #e3e8d6; color: #3c4c25; }
+  .badge.now { background: #81231d; color: white; }
+  .badge.soon { background: #f5d7cb; color: #79251b; }
+  .badge.track { background: #ede0cc; color: #5d4e47; }
+  summary .badge + .badge { margin-inline-start: .4rem; }
+  .check { display: flex; align-items: center; gap: .5rem; font-weight: 650; }
+  input[type="checkbox"] { width: auto; }
   details { border-top: 1px solid #d8cbbb; padding: .8rem 0; overflow-wrap: anywhere; }
   summary { cursor: pointer; line-height: 1.65; font-weight: 650; }
   summary .badge { margin-inline-end: .6rem; }
@@ -117,6 +123,10 @@
         <label>สถานะ <select id="status">
           <option value="">ทั้งหมด</option><option value="active">Active</option>
           <option value="baseline">Baseline</option><option value="suppressed">Suppressed</option>
+        </select></label>
+        <label>ลำดับความสำคัญ <select id="priority">
+          <option value="">ทั้งหมด</option><option value="now">Now</option>
+          <option value="soon">Soon</option><option value="track">Track</option>
         </select></label>
       </div>
       <p id="result" role="status" class="muted"></p>

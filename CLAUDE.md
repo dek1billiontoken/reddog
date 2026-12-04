@@ -11,7 +11,8 @@ cargo build --release                                   # target/release/reddog(
 
 ## Layout
 
-- `src/engine.rs` — the only entry point for scans (CLI calls `execute`). Validation, `--authorized`, `allowed_networks`, policy, gate live here. Do not bypass it.
+- `src/engine.rs` - the only entry point for scans (CLI calls `execute`). Validation, `--authorized`, `allowed_networks`, policy, gate live here. Do not bypass it.
+- `src/triage.rs` - fix order (`now`/`soon`/`track`) from KEV/EPSS/severity and duplicate marking across scanners. Never drops findings: duplicates only gain `duplicate_of`.
 - `src/scanners/mod.rs` — registry (`ScannerId`) and orchestration. Host phase order: ports ∥ nmap ∥ ssh-audit ∥ udp → web ∥ tls → nuclei.
 - `src/scanners/{code,host}/` — one module per scanner. Built-in rules and external tool parsers are pure functions with tests; keep it that way when adding a scanner.
 - `src/scanners/network.rs` — `network` mode: reads local interfaces and routes through OS utilities and writes `network-inventory.json`. Read-only, never contacts another host.
@@ -27,7 +28,7 @@ cargo build --release                                   # target/release/reddog(
 - Anything that becomes a process argument (targets, ssh destinations, ports) is validated first — no option injection.
 - stdout is reserved for `--json` output; diagnostics go to stderr.
 - Verify crate/image versions before bumping (`cargo search`, Docker Hub tags API); never guess.
-- Supply chain: the default scan executes no third-party scanner code. Network access fetches data only (OSV, KEV, EPSS) over validated HTTPS; never download and run code or templates. New third-party engines must return true from `ScannerId::is_external` (opt-in via `--with-external`).
+- Supply chain: third-party engines (Semgrep, Trivy, Gitleaks, nmap, Nuclei) run by default — native binary when installed, otherwise the pinned Docker image; `--no-external` / `external = false` restricts a scan to built-in Rust scanners. A new third-party engine must return true from `ScannerId::is_external`. Intel fetching stays data-only (OSV, KEV, EPSS) over validated HTTPS.
 - `--offline` must mean zero outbound requests.
 
 ## Adding a scanner

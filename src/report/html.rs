@@ -3,7 +3,7 @@
 
 use html_escape::encode_text as esc;
 
-use crate::model::{FindingStatus, Report, RunStatus, Severity};
+use crate::model::{FindingStatus, Priority, Report, RunStatus, Severity};
 
 const STYLE: &str = r#"
 :root{--bg:#f7f7f8;--fg:#1b1d22;--muted:#5f6573;--card:#fff;--line:#e3e5ea;
@@ -22,16 +22,22 @@ td.loc{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:bre
 details summary{cursor:pointer}details p{margin:6px 0;color:var(--muted);white-space:pre-wrap}
 .controls{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}input,select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
 .tag{font-size:11px;border:1px solid var(--line);border-radius:4px;padding:1px 5px;color:var(--muted)}
+.prio{font-weight:700;font-size:11px;text-transform:uppercase;letter-spacing:.04em;padding:1px 6px;border-radius:4px;border:1px solid var(--line)}
+.prio.now{color:#fff;background:var(--crit);border-color:var(--crit)}
+.prio.soon{color:var(--high);border-color:var(--high)}
+.prio.track{color:var(--muted)}
 .wrap{overflow-x:auto}
 "#;
 
 const SCRIPT: &str = r#"
 const q=document.getElementById('q'),s=document.getElementById('sev'),st=document.getElementById('st');
+const pr=document.getElementById('pr'),dup=document.getElementById('dup');
 const order={info:0,low:1,medium:2,high:3,critical:4};
-function apply(){const t=q.value.toLowerCase(),min=order[s.value],state=st.value;
+function apply(){const t=q.value.toLowerCase(),min=order[s.value],state=st.value,prio=pr.value,hideDup=dup.checked;
 document.querySelectorAll('#findings tbody tr').forEach(r=>{const ok=r.textContent.toLowerCase().includes(t)
-&&order[r.dataset.sev]>=min&&(state==='all'||r.dataset.state===state);r.style.display=ok?'':'none';});}
-[q,s,st].forEach(e=>e.addEventListener('input',apply));apply();
+&&order[r.dataset.sev]>=min&&(state==='all'||r.dataset.state===state)
+&&(prio==='all'||r.dataset.prio===prio)&&(!hideDup||r.dataset.dup!=='1');r.style.display=ok?'':'none';});}
+[q,s,st,pr,dup].forEach(e=>e.addEventListener('input',apply));apply();
 "#;
 
 pub fn render(r: &Report) -> String {
@@ -64,8 +70,28 @@ pub fn render(r: &Report) -> String {
         ));
     }
     h.push_str(&format!(
-        "<div class=\"card\"><span class=\"sev info\">suppressed / baseline</span><b>{} / {}</b></div></div>",
+        "<div class=\"card\"><span class=\"sev info\">suppressed / baseline</span><b>{} / {}</b></div>",
         r.summary.suppressed, r.summary.baseline
+    ));
+    h.push_str(&format!(
+        "<div class=\"card\"><span class=\"prio now\">now</span><b>{}</b></div>",
+        r.summary
+            .by_priority
+            .get(&Priority::Now)
+            .copied()
+            .unwrap_or(0)
+    ));
+    h.push_str(&format!(
+        "<div class=\"card\"><span class=\"prio soon\">soon</span><b>{}</b></div>",
+        r.summary
+            .by_priority
+            .get(&Priority::Soon)
+            .copied()
+            .unwrap_or(0)
+    ));
+    h.push_str(&format!(
+        "<div class=\"card\"><span class=\"prio track\">duplicates</span><b>{}</b></div></div>",
+        r.summary.duplicates
     ));
 
     h.push_str("<h2>Scanner coverage</h2><div class=\"wrap\"><table><thead><tr><th>Scanner</th><th>Engine</th><th>Status</th><th>Findings</th><th>Duration</th></tr></thead><tbody>");
@@ -101,19 +127,50 @@ pub fn render(r: &Report) -> String {
     h.push_str("<input id=\"q\" type=\"search\" placeholder=\"Filter text, CVE, host, file…\" aria-label=\"Filter\">");
     h.push_str("<select id=\"sev\" aria-label=\"Minimum severity\"><option value=\"info\">All severities</option><option value=\"low\">Low+</option><option value=\"medium\" selected>Medium+</option><option value=\"high\">High+</option><option value=\"critical\">Critical</option></select>");
     h.push_str("<select id=\"st\" aria-label=\"Status\"><option value=\"active\" selected>Active</option><option value=\"suppressed\">Suppressed</option><option value=\"baseline\">Baseline</option><option value=\"all\">All</option></select>");
-    h.push_str("</div><div class=\"wrap\"><table id=\"findings\"><thead><tr><th>Severity</th><th>Finding</th><th>Location</th><th>Scanner</th></tr></thead><tbody>");
+    h.push_str("<select id=\"pr\" aria-label=\"Priority\"><option value=\"all\" selected>All priorities</option><option value=\"now\">Now</option><option value=\"soon\">Soon</option><option value=\"track\">Track</option></select>");
+    h.push_str(
+        "<label class=\"tag\"><input id=\"dup\" type=\"checkbox\" checked> Hide duplicates</label>",
+    );
+    h.push_str("</div><div class=\"wrap\"><table id=\"findings\"><thead><tr><th>Severity</th><th>Priority</th><th>Finding</th><th>Location</th><th>Scanner</th></tr></thead><tbody>");
     for f in &r.findings {
         let state = match &f.status {
             None => "active",
             Some(FindingStatus::Suppressed { .. }) => "suppressed",
             Some(FindingStatus::Baseline) => "baseline",
         };
+        let priority = f
+            .triage
+            .as_ref()
+            .map(|t| t.priority)
+            .unwrap_or(Priority::Track);
+        let priority_tag = format!(
+            "<span class=\"prio {}\">{}</span>",
+            priority.as_str(),
+            priority.as_str()
+        );
         h.push_str(&format!(
-            "<tr data-sev=\"{0}\" data-state=\"{1}\"><td><span class=\"sev {0}\">{0}</span></td><td><details><summary>{2}</summary>",
+            "<tr data-sev=\"{0}\" data-state=\"{1}\" data-prio=\"{3}\" data-dup=\"{5}\"><td><span class=\"sev {0}\">{0}</span></td><td>{4}</td><td><details><summary>{2}</summary>",
             f.severity.as_str(),
             state,
-            esc(&f.title)
+            esc(&f.title),
+            priority.as_str(),
+            priority_tag,
+            if f.duplicate_of.is_some() { "1" } else { "0" }
         ));
+        if let Some(triage) = &f.triage
+            && !triage.reasons.is_empty()
+        {
+            h.push_str(&format!(
+                "<p><b>Why:</b> {}</p>",
+                esc(&triage.reasons.join(", "))
+            ));
+        }
+        if let Some(primary) = &f.duplicate_of {
+            h.push_str(&format!(
+                "<p><b>Duplicate of:</b> <span class=\"tag\">fp {}</span></p>",
+                esc(primary)
+            ));
+        }
         if !f.description.is_empty() {
             h.push_str(&format!("<p>{}</p>", esc(&f.description)));
         }

@@ -55,6 +55,10 @@ fn walk(root: &Path, include_ignored: bool, inventory: bool) -> Vec<PathBuf> {
 }
 
 /// UTF-8 text content, or None for large, binary or unreadable files.
+///
+/// A UTF-8 BOM is stripped: editors and Windows tooling add one, and a BOM
+/// makes strict JSON/TOML parsers see an invalid document (silently losing a
+/// whole lockfile).
 pub fn read_text(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() > MAX_FILE_BYTES {
@@ -65,7 +69,8 @@ pub fn read_text(path: &Path) -> Option<String> {
     if buf.iter().take(8192).any(|b| *b == 0) {
         return None;
     }
-    String::from_utf8(buf).ok()
+    let text = String::from_utf8(buf).ok()?;
+    Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
 /// Path relative to the scan root with forward slashes (stable across OSes,
@@ -75,4 +80,22 @@ pub fn display(root: &Path, path: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_text_strips_utf8_bom_and_rejects_binary() {
+        let dir = std::env::temp_dir().join(format!("reddog-walk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bom = dir.join("bom.json");
+        std::fs::write(&bom, b"\xef\xbb\xbf{\"a\":1}").unwrap();
+        assert_eq!(read_text(&bom).as_deref(), Some("{\"a\":1}"));
+        let binary = dir.join("bin.dat");
+        std::fs::write(&binary, b"AB\x00CD").unwrap();
+        assert!(read_text(&binary).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

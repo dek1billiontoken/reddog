@@ -70,7 +70,9 @@ pub fn build(report: &Report) -> Value {
             "message": { "text": if f.description.is_empty() { f.title.clone() } else { format!("{}: {}", f.title, f.description) } },
             "locations": [location],
             "partialFingerprints": { "reddog/v1": f.fingerprint },
-            "properties": { "severity": f.severity, "scanner": f.scanner, "cve": f.cve },
+            "properties": { "severity": f.severity, "scanner": f.scanner, "cve": f.cve,
+                "priority": f.triage.as_ref().map(|t| t.priority.as_str()),
+                "duplicateOf": f.duplicate_of },
         });
         match &f.status {
             Some(FindingStatus::Suppressed { reason }) => {

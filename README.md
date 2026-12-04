@@ -13,11 +13,11 @@
 
 ## ทำไมต้อง reddog
 
-- **ไม่รันโค้ดของ scanner คนอื่น** — scanner หลักทุกตัวเป็น built-in Rust ดึงจากภายนอกแค่ *ข้อมูล* (OSV, CISA KEV, FIRST EPSS) ไม่ดาวน์โหลดโค้ดหรือ template มารัน engine ภายนอกเปิดได้เมื่อสั่งเท่านั้น
+- **scanner หลักเป็น built-in Rust** — ใช้งานได้ทันทีโดยไม่ต้องพึ่งเครื่องมือภายนอก และรัน third-party engine (Semgrep, Trivy, Gitleaks, nmap, Nuclei) เพิ่มเป็นค่าเริ่มต้นเมื่อมีไบนารีหรือ Docker ที่ pin เวอร์ชัน ปิดได้ด้วย `--no-external`
 - **ครบในตัวเดียว** — port/TLS/web/UDP/SSH audit ฝั่งเครื่อง และ secrets, SAST, IaC, CVE ของ dependency, license, SBOM, container image, binary ฝั่งโค้ด
 - **ใช้ในเครื่องปิดได้** — `--offline` คือไม่ออกเน็ตเลยจริง ๆ อ่านฐานข้อมูลจาก Offline Intel Bundle แทน
 - **พร้อมสำหรับ CI และ AI agent** — `--json` บน stdout, exit code คงที่, SARIF 2.1.0 และ guardrail ที่บังคับในโค้ด
-- **จัดลำดับตามการโจมตีจริง** — ทุก finding ที่มี CVE ถูกเติม KEV/EPSS และบล็อกด้วย `--fail-on-kev` ได้
+- **จัดลำดับตามการโจมตีจริง** — ทุก finding ที่มี CVE ถูกเติม KEV/EPSS, ให้ priority `now`/`soon`/`track`, ยุบรายการซ้ำ และบล็อกด้วย `--fail-on-kev` ได้
 
 ## เริ่มต้นใช้งาน
 
@@ -69,11 +69,11 @@ reddog scan
 | `web` | host | HSTS / CSP, redirect HTTP→HTTPS และ downgrade, cookie, CORS, ไฟล์อ่อนไหว | ✅ |
 | `ssh-audit` | host | audit ภายในเครื่อง Linux ผ่าน OpenSSH (key auth) | ✅ เมื่อให้ `--ssh` |
 | `network-inventory` | network | อ่านข้อมูลเครือข่ายในเครื่องบน Windows, Linux และ macOS ด้วยคำสั่งของระบบ | ✅ |
-| `semgrep` | code | `semgrep` / `semgrep/semgrep:1.187.0` | opt-in |
-| `trivy-fs`, `trivy-image` | code | `trivy` / `aquasec/trivy:0.76.2` | opt-in |
-| `gitleaks` | code | `gitleaks` / `zricethezav/gitleaks:v8.30.1` | opt-in |
-| `nmap` | host | `nmap` / `instrumentisto/nmap:7.98` | opt-in |
-| `nuclei` | host | `nuclei` / `projectdiscovery/nuclei:v3.11.1` | opt-in |
+| `semgrep` | code | `semgrep` / `semgrep/semgrep:1.187.0` | third-party (default) |
+| `trivy-fs`, `trivy-image` | code | `trivy` / `aquasec/trivy:0.76.2` | third-party (default) |
+| `gitleaks` | code | `gitleaks` / `zricethezav/gitleaks:v8.30.1` | third-party (default) |
+| `nmap` | host | `nmap` / `instrumentisto/nmap:7.98` | third-party (default) |
+| `nuclei` | host | `nuclei` / `projectdiscovery/nuclei:v3.11.1` | third-party (default) |
 
 **Lockfile ที่รองรับ:** `Cargo.lock`, `package-lock.json` / `npm-shrinkwrap.json` (v1–v3), `yarn.lock` (v1 / berry), `pnpm-lock.yaml`,
 `requirements*.txt` (`==`), `poetry.lock`, `Pipfile.lock`, `uv.lock`, `go.mod`, `composer.lock`, `Gemfile.lock`,
@@ -133,8 +133,14 @@ reddog scan -m all -p . -t app.corp.local --authorized --ports top
 
 ```bash
 reddog findings --report reddog-reports/<id>/reddog-report.json --min-severity high
+reddog findings --report reddog-reports/<id>/reddog-report.json --priority now   # ต้องแก้รอบนี้
 reddog diff --base old/reddog-report.json --head new/reddog-report.json    # new / fixed
 ```
+
+ทุกรายการมี **triage** ในตัวรายงาน: `priority` (`now` / `soon` / `track`), `reasons` (CISA KEV, EPSS, secret หลุด)
+และ `duplicate_of` เมื่อ CVE เดียวกันถูกพบจากหลาย scanner (เช่น `deps` กับ `image`) — รายการซ้ำยังถูกเก็บไว้
+เพื่อให้ fingerprint/baseline/suppression คงที่ แต่ไม่ถูกนับในหน้ารายการหลักและ top issues
+`findings` ซ่อนรายการซ้ำเป็นค่าเริ่มต้น ใช้ `--include-duplicates` เมื่อต้องการเห็นทั้งหมด
 
 ### Exit codes
 
@@ -171,9 +177,10 @@ reddog diff --base old/reddog-report.json --head new/reddog-report.json    # new
   - อ่านฐานข้อมูลจาก `--intel-dir` / `intel_dir` / `REDDOG_INTEL_DIR` (`kev.json`, `epss.json` / `epss.csv`, `osv/`) อัตโนมัติ
     ถ้าไม่มีฐาน OSV ในเครื่อง `deps` จะ skip
   - engine ภายนอกถูกบังคับโหมดออฟไลน์ (`trivy --offline-scan --skip-db-update --skip-java-db-update`, `nuclei -no-interactsh`,
-    `nmap` ตัด `vulners`, `semgrep` รับเฉพาะ rule path บนเครื่อง)
-- engine ภายนอก (Semgrep, Trivy, Gitleaks, nmap, Nuclei) **ปิดไว้** เปิดด้วย `--with-external` / `external = true` หรือระบุชื่อใน `--only`
-  ใช้ไบนารีในเครื่องก่อน ไม่มีจึงใช้ Docker image ที่ pin เวอร์ชัน (`--cap-drop ALL`, mount แบบ read-only)
+    `nmap` ตัด `vulners`, `semgrep` รับเฉพาะ rule path บนเครื่อง) และ Docker ถูกสั่ง `--pull=never` จึงไม่ดึง image จากเน็ต
+- engine ภายนอก (Semgrep, Trivy, Gitleaks, nmap, Nuclei) **รันเป็นค่าเริ่มต้น** ใช้ไบนารีในเครื่องก่อน ไม่มีจึงใช้ Docker image ที่ pin เวอร์ชัน (`--cap-drop ALL`, mount แบบ read-only)
+  ถ้าต้องการเฉพาะ scanner ที่เขียนด้วย Rust ล้วน ใช้ `--no-external` หรือ `external = false` ใน `reddog.toml`
+  (`--with-external` ยังใช้ได้ เพื่อบังคับเปิดเมื่อ config ปิดไว้)
 
 เตรียม **Offline Intel Bundle** จากเครื่องที่มีเน็ต แล้วนำไปใช้ในเครื่องปิด:
 
@@ -236,12 +243,12 @@ powershell -NoProfile -File ./scripts/compare-public-advisories.ps1 -Reddog ./ta
 |---|---|---|---|
 | CVE ของ dependency | ✅ `deps` + OSV | ✅ | Black Duck มีฐาน BDSA ของตัวเอง; OSV รวม GHSA / PyPA / RustSec / Go / NVD alias |
 | จัดลำดับตามการโจมตีจริง | ✅ KEV + EPSS, `--fail-on-kev` | ✅ | |
-| Container image | ✅ `image` (Debian / Ubuntu / Alpine + lockfile ใน image) | ✅ | RPM distro ยังไม่รองรับ — ใช้ `trivy-image` (opt-in) |
+| Container image | ✅ `image` (Debian / Ubuntu / Alpine + lockfile ใน image) | ✅ | RPM distro ยังไม่รองรับ — ใช้ `trivy-image` (third-party) |
 | License compliance + policy | ✅ `license` + `[license]` | ✅ | Black Duck มี legal report และ obligation tracking ละเอียดกว่า |
 | SBOM CycloneDX / SPDX | ✅ ส่งออกและอ่านได้ทั้งสองแบบ | ✅ | `compare-sbom` ใช้ SBOM ที่ Black Duck export เป็นฝั่งอ้างอิงได้ |
 | Policy, ข้อยกเว้นมีวันหมดอายุ, baseline | ✅ `reddog.toml`, `--baseline` | ✅ | Black Duck มี approval workflow บน UI |
 | CI gate | ✅ exit code, SARIF และ gate ที่บันทึกในรายงาน | ✅ | หน้าเว็บแสดงขอบเขตที่ไม่ผ่าน gate พร้อมเกณฑ์ที่ใช้ |
-| SAST | ⚠️ rule pack + taint ภายในไฟล์ (Semgrep opt-in) | ➕ Coverity (ขายแยก) | ยังไม่ตาม flow ข้ามฟังก์ชัน / ข้ามไฟล์ |
+| SAST | ⚠️ rule pack + taint ภายในไฟล์ (Semgrep third-party) | ➕ Coverity (ขายแยก) | ยังไม่ตาม flow ข้ามฟังก์ชัน / ข้ามไฟล์ |
 | Secrets (รวม git history) | ✅ | ⚠️ จำกัด | |
 | IaC / Dockerfile / k8s | ✅ | ⚠️ จำกัด | |
 | สแกนเครื่อง / network / TLS / web | ✅ host mode + `network` (interface/route ของเครื่องที่รัน) | ❌ | นอกขอบเขต Black Duck |
@@ -301,7 +308,7 @@ STM32CubeC0 มี commit ของ submodule ใน Git แต่ยังไ�
 - **`udp`** — probe เฉพาะบริการที่รู้จัก (53, 123, 161, 1900, 11211) รายงานเฉพาะบริการที่ตอบกลับ ไม่ใช่ port scan ทั่วไป
   (filtered กับ closed แยกไม่ออก); `nmap` ใช้ TCP connect `-sT`
 - **`ssh-audit`** — รองรับเฉพาะ Linux/POSIX; การตรวจที่ต้องใช้ root จะข้ามถ้าไม่มี passwordless sudo
-- CVE จาก nmap/vulners (opt-in) จับคู่จากเวอร์ชัน อาจ false positive ถ้า distro backport patch
+- CVE จาก nmap/vulners (third-party) จับคู่จากเวอร์ชัน อาจ false positive ถ้า distro backport patch
 
 ## พัฒนา
 

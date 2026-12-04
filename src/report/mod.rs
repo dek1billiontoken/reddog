@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 
-use crate::model::{Report, RunStatus, Severity};
+use crate::model::{Priority, Report, RunStatus, Severity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
@@ -91,18 +91,42 @@ pub fn console_summary(report: &Report) -> String {
             sm.by_severity.get(&sev).copied().unwrap_or(0)
         ));
     }
-    let top: Vec<_> = report
+    if !sm.by_priority.is_empty() {
+        s.push_str(&format!(
+            "\nActionable: {} (now {}, soon {}) · duplicates merged {}\n",
+            sm.actionable,
+            sm.by_priority.get(&Priority::Now).copied().unwrap_or(0),
+            sm.by_priority.get(&Priority::Soon).copied().unwrap_or(0),
+            sm.duplicates
+        ));
+    }
+    let mut top: Vec<_> = report
         .findings
         .iter()
-        .filter(|f| f.is_active() && f.severity >= Severity::High)
-        .take(15)
+        .filter(|f| f.is_active() && f.duplicate_of.is_none() && f.severity >= Severity::High)
         .collect();
+    top.sort_by_key(|f| {
+        (
+            f.triage
+                .as_ref()
+                .map(|t| t.priority)
+                .unwrap_or(Priority::Track),
+            std::cmp::Reverse(f.severity),
+        )
+    });
     if !top.is_empty() {
+        top.truncate(15);
         s.push_str("\nTop issues:\n");
         for f in top {
+            let priority = f
+                .triage
+                .as_ref()
+                .map(|t| t.priority.as_str())
+                .unwrap_or("-");
             s.push_str(&format!(
-                "  [{}] {} — {} ({})\n",
+                "  [{} · {}] {} — {} ({})\n",
                 f.severity.as_str().to_uppercase(),
+                priority,
                 f.title,
                 f.location,
                 f.scanner

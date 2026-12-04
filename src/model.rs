@@ -66,6 +66,37 @@ impl fmt::Display for Severity {
     }
 }
 
+/// Ordering for fixes: `Now` needs attention in this sprint, `Soon` in the
+/// next, `Track` only when it surfaces again.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Now,
+    Soon,
+    Track,
+}
+
+impl Priority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::Now => "now",
+            Priority::Soon => "soon",
+            Priority::Track => "track",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Triage {
+    pub priority: Priority,
+    pub actionable: bool,
+    /// Signals behind the priority, e.g. `CISA KEV` or `EPSS 4%`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
@@ -143,6 +174,13 @@ pub struct Finding {
     pub status: Option<FindingStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exploit: Option<ExploitIntel>,
+    /// Fix order derived from exploitation signals and severity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<Triage>,
+    /// Fingerprint of the finding that represents the same issue. The
+    /// duplicate is kept so baselines and suppressions stay stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<String>,
 }
 
 /// Real-world exploitation signals for the finding's CVEs.
@@ -195,6 +233,8 @@ impl Finding {
             remediation: None,
             status: None,
             exploit: None,
+            triage: None,
+            duplicate_of: None,
         }
     }
 
@@ -323,6 +363,17 @@ pub struct Summary {
     pub active: usize,
     pub suppressed: usize,
     pub baseline: usize,
+    /// Active findings that do not duplicate another finding.
+    #[serde(default)]
+    pub unique_active: usize,
+    /// Active findings collapsed into another finding.
+    #[serde(default)]
+    pub duplicates: usize,
+    /// Active findings with a `now` or `soon` priority.
+    #[serde(default)]
+    pub actionable: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_priority: BTreeMap<Priority, usize>,
     pub by_severity: BTreeMap<Severity, usize>,
 }
 
@@ -339,6 +390,17 @@ impl Summary {
             match &f.status {
                 None => {
                     s.active += 1;
+                    if f.duplicate_of.is_none() {
+                        s.unique_active += 1;
+                    } else {
+                        s.duplicates += 1;
+                    }
+                    if let Some(triage) = &f.triage {
+                        *s.by_priority.entry(triage.priority).or_default() += 1;
+                        if triage.actionable {
+                            s.actionable += 1;
+                        }
+                    }
                     *s.by_severity.entry(f.severity).or_default() += 1;
                 }
                 Some(FindingStatus::Suppressed { .. }) => s.suppressed += 1,
