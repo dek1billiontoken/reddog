@@ -24,6 +24,11 @@ location = "src/scanners/code/secrets.rs"
 reason = "gitleaks: synthetic credentials in the secret scanner unit tests."
 
 [[suppress]]
+rule_id = "generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value"
+location = "src/scanners/code/secrets.rs"
+reason = "semgrep: synthetic AWS key ID in the secret scanner unit tests."
+
+[[suppress]]
 fingerprint = "e9565294f02ac16f46db2e18572f4e34"
 reason = "Synthetic PEM header in the secret scanner unit test."
 
