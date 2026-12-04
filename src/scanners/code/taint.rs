@@ -624,13 +624,18 @@ fn guard_rejects(code: &str, rest: &[(usize, String, String)], lang: Lang) -> bo
         }
         let indent = |s: &str| s.len() - s.trim_start().len();
         let base = indent(code);
-        return rest
+        let suite: Vec<&String> = rest
             .iter()
             .take(GUARD_LOOKAHEAD)
             .map(|(_, _, c)| c)
             .filter(|c| !c.trim().is_empty())
             .take_while(|c| indent(c) > base)
-            .any(|c| body_start(c));
+            .collect();
+        // Only the suite's own level; a nested `if` may not run.
+        let Some(level) = suite.first().map(|c| indent(c)) else {
+            return false;
+        };
+        return suite.iter().any(|c| indent(c) == level && body_start(c));
     }
     let mut stmts = rest.iter().take(GUARD_LOOKAHEAD).map(|(_, _, c)| c.trim());
     if let Some(block) = after.strip_prefix('{') {
@@ -649,6 +654,10 @@ fn guard_rejects(code: &str, rest: &[(usize, String, String)], lang: Lang) -> bo
     // Inside the block: only its top-level statements are the body.
     let mut depth = 1isize;
     for t in stmts {
+        // `}` at the body's level ends it, including `} else {`.
+        if depth == 1 && t.starts_with('}') {
+            return false;
+        }
         if depth == 1 && body_start(t) {
             return true;
         }
@@ -1567,6 +1576,16 @@ mod tests {
             "if (!target.StartsWith(Root))\n{\n    Log(target);\n}\nif (debug) { return Ok(); }",
         );
         assert!(ids("A.cs", &closed).contains(&"taint.cs.path-traversal".to_string()));
+        let else_branch = body(
+            "if (!target.StartsWith(Root)) {\n    Log(target);\n} else {\n    return BadRequest();\n}",
+        );
+        assert!(ids("A.cs", &else_branch).contains(&"taint.cs.path-traversal".to_string()));
+        let nested =
+            py("    if not p.startswith(ROOT):\n        if debug:\n            abort(400)");
+        assert!(
+            !analyze("a.py", &nested).is_empty(),
+            "nested suite may not run"
+        );
         let dedented = py("    if not p.startswith(ROOT):\n        log(p)");
         assert!(
             !analyze("a.py", &dedented).is_empty(),
