@@ -227,7 +227,72 @@ Guardrail ที่บังคับในโค้ด ไม่ได้พึ
   with: { sarif_file: out }
 ```
 
+## วัดความแม่นยำของ scanner
+
+`reddog bench` เป็น regression gate ของ `sast` และ `secrets` บนชุดตัวอย่างสังเคราะห์ที่ระบุคำตอบไว้ใน [bench/example.toml](bench/example.toml)
+
+### รันซ้ำให้ได้ผลเดิม
+
+รันจาก root ของ repo ด้วยคำสั่งเดียวกับที่ CI ใช้บน Linux และ Windows (Git Bash) ตัว benchmark ใช้ค่าเริ่มต้นของ RedDog โดยข้ามการโหลด `reddog.toml` อัตโนมัติ หากระบุ `--config` ให้ใช้ไฟล์ที่ไม่มี `[[suppress]]`
+
+```bash
+mkdir -p target/bench-evidence
+cargo run --locked -- bench \
+  --json --min-recall 1 --min-precision 1 > target/bench-evidence/bench.json
+echo "exit code: $?"
+```
+
+ตัด `--json` และ `> …` ออกเพื่อดูเป็นตาราง และใช้ `--manifest <file>` เพื่อรันชุดทดสอบอื่น `--locked` ใช้ dependency ตาม `Cargo.lock` ตัว benchmark สแกนแบบออฟไลน์ ใช้ scanner ในตัว และไม่ใช้ Docker (การ build ครั้งแรกอาจต้องดาวน์โหลด crate) เมื่อเทียบผลข้ามเครื่องควรบันทึก commit, สถานะ working tree และระบบปฏิบัติการไว้ด้วย
+
+CI รันบน Ubuntu และ Windows แล้วเก็บ `bench.json` และ `exit-code.txt` เป็น artifact `reddog-bench-<os>-<attempt>`
+
+### นับผลอย่างไร
+
+- คิดคะแนนระดับ finding จากผลดิบของ engine รายการที่มีเครื่องหมายสถานะ (suppressed, baseline) หรือถูกระบุว่าซ้ำ (`duplicate_of`) ยังถูกนับ
+- engine ยุบรายการที่ fingerprint เหมือนกันก่อนส่งให้ bench และ fingerprint ไม่รวมเลขบรรทัด ส่วนบรรทัดที่มี `reddog:ignore` ซึ่ง `sast` ข้าม จะไม่มี finding ให้นับ
+- label หนึ่งจับคู่ finding ได้หนึ่งรายการ โดยจับคู่ให้ได้จำนวนมากที่สุดและไม่ขึ้นกับลำดับ finding ที่เหลือคือ FP และ label ที่เหลือคือ FN
+- `recall = TP / (TP + FN)`, `precision = TP / (TP + FP)`, `F1 = 2TP / (2TP + FP + FN)` ค่ารวมคำนวณจากผลรวม TP / FP / FN ของทุก fixture ไม่ใช่ค่าเฉลี่ยของแต่ละชุด
+- ตัวหารเป็นศูนย์ถือว่าค่านั้นไม่นิยาม: JSON เป็น `null` ตารางเป็น `N/A` และถ้าตั้งเกณฑ์กับค่าที่ไม่นิยามจะถือว่าไม่ผ่าน
+- ใน JSON จำนวน FN รวมอยู่ที่ `aggregate.missed`
+
+### Exit code ของ `bench`
+
+| code | ความหมาย |
+|---|---|
+| 0 | ผลสมบูรณ์และผ่านเกณฑ์ที่ระบุ (ถ้าไม่ส่ง `--min-recall` / `--min-precision` จะไม่มีเกณฑ์คะแนน) |
+| 1 | วัดผลไม่ได้ เช่น config หรือ manifest ผิด หรือ scanner ทำงานไม่ครบ ไม่มีคะแนนรวมให้ใช้ |
+| 2 | ผลสมบูรณ์แต่ต่ำกว่าเกณฑ์ (เกณฑ์เป็นสัดส่วน 0–1) |
+
+argument ที่ผิดรูปแบบ (flag ที่ไม่รู้จัก หรือเกณฑ์นอกช่วง 0–1) ถูกปฏิเสธตั้งแต่ตอนอ่าน command line และได้ exit code 2 เช่นกัน แยกจากการไม่ผ่านเกณฑ์ได้จาก stdout ที่ว่างและข้อความ error บน stderr
+
+scanner ทุกตัวที่ fixture ระบุต้องรันหนึ่งครั้งและมีสถานะ `completed` ถ้าขาด ถูกข้าม สำเร็จบางส่วน ล้มเหลว หรือถูกปิดด้วย `skip` ใน config จะได้ exit code 1 ไม่นับเป็นผลที่สะอาด
+
+### เขียน manifest
+
+- ทุก fixture ต้องมีชื่อไม่ซ้ำ, `path` เป็นโฟลเดอร์แบบ relative ที่อยู่ใต้โฟลเดอร์ของ manifest และระบุ `scanners` อย่างน้อยหนึ่งตัว (รับเฉพาะ code scanner ในตัว)
+- แต่ละ label ต้องมี `rule_id` หรือ `cve` ส่วน `severity`, `path` และ `line` (เริ่มที่ 1) ใช้จำกัดให้แคบลง และห้ามมี label ซ้ำกันทุกช่อง
+- `path` ของ label คือ path เต็มนับจาก root ของ fixture เขียนด้วย `/` ต้องตรงกันทั้งหมด (`app.js` ไม่ตรงกับ `backup/app.js`) และห้ามออกนอก fixture
+- ตัวอย่างที่ต้องสะอาดให้เขียน `expect = []` finding ใด ๆ ในชุดนั้นนับเป็น FP และชุดที่สะอาดจริงจะได้ recall / precision / F1 เป็น `N/A`
+- เขียน label จากการอ่านโค้ดก่อนสแกน ไม่ปรับ label หรือ suppress ตามผลของ scanner
+
+### ขอบเขตของผลวัด
+
+คะแนนบอกเพียงว่า scanner ยังทำงานตรงกับชุดตัวอย่างนี้ ไม่ใช่อัตรา false positive ของทั้งโปรแกรม ไม่ใช่ความแม่นยำบนโค้ดจริงหรือชุดมาตรฐานสาธารณะ และไม่ใช่การรับรองระดับองค์กร ไม่ครอบคลุม dependency, host หรือ network scanner
+
 ## เทียบกับ Black Duck
+
+### ตรวจ SCA และ SBOM แบบออฟไลน์
+
+```bash
+cargo test --locked --test sca_bench
+```
+
+ชุดทดสอบใช้ lockfile, advisory และ SBOM อ้างอิงที่เก็บใน `bench/sca/` โดยใช้ชื่อแพ็กเกจและรหัส advisory สมมติทั้งหมด ตัวทดสอบรัน RedDog ผ่าน CLI แล้วตรวจสองผลแยกกัน
+
+- **SCA** ต้องรายงาน advisory หนึ่งครั้งสำหรับเวอร์ชัน 1.1.0 ที่อยู่ในช่วงได้รับผลกระทบ รวมรหัส GHSA และ CVE ที่อ้างถึงรายการเดียวกัน เวอร์ชันก่อนเริ่มช่วง เวอร์ชันที่แก้แล้ว และอีกแพ็กเกจหนึ่งต้องไม่มี finding
+- **SBOM** ต้องได้ PURL ครบทั้ง 4 รายการใน CycloneDX และ SPDX ไม่มีรายการเกิน และ `compare-sbom --candidate-report` ต้องเชื่อม CVE ของผลสแกนกับ PURL ที่ถูกต้อง
+
+ทั้งสองเทสต์รันใน CI ผ่าน `cargo test --locked` ผลนี้วัดความสม่ำเสมอของ scanner และตัวเปรียบเทียบกับข้อมูลจำลอง การเทียบ Black Duck ใช้ SBOM ที่ export จากซอร์สและขอบเขตเดียวกัน
 
 ### รันชุดทดสอบจากประกาศสาธารณะ
 

@@ -1,3 +1,4 @@
+mod bench;
 mod config;
 mod console;
 mod engine;
@@ -39,6 +40,8 @@ struct Cli {
 enum Command {
     /// Run a vulnerability assessment.
     Scan(Box<ScanArgs>),
+    /// Score the scanners against labelled fixtures.
+    Bench(bench::BenchArgs),
     /// Serve the local source-code scan console on loopback.
     Console(console::ConsoleArgs),
     /// Show which scanners can run on this machine (local binary or Docker).
@@ -281,6 +284,15 @@ fn main() -> std::process::ExitCode {
 async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Scan(args) => scan(*args).await,
+        Command::Bench(args) => {
+            let config = args
+                .config
+                .as_deref()
+                .map(config::load)
+                .transpose()?
+                .unwrap_or_default();
+            bench::run(args, &config).await
+        }
         Command::Console(args) => {
             console::serve(args).await?;
             Ok(ExitCode::Ok)

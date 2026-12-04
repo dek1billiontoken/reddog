@@ -1,0 +1,60 @@
+# Labelled fixtures for `reddog bench`.
+#
+# Each fixture names a directory, the scanners under test, and the findings a
+# correct scan must report. `bench` scores recall (labels found) and precision
+# (reported findings that were labelled), then fails when `--min-recall` or
+# `--min-precision` is not met.
+#
+# Paths are relative to this file. Add a fixture for every bug class you rely
+# on; keep the code small enough to read, and label what a reviewer would
+# actually file.
+
+[[fixture]]
+name = "node-app"
+path = "fixtures/node-app"
+scanners = ["sast"]
+note = "Express routes with tainted sink arguments."
+
+[[fixture.expect]]
+rule_id = "taint.js.command-injection"
+path = "server.js"
+
+[[fixture.expect]]
+rule_id = "taint.js.sqli"
+path = "server.js"
+
+[[fixture.expect]]
+rule_id = "taint.js.xss"
+path = "server.js"
+
+[[fixture]]
+name = "secrets-app"
+path = "fixtures/secrets-app"
+scanners = ["secrets"]
+note = "Fake credentials in .env; the clean config file must stay quiet."
+
+[[fixture.expect]]
+rule_id = "aws-access-key-id"
+path = ".env"
+
+[[fixture.expect]]
+rule_id = "dotenv-credential"
+path = ".env"
+
+[[fixture.expect]]
+rule_id = "connection-string-password"
+path = ".env"
+
+[[fixture]]
+name = "clean-js-app"
+path = "fixtures/clean-js-app"
+scanners = ["sast"]
+note = "Ordinary JavaScript without unsafe source-to-sink flows."
+expect = []
+
+[[fixture]]
+name = "clean-secrets-app"
+path = "fixtures/clean-secrets-app"
+scanners = ["secrets"]
+note = "Configuration values that are public or non-sensitive examples."
+expect = []

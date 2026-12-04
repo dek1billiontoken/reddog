@@ -1,0 +1,35 @@
+[[suppress]]
+location = "bench/fixtures/node-app/server.js"
+reason = "Synthetic SAST input verified by reddog bench."
+
+[[suppress]]
+location = "bench/fixtures/secrets-app/.env"
+reason = "Synthetic credentials verified by reddog bench."
+
+[[suppress]]
+fingerprint = "e9565294f02ac16f46db2e18572f4e34"
+reason = "Synthetic PEM header in the secret scanner unit test."
+
+[[suppress]]
+fingerprint = "0cc2fb6e103b99255774c385b16f2f0e"
+reason = "Synthetic access key in the secret scanner unit test."
+
+[[suppress]]
+fingerprint = "bd2012675e7daa45fc547da7cfeb1064"
+reason = "Synthetic connection string in the secret scanner unit test."
+
+[[suppress]]
+fingerprint = "a65684219584a016084366d844ce6275"
+reason = "Committed synthetic PEM header from the secret scanner unit test."
+
+[[suppress]]
+fingerprint = "4a18133ebc936b7c5411860604d02008"
+reason = "Committed synthetic access key from the secret scanner unit test."
+
+[[suppress]]
+fingerprint = "71b4c53e26520244123bda0f0fde22ee"
+reason = "Committed synthetic connection string from the secret scanner unit test."
+
+[[suppress]]
+fingerprint = "3a22d77f29aaf330296f379a37fe182b"
+reason = "Committed synthetic access key from the Git history scanner unit test."

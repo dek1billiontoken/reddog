@@ -6,6 +6,8 @@ on:
 jobs:
   test:
     strategy:
+      # Let both platforms finish so each one leaves its own evidence.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -15,8 +17,28 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Benchmark gate (offline, JSON evidence)
+        id: bench
+        shell: bash
+        run: |
+          mkdir -p target/bench-evidence
+          status=0
+          cargo run --locked -- bench \
+            --json --min-recall 1 --min-precision 1 \
+            > target/bench-evidence/bench.json || status=$?
+          echo "$status" > target/bench-evidence/exit-code.txt
+          cat target/bench-evidence/bench.json
+          echo "bench exit code: $status"
+          exit "$status"
+      - name: Upload benchmark evidence
+        if: ${{ !cancelled() && steps.bench.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reddog-bench-${{ matrix.os }}-${{ github.run_attempt }}
+          path: target/bench-evidence/
+          if-no-files-found: error
 
   self-scan:
     runs-on: ubuntu-latest
@@ -25,4 +47,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: cargo build --release
-      - run: ./target/release/reddog scan -m code -p . --docker always --fail-on high -o out --json
+      - run: ./target/release/reddog scan -m code -p . --config .github/reddog-self-scan.toml --docker always --fail-on high -o out --json
