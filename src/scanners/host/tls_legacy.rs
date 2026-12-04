@@ -216,14 +216,232 @@ pub async fn probe(
     }
 }
 
+/// Weakness families a cipher suite can belong to. One suite may belong to
+/// several (e.g. TLS_DH_anon_WITH_3DES_EDE_CBC_SHA is anonymous and 3DES).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Weak {
+    Null,
+    Export,
+    Anon,
+    Rc4,
+    Des,
+    TripleDes,
+    CbcOnly,
+}
+
+use Weak::*;
+
+/// IANA TLS cipher suite registry entries offered by the probes, with their
+/// weakness families. Single source of truth for probe lists, names and
+/// classification so a code can never be filed under the wrong family.
+const SUITES: &[(u16, &str, &[Weak])] = &[
+    (0x0000, "TLS_NULL_WITH_NULL_NULL", &[Null, Anon]),
+    (0x0001, "TLS_RSA_WITH_NULL_MD5", &[Null]),
+    (0x0002, "TLS_RSA_WITH_NULL_SHA", &[Null]),
+    (0x0003, "TLS_RSA_EXPORT_WITH_RC4_40_MD5", &[Export, Rc4]),
+    (0x0004, "TLS_RSA_WITH_RC4_128_MD5", &[Rc4]),
+    (0x0005, "TLS_RSA_WITH_RC4_128_SHA", &[Rc4]),
+    (0x0006, "TLS_RSA_EXPORT_WITH_RC2_CBC_40_MD5", &[Export]),
+    (0x0008, "TLS_RSA_EXPORT_WITH_DES40_CBC_SHA", &[Export, Des]),
+    (0x0009, "TLS_RSA_WITH_DES_CBC_SHA", &[Des]),
+    (0x000a, "TLS_RSA_WITH_3DES_EDE_CBC_SHA", &[TripleDes]),
+    (
+        0x000b,
+        "TLS_DH_DSS_EXPORT_WITH_DES40_CBC_SHA",
+        &[Export, Des],
+    ),
+    (0x000c, "TLS_DH_DSS_WITH_DES_CBC_SHA", &[Des]),
+    (0x000d, "TLS_DH_DSS_WITH_3DES_EDE_CBC_SHA", &[TripleDes]),
+    (
+        0x000e,
+        "TLS_DH_RSA_EXPORT_WITH_DES40_CBC_SHA",
+        &[Export, Des],
+    ),
+    (0x000f, "TLS_DH_RSA_WITH_DES_CBC_SHA", &[Des]),
+    (0x0010, "TLS_DH_RSA_WITH_3DES_EDE_CBC_SHA", &[TripleDes]),
+    (
+        0x0011,
+        "TLS_DHE_DSS_EXPORT_WITH_DES40_CBC_SHA",
+        &[Export, Des],
+    ),
+    (0x0012, "TLS_DHE_DSS_WITH_DES_CBC_SHA", &[Des]),
+    (0x0013, "TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA", &[TripleDes]),
+    (
+        0x0014,
+        "TLS_DHE_RSA_EXPORT_WITH_DES40_CBC_SHA",
+        &[Export, Des],
+    ),
+    (0x0015, "TLS_DHE_RSA_WITH_DES_CBC_SHA", &[Des]),
+    (0x0016, "TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA", &[TripleDes]),
+    (
+        0x0017,
+        "TLS_DH_anon_EXPORT_WITH_RC4_40_MD5",
+        &[Anon, Export, Rc4],
+    ),
+    (0x0018, "TLS_DH_anon_WITH_RC4_128_MD5", &[Anon, Rc4]),
+    (
+        0x0019,
+        "TLS_DH_anon_EXPORT_WITH_DES40_CBC_SHA",
+        &[Anon, Export, Des],
+    ),
+    (0x001a, "TLS_DH_anon_WITH_DES_CBC_SHA", &[Anon, Des]),
+    (
+        0x001b,
+        "TLS_DH_anon_WITH_3DES_EDE_CBC_SHA",
+        &[Anon, TripleDes],
+    ),
+    (0x002f, "TLS_RSA_WITH_AES_128_CBC_SHA", &[CbcOnly]),
+    (0x0034, "TLS_DH_anon_WITH_AES_128_CBC_SHA", &[Anon]),
+    (0x0035, "TLS_RSA_WITH_AES_256_CBC_SHA", &[CbcOnly]),
+    (0x003a, "TLS_DH_anon_WITH_AES_256_CBC_SHA", &[Anon]),
+    (0x003b, "TLS_RSA_WITH_NULL_SHA256", &[Null]),
+    (0x003c, "TLS_RSA_WITH_AES_128_CBC_SHA256", &[CbcOnly]),
+    (0x003d, "TLS_RSA_WITH_AES_256_CBC_SHA256", &[CbcOnly]),
+    (0x0041, "TLS_RSA_WITH_CAMELLIA_128_CBC_SHA", &[CbcOnly]),
+    (0x0067, "TLS_DHE_RSA_WITH_AES_128_CBC_SHA256", &[CbcOnly]),
+    (0x006b, "TLS_DHE_RSA_WITH_AES_256_CBC_SHA256", &[CbcOnly]),
+    (0x006c, "TLS_DH_anon_WITH_AES_128_CBC_SHA256", &[Anon]),
+    (0x006d, "TLS_DH_anon_WITH_AES_256_CBC_SHA256", &[Anon]),
+    (0x0084, "TLS_RSA_WITH_CAMELLIA_256_CBC_SHA", &[CbcOnly]),
+    (0x0088, "TLS_DHE_RSA_WITH_CAMELLIA_256_CBC_SHA", &[CbcOnly]),
+    (0x009c, "TLS_RSA_WITH_AES_128_GCM_SHA256", &[]),
+    (0x009d, "TLS_RSA_WITH_AES_256_GCM_SHA384", &[]),
+    (0x00a6, "TLS_DH_anon_WITH_AES_128_GCM_SHA256", &[Anon]),
+    (0x00a7, "TLS_DH_anon_WITH_AES_256_GCM_SHA384", &[Anon]),
+    (0xc001, "TLS_ECDH_ECDSA_WITH_NULL_SHA", &[Null]),
+    (0xc002, "TLS_ECDH_ECDSA_WITH_RC4_128_SHA", &[Rc4]),
+    (0xc003, "TLS_ECDH_ECDSA_WITH_3DES_EDE_CBC_SHA", &[TripleDes]),
+    (0xc006, "TLS_ECDHE_ECDSA_WITH_NULL_SHA", &[Null]),
+    (0xc007, "TLS_ECDHE_ECDSA_WITH_RC4_128_SHA", &[Rc4]),
+    (
+        0xc008,
+        "TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA",
+        &[TripleDes],
+    ),
+    (0xc009, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", &[CbcOnly]),
+    (0xc00a, "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA", &[CbcOnly]),
+    (0xc00b, "TLS_ECDH_RSA_WITH_NULL_SHA", &[Null]),
+    (0xc00c, "TLS_ECDH_RSA_WITH_RC4_128_SHA", &[Rc4]),
+    (0xc00d, "TLS_ECDH_RSA_WITH_3DES_EDE_CBC_SHA", &[TripleDes]),
+    (0xc010, "TLS_ECDHE_RSA_WITH_NULL_SHA", &[Null]),
+    (0xc011, "TLS_ECDHE_RSA_WITH_RC4_128_SHA", &[Rc4]),
+    (0xc012, "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA", &[TripleDes]),
+    (0xc013, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", &[CbcOnly]),
+    (0xc014, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", &[CbcOnly]),
+    (0xc015, "TLS_ECDH_anon_WITH_NULL_SHA", &[Anon, Null]),
+    (0xc016, "TLS_ECDH_anon_WITH_RC4_128_SHA", &[Anon, Rc4]),
+    (
+        0xc017,
+        "TLS_ECDH_anon_WITH_3DES_EDE_CBC_SHA",
+        &[Anon, TripleDes],
+    ),
+    (0xc018, "TLS_ECDH_anon_WITH_AES_128_CBC_SHA", &[Anon]),
+    (0xc019, "TLS_ECDH_anon_WITH_AES_256_CBC_SHA", &[Anon]),
+    (
+        0xc023,
+        "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
+        &[CbcOnly],
+    ),
+    (
+        0xc024,
+        "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384",
+        &[CbcOnly],
+    ),
+    (0xc027, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256", &[CbcOnly]),
+    (0xc028, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384", &[CbcOnly]),
+    (0xc02b, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", &[]),
+    (0xc02c, "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", &[]),
+    (0xc02f, "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", &[]),
+    (0xc030, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", &[]),
+];
+
+struct WeakRule {
+    family: Weak,
+    rule: &'static str,
+    severity: Severity,
+    title: &'static str,
+    remediation: &'static str,
+    refs: &'static [&'static str],
+}
+
+const WEAK_RULES: &[WeakRule] = &[
+    WeakRule {
+        family: Null,
+        rule: "tls.null-cipher",
+        severity: Severity::Critical,
+        title: "NULL-encryption TLS cipher accepted",
+        remediation: "Disable NULL cipher suites; traffic is sent unencrypted.",
+        refs: &["https://www.rfc-editor.org/rfc/rfc9325"],
+    },
+    WeakRule {
+        family: Export,
+        rule: "tls.export-cipher",
+        severity: Severity::High,
+        title: "Export-grade TLS cipher accepted",
+        remediation: "Disable export-grade cipher suites (FREAK/Logjam class).",
+        refs: &["https://www.rfc-editor.org/rfc/rfc9325"],
+    },
+    WeakRule {
+        family: Anon,
+        rule: "tls.anon-cipher",
+        severity: Severity::High,
+        title: "Anonymous TLS cipher accepted",
+        remediation: "Disable anonymous DH/ECDH suites and require authenticated key exchange.",
+        refs: &["https://www.rfc-editor.org/rfc/rfc9325"],
+    },
+    WeakRule {
+        family: Rc4,
+        rule: "tls.rc4-cipher",
+        severity: Severity::High,
+        title: "RC4 TLS cipher accepted",
+        remediation: "Disable RC4 cipher suites.",
+        refs: &["https://www.rfc-editor.org/rfc/rfc7465"],
+    },
+    WeakRule {
+        family: Des,
+        rule: "tls.des-cipher",
+        severity: Severity::High,
+        title: "Single-DES TLS cipher accepted",
+        remediation: "Disable DES cipher suites (56-bit keys are brute-forceable).",
+        refs: &["https://www.rfc-editor.org/rfc/rfc9325"],
+    },
+    WeakRule {
+        family: TripleDes,
+        rule: "tls.3des-cipher",
+        severity: Severity::Medium,
+        title: "3DES TLS cipher accepted",
+        remediation: "Disable 3DES and other 64-bit block cipher suites (SWEET32).",
+        refs: &["https://www.rfc-editor.org/rfc/rfc9325"],
+    },
+    WeakRule {
+        family: CbcOnly,
+        rule: "tls.cbc-only",
+        severity: Severity::Info,
+        title: "CBC-mode TLS cipher accepted",
+        remediation: "Prefer AEAD suites such as AES-GCM or ChaCha20-Poly1305.",
+        refs: &["https://www.rfc-editor.org/rfc/rfc9325"],
+    },
+];
+
+fn suites_in(family: Weak) -> Vec<u16> {
+    SUITES
+        .iter()
+        .filter(|(_, _, f)| f.contains(&family))
+        .map(|(c, _, _)| *c)
+        .collect()
+}
+
+fn families_of(code: u16) -> &'static [Weak] {
+    SUITES
+        .iter()
+        .find(|(c, _, _)| *c == code)
+        .map(|(_, _, f)| *f)
+        .unwrap_or(&[])
+}
+
 /// Tests protocol and weak-cipher compatibility and emits actionable findings.
 pub async fn assess(host: &str, port: u16, sni: Option<&str>, timeout: Duration) -> Vec<Finding> {
-    const BROAD: &[u16] = &[
-        0x0000, 0x0001, 0x0002, 0x0004, 0x0005, 0x000a, 0x000b, 0x000c, 0x000d, 0x0013, 0x0016,
-        0x0018, 0x002f, 0x0035, 0x003b, 0x003c, 0x003d, 0x0041, 0x0067, 0x006b, 0x0084, 0x0088,
-        0x009c, 0x009d, 0xc007, 0xc009, 0xc00a, 0xc011, 0xc012, 0xc013, 0xc014, 0xc023, 0xc024,
-        0xc027, 0xc028, 0xc02b, 0xc02c, 0xc02f, 0xc030,
-    ];
+    let broad: Vec<u16> = SUITES.iter().map(|(c, _, _)| *c).collect();
     let location = Location::Network {
         host: host.to_string(),
         port: Some(port),
@@ -251,7 +469,7 @@ pub async fn assess(host: &str, port: u16, sni: Option<&str>, timeout: Duration)
             "TLS 1.1 is enabled",
         ),
     ] {
-        let result = probe(host, port, sni, version, BROAD, timeout).await;
+        let result = probe(host, port, sni, version, &broad, timeout).await;
         if !matches!(result, ProbeResult::Inconclusive(_)) {
             all_inconclusive = false;
         }
@@ -271,81 +489,28 @@ pub async fn assess(host: &str, port: u16, sni: Option<&str>, timeout: Duration)
         }
     }
 
-    // Probe weak families separately so a server choosing one suite cannot
-    // conceal support for another family in the same offer.
-    for (suites, rule, severity, title, remediation, refs) in [
-        (
-            &[0x0001u16, 0x0002, 0x0003, 0x0004, 0x0005][..],
-            "tls.export-cipher",
-            Severity::High,
-            "Export-grade TLS cipher accepted",
-            "Disable export-grade cipher suites and use modern TLS suites.",
-            &["https://www.rfc-editor.org/rfc/rfc7465"][..],
-        ),
-        (
-            &[0x0000u16, 0x0006, 0x0007, 0x0008, 0x0009][..],
-            "tls.null-cipher",
-            Severity::Critical,
-            "NULL-encryption TLS cipher accepted",
-            "Disable NULL and other unauthenticated or unencrypted cipher suites.",
-            &["https://www.rfc-editor.org/rfc/rfc5246"][..],
-        ),
-        (
-            &[
-                0x0018u16, 0x001b, 0x001e, 0x001f, 0xc015, 0xc016, 0xc017, 0xc018,
-            ][..],
-            "tls.anon-cipher",
-            Severity::High,
-            "Anonymous TLS cipher accepted",
-            "Disable anonymous DH/ECDH cipher suites and require authenticated key exchange.",
-            &["https://www.rfc-editor.org/rfc/rfc5246"][..],
-        ),
-        (
-            &[
-                0x0003u16, 0x0005, 0x0008, 0x0009, 0x0018, 0x001b, 0x0028, 0x0029, 0xc002, 0xc007,
-                0xc008, 0xc011, 0xc012,
-            ][..],
-            "tls.rc4-cipher",
-            Severity::High,
-            "RC4 TLS cipher accepted",
-            "Disable RC4 cipher suites.",
-            &["https://www.rfc-editor.org/rfc/rfc7465"][..],
-        ),
-        (
-            &[
-                0x000a_u16, 0x000d, 0x0013, 0x0016, 0x001b, 0x003b, 0x003d, 0x0084, 0x0088, 0xc007,
-                0xc009, 0xc00a,
-            ][..],
-            "tls.3des-cipher",
-            Severity::Medium,
-            "3DES TLS cipher accepted",
-            "Disable 3DES and other 64-bit block cipher suites.",
-            &["https://www.rfc-editor.org/rfc/rfc7525"][..],
-        ),
-        (
-            &[
-                0x002f_u16, 0x0035, 0x003c, 0x003d, 0x0067, 0x006b, 0x0084, 0x0088,
-            ][..],
-            "tls.cbc-only",
-            Severity::Info,
-            "CBC-only TLS cipher accepted",
-            "Prefer AEAD suites such as AES-GCM or ChaCha20-Poly1305.",
-            &["https://www.rfc-editor.org/rfc/rfc9325"][..],
-        ),
-    ] {
-        let result = probe(host, port, sni, ProtocolVersion::Tls12, suites, timeout).await;
+    // Probe each weak family separately so a server choosing one suite cannot
+    // conceal support for another family in the same offer. The finding is
+    // filed under the family of the suite the server actually chose, and only
+    // if it was one we offered (a misbehaving server proves nothing).
+    for r in WEAK_RULES {
+        let offered = suites_in(r.family);
+        let result = probe(host, port, sni, ProtocolVersion::Tls12, &offered, timeout).await;
         if !matches!(result, ProbeResult::Inconclusive(_)) {
             all_inconclusive = false;
         }
-        if let ProbeResult::Accepted { cipher, .. } = result {
+        if let ProbeResult::Accepted { cipher, .. } = result
+            && offered.contains(&cipher)
+            && families_of(cipher).contains(&r.family)
+        {
             findings.push(make_finding(
                 &location,
-                rule,
-                severity,
-                title,
+                r.rule,
+                r.severity,
+                r.title,
                 cipher,
-                remediation,
-                refs,
+                r.remediation,
+                r.refs,
             ));
         }
     }
@@ -382,54 +547,11 @@ fn make_finding(
 }
 
 fn cipher_name(code: u16) -> &'static str {
-    match code {
-        0x0000 => "TLS_NULL_WITH_NULL_NULL",
-        0x0001 => "TLS_RSA_WITH_NULL_MD5",
-        0x0002 => "TLS_RSA_WITH_NULL_SHA",
-        0x0003 => "TLS_RSA_EXPORT_WITH_RC4_40_MD5",
-        0x0004 => "TLS_RSA_WITH_RC4_128_MD5",
-        0x0005 => "TLS_RSA_WITH_RC4_128_SHA",
-        0x0006 => "TLS_RSA_EXPORT_WITH_RC2_CBC_40_MD5",
-        0x0007 => "TLS_RSA_WITH_IDEA_CBC_SHA",
-        0x0008 => "TLS_RSA_EXPORT_WITH_DES40_CBC_SHA",
-        0x0009 => "TLS_RSA_WITH_DES_CBC_SHA",
-        0x000a => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
-        0x0018 => "TLS_DH_anon_WITH_RC4_128_MD5",
-        0x001b => "TLS_DH_anon_WITH_3DES_EDE_CBC_SHA",
-        0x002f => "TLS_RSA_WITH_AES_128_CBC_SHA",
-        0x0035 => "TLS_RSA_WITH_AES_256_CBC_SHA",
-        0x003b => "TLS_RSA_WITH_NULL_SHA256",
-        0x003c => "TLS_RSA_WITH_AES_128_CBC_SHA256",
-        0x003d => "TLS_RSA_WITH_AES_256_CBC_SHA256",
-        0x0067 => "TLS_DHE_RSA_WITH_AES_128_CBC_SHA256",
-        0x006b => "TLS_DHE_RSA_WITH_AES_256_CBC_SHA256",
-        0x0084 => "TLS_RSA_WITH_CAMELLIA_256_CBC_SHA",
-        0x0088 => "TLS_DHE_RSA_WITH_CAMELLIA_256_CBC_SHA",
-        0x009c => "TLS_RSA_WITH_AES_128_GCM_SHA256",
-        0x009d => "TLS_RSA_WITH_AES_256_GCM_SHA384",
-        0xc002 => "TLS_ECDH_ECDSA_WITH_RC4_128_SHA",
-        0xc007 => "TLS_ECDHE_ECDSA_WITH_RC4_128_SHA",
-        0xc008 => "TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA",
-        0xc009 => "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
-        0xc00a => "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA",
-        0xc011 => "TLS_ECDHE_RSA_WITH_RC4_128_SHA",
-        0xc012 => "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
-        0xc013 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
-        0xc014 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
-        0xc015 => "TLS_ECDH_anon_WITH_NULL_SHA",
-        0xc016 => "TLS_ECDH_anon_WITH_RC4_128_SHA",
-        0xc017 => "TLS_ECDH_anon_WITH_3DES_EDE_CBC_SHA",
-        0xc018 => "TLS_ECDH_anon_WITH_AES_128_CBC_SHA",
-        0xc023 => "TLS_ECDHE_ECDSA_WITH_AES_128_SHA256",
-        0xc024 => "TLS_ECDHE_ECDSA_WITH_AES_256_SHA384",
-        0xc027 => "TLS_ECDHE_RSA_WITH_AES_128_SHA256",
-        0xc028 => "TLS_ECDHE_RSA_WITH_AES_256_SHA384",
-        0xc02b => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
-        0xc02c => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
-        0xc02f => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
-        0xc030 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
-        _ => "unknown TLS cipher",
-    }
+    SUITES
+        .iter()
+        .find(|(c, _, _)| *c == code)
+        .map(|(_, n, _)| *n)
+        .unwrap_or("unknown TLS cipher")
 }
 
 #[cfg(test)]
@@ -535,8 +657,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let hello = canned_server_hello(0x0301, 0x002f);
         let server = tokio::spawn(async move {
-            for _ in 0..9 {
-                let (mut stream, _) = listener.accept().await.unwrap();
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let mut header = [0u8; 5];
                 if stream.read_exact(&mut header).await.is_err() {
                     continue;
@@ -555,6 +679,44 @@ mod tests {
         });
         let findings = assess("127.0.0.1", port, None, Duration::from_secs(2)).await;
         assert!(findings.iter().any(|f| f.rule_id == "tls.tls10-enabled"));
-        server.await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn cipher_families_match_iana_names() {
+        let mut seen = std::collections::HashSet::new();
+        for (code, name, families) in SUITES {
+            assert!(seen.insert(code), "duplicate 0x{code:04x}");
+            let checks = [
+                (Null, name.contains("_NULL_")),
+                (Export, name.contains("EXPORT")),
+                (Anon, name.contains("_anon_") || *code == 0x0000),
+                (Rc4, name.contains("RC4")),
+                (Des, name.contains("_DES_") || name.contains("DES40")),
+                (TripleDes, name.contains("3DES")),
+                (
+                    CbcOnly,
+                    name.contains("_CBC_")
+                        && !name.contains("_anon_")
+                        && !name.contains("DES")
+                        && !name.contains("RC2"),
+                ),
+            ];
+            for (family, expected) in checks {
+                assert_eq!(
+                    families.contains(&family),
+                    expected,
+                    "0x{code:04x} {name} family {family:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn regression_aes256_cbc_sha256_is_not_3des() {
+        // 0x003d was once filed under tls.3des-cipher.
+        assert_eq!(families_of(0x003d), &[CbcOnly]);
+        assert!(!suites_in(TripleDes).contains(&0x003d));
+        assert_eq!(cipher_name(0x003d), "TLS_RSA_WITH_AES_256_CBC_SHA256");
     }
 }
