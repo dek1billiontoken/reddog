@@ -283,7 +283,8 @@ pub async fn run_semgrep(ctx: &ScanContext) -> ScanResult {
     let tool = Tool {
         binary: "semgrep",
         image: ctx.images.semgrep.clone(),
-        entrypoint: None,
+        // The official image has no ENTRYPOINT; without this Docker runs `scan`.
+        entrypoint: Some("semgrep"),
     };
     let engine = runner::resolve(&tool, ctx.docker)
         .await

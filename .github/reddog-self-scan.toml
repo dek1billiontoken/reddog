@@ -10,13 +10,18 @@ reason = "Synthetic credentials verified by reddog bench."
 location = "bench/corpus/"
 reason = "Deliberately vulnerable detection-quality corpus measured by reddog bench."
 
+# Scanner unit tests embed synthetic credentials on purpose. Scoped to the
+# gitleaks generic rule in these two files; the built-in secrets scanner still
+# covers them under its own rule ids.
 [[suppress]]
-fingerprint = "5ff0dc33d6aefd25034c1fb0492c7fcc"
-reason = "gitleaks: synthetic ARG token in the Dockerfile rule unit test (iac.rs)."
+rule_id = "generic-api-key"
+location = "src/scanners/code/iac.rs"
+reason = "gitleaks: synthetic ARG token in the Dockerfile rule unit test."
 
 [[suppress]]
-fingerprint = "247525f61789815b88eae75d7da1ec0d"
-reason = "gitleaks: synthetic JWT_SECRET in the dotenv rule unit test (secrets.rs)."
+rule_id = "generic-api-key"
+location = "src/scanners/code/secrets.rs"
+reason = "gitleaks: synthetic credentials in the secret scanner unit tests."
 
 [[suppress]]
 fingerprint = "e9565294f02ac16f46db2e18572f4e34"

@@ -340,8 +340,10 @@ struct GitleaksLeak {
     start_line: u32,
     #[serde(default)]
     commit: String,
-    #[serde(default)]
-    fingerprint: String,
+    /// Matched text; reddog runs gitleaks with `--redact`, so the secret
+    /// itself reads `REDACTED`. Only ever hashed, never emitted.
+    #[serde(default, rename = "Match")]
+    matched: String,
 }
 
 pub fn parse_gitleaks(json: &str, strip_prefix: &str) -> Result<Vec<Finding>> {
@@ -373,7 +375,14 @@ pub fn parse_gitleaks(json: &str, strip_prefix: &str) -> Result<Vec<Finding>> {
                 "Rotate the credential. If it is in git history, rewriting history is not \
                  enough on its own: treat the secret as compromised.",
             )
-            .fingerprint_with(&l.fingerprint)
+            // gitleaks' own Fingerprint is `commit:file:rule:line`; it changes
+            // whenever lines move or a commit touches the file, which breaks
+            // baselines and suppressions. Key on the redacted match instead.
+            .fingerprint_with(if l.matched.is_empty() {
+                &l.commit
+            } else {
+                &l.matched
+            })
         })
         .collect())
 }
@@ -474,5 +483,24 @@ mod tests {
         assert_eq!(f[0].location.to_string(), "a.env:2");
         assert!(f[0].description.contains("abcdef123456"));
         assert!(parse_gitleaks("", "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn gitleaks_fingerprint_ignores_line_and_commit() {
+        let leak = |line: u32, commit: &str, matched: &str| {
+            format!(
+                r#"[{{"RuleID":"generic-api-key","File":"/reddog/in0/a.rs","StartLine":{line},
+                  "Match":"{matched}","Secret":"REDACTED","Commit":"{commit}",
+                  "Fingerprint":"{commit}:a.rs:generic-api-key:{line}"}}]"#
+            )
+        };
+        let fp = |json: String| {
+            parse_gitleaks(&json, "/reddog/in0").unwrap()[0]
+                .fingerprint
+                .clone()
+        };
+        let a = fp(leak(10, "aaaa", "API_TOKEN=REDACTED"));
+        assert_eq!(a, fp(leak(42, "bbbb", "API_TOKEN=REDACTED")));
+        assert_ne!(a, fp(leak(10, "aaaa", "DB_TOKEN=REDACTED")));
     }
 }
