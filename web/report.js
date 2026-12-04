@@ -5,6 +5,8 @@ const get = (id) => document.getElementById(id);
 const filters = ["search", "severity", "status"].map(get);
 let findings = [];
 let loadId = 0;
+const latestReports = new Map();
+const number = new Intl.NumberFormat("th-TH");
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -62,11 +64,14 @@ function renderFindings() {
       : `แสดง ${matches.length} จาก ${findings.length} รายการ`;
 }
 
-function loadReport(report) {
+function validateReport(report) {
   if (!report || typeof report.scan_id !== "string" || !Array.isArray(report.findings) ||
       !report.findings.every((item) => typeof item?.title === "string" && levels.includes(item.severity))) {
     throw new Error("ไฟล์นี้ไม่มีโครงสร้างรายงาน JSON ของ reddog");
   }
+}
+
+function loadReport(report) {
   findings = report.findings.map((raw) => {
     const level = raw.severity;
     const location = locationText(raw.location);
@@ -85,8 +90,11 @@ function loadReport(report) {
     return item;
   }));
   const targets = Array.isArray(report.targets) ? report.targets : [];
-  get("metadata").textContent = [report.scan_id, report.mode, report.finished_at, ...targets]
+  get("metadata").textContent = [report.tool, report.scan_id, report.mode, report.finished_at, ...targets]
     .filter((item) => typeof item === "string" && item).join(" · ");
+  const note = get("report-note");
+  note.textContent = typeof report.data_note === "string" ? report.data_note : "";
+  note.hidden = !note.textContent;
   const runs = Array.isArray(report.runs) ? report.runs.filter((run) => typeof run?.scanner === "string") : [];
   get("runs").replaceChildren(...runs.map((run) => {
     const status = run.status;
@@ -99,6 +107,173 @@ function loadReport(report) {
   renderFindings();
 }
 
+function reportTargets(report) {
+  return Array.isArray(report.targets)
+    ? [...new Set(report.targets.filter((target) => typeof target === "string" && target))].sort()
+    : [];
+}
+
+function reportScope(report, label, fileName) {
+  const targets = reportTargets(report);
+  const mode = report.mode || "unknown";
+  const hasUnqualifiedPath = (mode === "code" || mode === "all") && targets.some((target) =>
+    !/^(?:[a-z]:[\\/]|[\\/]|image:|image-archive:|ssh:|local-network$)/i.test(target));
+  const name = label || (hasUnqualifiedPath ? fileName : targets.join(" · ")) || fileName;
+  const identity = label || (targets.length && !hasUnqualifiedPath ? targets : report.scan_id);
+  return { name, mode, key: JSON.stringify([identity, mode]) };
+}
+
+function rememberReport(report, label, fileName) {
+  validateReport(report);
+  const scope = reportScope(report, label, fileName);
+  const time = Date.parse(report.finished_at || report.started_at) || 0;
+  const current = latestReports.get(scope.key);
+  if (current && current.time > time) return current;
+  const entry = { ...scope, report, time };
+  latestReports.set(scope.key, entry);
+  return entry;
+}
+
+function coverage(report) {
+  const states = Array.isArray(report.runs) ? report.runs.map((run) => run?.status?.state) : [];
+  if (states.length && states.every((state) => state === "imported")) return "นำเข้ารายงานภายนอก";
+  if (!states.length || states.every((state) => state === "skipped")) return "ไม่มีผลการตรวจ";
+  if (states.every((state) => state === "failed" || state === "skipped")) return "ตรวจไม่สำเร็จ";
+  return states.every((state) => state === "completed") ? "ตรวจสำเร็จ" : "ตรวจบางส่วน";
+}
+
+function listItem(text) {
+  return element("li", text);
+}
+
+function showEntry(entry, search = "") {
+  loadReport(entry.report);
+  get("report-heading").textContent = `รายละเอียดรายงาน · ${entry.name}`;
+  get("search").value = search;
+  renderFindings();
+  get("report-heading").focus();
+}
+
+function entryButton(text, entry, search = "") {
+  const button = element("button", text, "text-button");
+  button.type = "button";
+  button.addEventListener("click", () => showEntry(entry, search));
+  return button;
+}
+
+function renderPortfolio() {
+  const entries = [...latestReports.values()];
+  get("portfolio").hidden = entries.length === 0;
+  if (!entries.length) return;
+
+  const counts = Object.fromEntries(levels.map((level) => [level, 0]));
+  const packages = new Map();
+  const licenses = new Map();
+  let urgentScopes = 0;
+  let incomplete = 0;
+  const failedGates = [];
+  const summaries = entries.map((entry) => {
+    const state = coverage(entry.report);
+    if (state !== "ตรวจสำเร็จ" && state !== "นำเข้ารายงานภายนอก") incomplete++;
+    if (entry.report.gate?.failed === true) failedGates.push(entry);
+    const active = entry.report.findings.filter((finding) => !finding.status);
+    const severity = levels.find((level) => active.some((finding) => finding.severity === level));
+    if (severity === "critical" || severity === "high") urgentScopes++;
+
+    for (const finding of active) {
+      counts[finding.severity]++;
+      if (finding.category === "license") {
+        const key = finding.rule_id || finding.title;
+        const item = licenses.get(key) || { title: finding.title, key, entries: new Set() };
+        item.entries.add(entry);
+        licenses.set(key, item);
+      }
+      const { type, name, version } = finding.location || {};
+      if (finding.category !== "vulnerability" || type !== "package" ||
+          typeof name !== "string" || typeof version !== "string" || !name || !version) continue;
+      const key = JSON.stringify([name, version]);
+      const item = packages.get(key) || { name, version, entries: new Set(), severity: finding.severity };
+      item.entries.add(entry);
+      if (levels.indexOf(finding.severity) < levels.indexOf(item.severity)) item.severity = finding.severity;
+      packages.set(key, item);
+    }
+    return { entry, severity, state, total: active.length };
+  });
+
+  get("portfolio-metrics").replaceChildren(...[
+    [entries.length, "ขอบเขตที่นำเข้า"],
+    [urgentScopes, "ขอบเขตที่มี Critical หรือ High"],
+    [incomplete, "ขอบเขตที่ตรวจไม่ครบ"],
+    [failedGates.length, "ขอบเขตที่ไม่ผ่าน CI gate"],
+    [packages.size, "แพ็กเกจและเวอร์ชันที่พบช่องโหว่"],
+  ].map(([value, label]) => {
+    const item = listItem("");
+    item.append(element("strong", number.format(value)), label);
+    return item;
+  }));
+
+  const max = Math.max(1, ...Object.values(counts));
+  get("portfolio-risk").replaceChildren(...levels.map((level) => {
+    const item = listItem("");
+    const bar = element("progress", "");
+    bar.max = max;
+    bar.value = counts[level];
+    bar.setAttribute("aria-label", `${level} ${counts[level]} รายการ`);
+    item.append(badge(level), bar, element("span", number.format(counts[level])));
+    return item;
+  }));
+
+  summaries.sort((a, b) => (a.severity ? levels.indexOf(a.severity) : levels.length) -
+    (b.severity ? levels.indexOf(b.severity) : levels.length) || b.entry.time - a.entry.time);
+  get("portfolio-projects").replaceChildren(...summaries.map(({ entry, severity, state, total }) => {
+    const row = listItem("");
+    const date = entry.time ? new Date(entry.time).toLocaleString("th-TH") : "ไม่ทราบเวลาสแกน";
+    row.append(entryButton(entry.name, entry),
+      element("p", `${entry.mode} · ${state} · ${number.format(total)} รายการที่ยังเปิด · ${date}`, "muted"));
+    if (severity) row.append(badge(severity));
+    return row;
+  }));
+
+  const packageRows = [...packages.values()]
+    .sort((a, b) => b.entries.size - a.entries.size || levels.indexOf(a.severity) - levels.indexOf(b.severity))
+    .slice(0, 10).map((item) => {
+      const row = listItem("");
+      row.append(element("strong", `${item.name} @ ${item.version}`),
+        element("p", `${number.format(item.entries.size)} ขอบเขต · ${item.severity}`, "muted"));
+      for (const entry of item.entries) {
+        const line = element("div", "");
+        line.append(entryButton(entry.name, entry, `${item.name}@${item.version}`));
+        row.append(line);
+      }
+      return row;
+    });
+  get("portfolio-packages").replaceChildren(...(packageRows.length ? packageRows : [listItem("ไม่มีรายการช่องโหว่ที่ระบุชื่อและเวอร์ชันแพ็กเกจ")]));
+
+  const licenseRows = [...licenses.values()].sort((a, b) => b.entries.size - a.entries.size)
+    .slice(0, 10).map((item) => {
+      const row = listItem("");
+      row.append(element("strong", item.title), element("p", `${item.entries.size} ขอบเขต`, "muted"));
+      for (const entry of item.entries) {
+        const line = element("div", "");
+        line.append(entryButton(entry.name, entry, item.key));
+        row.append(line);
+      }
+      return row;
+    });
+  const gateRows = failedGates.map((entry) => {
+    const row = listItem("");
+    const { fail_on: minimum, fail_on_kev: kev } = entry.report.gate;
+    const rules = [minimum ? `ตั้งเกณฑ์ไว้ที่ ${minimum}` : "", kev ? "ใช้เกณฑ์ CISA KEV" : ""].filter(Boolean);
+    row.append(entryButton(entry.name, entry), element("p", ["ไม่ผ่าน CI gate", ...rules].join(" · "), "muted"));
+    return row;
+  });
+  const policyRows = [...gateRows, ...licenseRows];
+  const hasGate = entries.some(({ report }) => report.gate?.fail_on || report.gate?.fail_on_kev);
+  get("portfolio-policy").replaceChildren(...(policyRows.length ? policyRows : [
+    listItem(hasGate ? "ไม่มี CI gate ที่ไม่ผ่านหรือรายการไลเซนส์ที่ยังเปิด" : "รายงานชุดนี้ไม่มีเกณฑ์ CI gate และไม่มีรายการไลเซนส์ที่ยังเปิด"),
+  ]));
+}
+
 for (const level of levels) {
   const option = element("option", level);
   option.value = level;
@@ -107,25 +282,47 @@ for (const level of levels) {
 filters.forEach((input) => input.addEventListener("input", renderFindings));
 
 get("file").addEventListener("change", async (event) => {
-  const file = event.target.files[0];
-  if (!file) return;
+  const files = [...event.target.files];
+  if (!files.length) return;
   const id = ++loadId;
+  const label = get("project-label").value.trim();
   const message = get("message");
   message.dataset.error = "false";
   message.textContent = "กำลังอ่านรายงาน…";
-  get("report").hidden = true;
-  try {
-    const raw = await file.text();
+  const errors = [];
+  let loaded = 0;
+  let last;
+  for (const file of files) {
+    try {
+      const raw = await file.text();
+      if (id !== loadId) return;
+      last = rememberReport(JSON.parse(raw.replace(/^\uFEFF/, "")), label, file.name);
+      loaded++;
+    } catch (error) {
+      errors.push(`${file.name} · ${error instanceof SyntaxError ? "ไฟล์นี้ไม่ใช่ JSON ที่อ่านได้" : error.message}`);
+    }
     if (id !== loadId) return;
-    loadReport(JSON.parse(raw.replace(/^\uFEFF/, "")));
-    message.textContent = file.name;
-  } catch (error) {
-    if (id !== loadId) return;
-    message.dataset.error = "true";
-    message.textContent = error instanceof SyntaxError ? "ไฟล์นี้ไม่ใช่ JSON ที่อ่านได้" : error.message;
-  } finally {
-    if (id === loadId) event.target.value = "";
   }
+  renderPortfolio();
+  if (last) {
+    loadReport(last.report);
+    get("report-heading").textContent = `รายละเอียดรายงาน · ${last.name}`;
+  }
+  message.dataset.error = String(errors.length > 0);
+  message.textContent = [`อ่านสำเร็จ ${loaded} จาก ${files.length} ไฟล์`, ...errors].join(" · ");
+  event.target.value = "";
+});
+
+get("clear-portfolio").addEventListener("click", () => {
+  ++loadId;
+  latestReports.clear();
+  findings = [];
+  get("report").hidden = true;
+  get("file").value = "";
+  get("message").dataset.error = "false";
+  get("message").textContent = "ล้างรายงานแล้ว";
+  renderPortfolio();
+  get("file").focus();
 });
 
 async function activateConsole() {
@@ -163,7 +360,10 @@ async function scan() {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "สแกนไม่สำเร็จ");
-    loadReport(result.report);
+    const entry = rememberReport(result.report, get("source-path").textContent, "ผลสแกนล่าสุด");
+    renderPortfolio();
+    loadReport(entry.report);
+    get("report-heading").textContent = `รายละเอียดรายงาน · ${entry.name}`;
     get("message").textContent = "กำลังแสดงผลจากการสแกนล่าสุด";
     get("message").dataset.error = "false";
     message.textContent = `สแกนเสร็จแล้ว พบ ${result.report.findings.length} รายการ`;

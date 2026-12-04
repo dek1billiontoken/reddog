@@ -294,6 +294,14 @@ pub struct ScannerRun {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Gate {
+    pub fail_on: Option<Severity>,
+    pub fail_on_kev: bool,
+    pub failed: bool,
+    pub scanner_failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub tool: String,
     pub version: String,
@@ -305,6 +313,8 @@ pub struct Report {
     pub runs: Vec<ScannerRun>,
     pub summary: Summary,
     pub findings: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<Gate>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

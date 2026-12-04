@@ -4,12 +4,21 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::model::{Category, Location, Report, RunStatus};
+
+type AdvisoryIndex = BTreeMap<String, BTreeSet<String>>;
+
 #[derive(Default)]
 struct Inventory {
     purls: BTreeSet<String>,
     unmatchable: Vec<String>,
     named: BTreeMap<(String, String), BTreeSet<String>>,
     purl_by_label: BTreeMap<String, BTreeSet<String>>,
+    licenses: BTreeMap<String, BTreeSet<String>>,
+    package_names: BTreeMap<(String, String), BTreeSet<String>>,
+    refs: BTreeMap<String, BTreeSet<String>>,
+    advisories: Option<AdvisoryIndex>,
+    unresolved_advisories: usize,
 }
 
 impl Inventory {
@@ -27,6 +36,17 @@ impl Inventory {
             .or_else(|| component["versionInfo"].as_str())
             .filter(|s| !s.trim().is_empty());
         if let (Some(name), Some(version)) = (name, version) {
+            let mut names = vec![name.to_owned()];
+            if let Some(group) = component["group"].as_str() {
+                names.push(format!("{group}/{name}"));
+                names.push(format!("{group}:{name}"));
+            }
+            for name in names {
+                self.package_names
+                    .entry((name, version.to_owned()))
+                    .or_default()
+                    .extend(component_purls.iter().cloned());
+            }
             let label = format!("{name} @ {version}");
             self.named
                 .entry(normalized_key(name, version))
@@ -36,6 +56,19 @@ impl Inventory {
                 .entry(label)
                 .or_default()
                 .extend(component_purls.iter().cloned());
+        }
+        if let Some(reference) = component["bom-ref"].as_str() {
+            self.refs
+                .entry(reference.to_owned())
+                .or_default()
+                .extend(component_purls.iter().cloned());
+        }
+        let licenses = license_labels(component);
+        for purl in &component_purls {
+            self.licenses
+                .entry(purl.clone())
+                .or_default()
+                .extend(licenses.iter().cloned());
         }
         if component_purls.is_empty() {
             self.unmatchable.push(format!(
@@ -74,6 +107,95 @@ impl Inventory {
             }
         }
     }
+}
+
+fn license_labels(component: &Value) -> BTreeSet<String> {
+    let cdx = component["licenses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item["expression"]
+                .as_str()
+                .or_else(|| item["license"]["id"].as_str())
+                .or_else(|| item["license"]["name"].as_str())
+        });
+    cdx.chain(component["licenseDeclared"].as_str())
+        .filter(|value| !matches!(value.trim(), "" | "NOASSERTION" | "NONE"))
+        .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+fn cdx_advisories(doc: &Value, inventory: &mut Inventory) -> Result<()> {
+    let Some(entries) = doc.get("vulnerabilities") else {
+        return Ok(());
+    };
+    let mut advisories = AdvisoryIndex::new();
+    for advisory in entries
+        .as_array()
+        .context("invalid CycloneDX vulnerabilities")?
+    {
+        let id = advisory["id"].as_str().filter(|id| !id.trim().is_empty());
+        if matches!(
+            advisory["analysis"]["state"].as_str(),
+            Some("resolved" | "resolved_with_pedigree" | "false_positive" | "not_affected")
+        ) {
+            continue;
+        }
+        let mut resolved = false;
+        for affected in advisory["affects"].as_array().into_iter().flatten() {
+            let purls = affected["ref"]
+                .as_str()
+                .and_then(|key| inventory.refs.get(key));
+            if let (Some(id), Some(purls)) = (id, purls)
+                && purls.len() == 1
+                && affected.get("versions").is_none()
+            {
+                for purl in purls {
+                    advisories
+                        .entry(purl.clone())
+                        .or_default()
+                        .insert(id.trim().to_ascii_uppercase());
+                }
+                resolved = true;
+            } else {
+                inventory.unresolved_advisories += 1;
+                resolved = true;
+            }
+        }
+        if !resolved {
+            inventory.unresolved_advisories += 1;
+        }
+    }
+    inventory.advisories = Some(advisories);
+    Ok(())
+}
+
+fn report_advisories(report: &Report, inventory: &mut Inventory) {
+    let mut advisories = AdvisoryIndex::new();
+    for finding in &report.findings {
+        if finding.scanner != "deps" || finding.category != Category::Vulnerability {
+            continue;
+        }
+        let Location::Package { name, version, .. } = &finding.location else {
+            continue;
+        };
+        let purls = inventory
+            .package_names
+            .get(&(name.clone(), version.clone()));
+        if let Some(purls) = purls.filter(|purls| purls.len() == 1) {
+            for purl in purls {
+                advisories.entry(purl.clone()).or_default().extend(
+                    std::iter::once(&finding.rule_id)
+                        .chain(&finding.cve)
+                        .map(|id| id.to_ascii_uppercase()),
+                );
+            }
+        } else {
+            inventory.unresolved_advisories += 1;
+        }
+    }
+    inventory.advisories = Some(advisories);
 }
 
 fn normalized_key(name: &str, version: &str) -> (String, String) {
@@ -156,6 +278,7 @@ fn parse(doc: &Value) -> Result<Inventory> {
         if let Some(components) = doc.get("components") {
             inventory.cyclone_components(components.as_array().context("invalid components")?);
         }
+        cdx_advisories(doc, &mut inventory)?;
     } else if doc["spdxVersion"]
         .as_str()
         .is_some_and(|version| version.starts_with("SPDX-2."))
@@ -185,9 +308,43 @@ fn load(path: &Path) -> Result<Inventory> {
     parse(&doc).with_context(|| format!("read SBOM inventory {}", path.display()))
 }
 
-pub fn compare_json(reference: &Path, candidate: &Path) -> Result<String> {
+pub fn compare_with_report(
+    reference: &Path,
+    candidate: &Path,
+    candidate_report: Option<&Path>,
+) -> Result<String> {
     let reference = load(reference)?;
-    let candidate = load(candidate)?;
+    let mut candidate_inventory = load(candidate)?;
+    let mut candidate_scan = None;
+    if let Some(path) = candidate_report {
+        let report = super::load(path)?;
+        let canonical = candidate.canonicalize()?;
+        if !report
+            .runs
+            .iter()
+            .flat_map(|run| &run.artifacts)
+            .any(|path| Path::new(path).canonicalize().ok().as_ref() == Some(&canonical))
+        {
+            bail!("candidate SBOM must be an artifact of the candidate report run");
+        }
+        let status = report
+            .runs
+            .iter()
+            .find(|run| run.scanner == "deps")
+            .map(|run| &run.status);
+        candidate_scan = Some(json!({
+            "scan_id": report.scan_id,
+            "deps": status,
+            "deps_completed": matches!(status, Some(RunStatus::Completed)),
+        }));
+        if matches!(
+            status,
+            Some(RunStatus::Completed | RunStatus::Partial { .. })
+        ) {
+            report_advisories(&report, &mut candidate_inventory);
+        }
+    }
+    let candidate = candidate_inventory;
     let matched: Vec<_> = reference.purls.intersection(&candidate.purls).collect();
     let reference_only: Vec<_> = reference.purls.difference(&candidate.purls).collect();
     let candidate_only: Vec<_> = candidate.purls.difference(&reference.purls).collect();
@@ -206,6 +363,46 @@ pub fn compare_json(reference: &Path, candidate: &Path) -> Result<String> {
             Some(json!({"reference": label, "candidate": entry}))
         })
         .collect();
+    let license_comparison: Vec<_> = matched
+        .iter()
+        .map(|purl| {
+            let left = &reference.licenses[*purl];
+            let right = &candidate.licenses[*purl];
+            let status = if left.is_empty() || right.is_empty() {
+                "missing_data"
+            } else if left == right {
+                "same_labels"
+            } else {
+                "different_labels"
+            };
+            json!({"purl": purl, "status": status, "reference": left, "candidate": right})
+        })
+        .collect();
+    let advisory_comparison = reference
+        .advisories
+        .as_ref()
+        .zip(candidate.advisories.as_ref())
+        .map(|(left, right)| {
+            matched
+                .iter()
+                .filter_map(|purl| {
+                    let a = left.get(*purl);
+                    let b = right.get(*purl);
+                    if a.is_none() && b.is_none() {
+                        return None;
+                    }
+                    let empty = BTreeSet::new();
+                    let a = a.unwrap_or(&empty);
+                    let b = b.unwrap_or(&empty);
+                    Some(json!({
+                        "purl": purl,
+                        "shared_ids": a.intersection(b).collect::<Vec<_>>(),
+                        "reference_only_ids": a.difference(b).collect::<Vec<_>>(),
+                        "candidate_only_ids": b.difference(a).collect::<Vec<_>>(),
+                    }))
+                })
+                .collect::<Vec<_>>()
+        });
     Ok(serde_json::to_string_pretty(&json!({
         "matching": "case-sensitive versioned PURL without qualifiers or subpath",
         "reference_coverage": coverage,
@@ -224,6 +421,15 @@ pub fn compare_json(reference: &Path, candidate: &Path) -> Result<String> {
         "candidate_unmatchable": candidate.unmatchable,
         "name_version_candidates": name_version_candidates,
         "normalized_matches": normalized_matches,
+        "license_comparison": license_comparison,
+        "advisory_comparison": advisory_comparison,
+        "advisory_inputs": {
+            "reference_provided": reference.advisories.is_some(),
+            "candidate_provided": candidate.advisories.is_some(),
+            "reference_unresolved_entries": reference.unresolved_advisories,
+            "candidate_unresolved_entries": candidate.unresolved_advisories,
+            "candidate_scan": candidate_scan,
+        },
     }))?)
 }
 
@@ -290,11 +496,13 @@ mod tests {
         )
         .unwrap();
         let doc: Value =
-            serde_json::from_str(&compare_json(&reference, &candidate).unwrap()).unwrap();
+            serde_json::from_str(&compare_with_report(&reference, &candidate, None).unwrap())
+                .unwrap();
         assert_eq!(doc["counts"]["matched"], 1);
         assert_eq!(doc["reference_coverage"], 0.5);
         assert_eq!(doc["counts"]["normalized_matches"], 2);
         assert_eq!(doc["name_version_candidates"].as_array().unwrap().len(), 1);
+        assert!(doc["advisory_comparison"].is_null());
 
         let inv = parse(&json!({"bomFormat":"CycloneDX","components":[mbed,
             {"name":"mbedtls","version":"v3.6.6","purl":"pkg:generic/mbedtls@3.6.6"}
@@ -304,5 +512,49 @@ mod tests {
             inv.unique_candidate(&normalized_key("mbed TLS", "3.6.6"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn compares_licenses_and_advisory_ids_on_the_same_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference.json");
+        let candidate = dir.path().join("candidate.json");
+        for (path, license, id) in [
+            (&reference, "MIT", "CVE-2099-1001"),
+            (&candidate, "Apache-2.0", "CVE-2099-1002"),
+        ] {
+            let doc = json!({
+                "bomFormat": "CycloneDX",
+                "components": [{"bom-ref": "demo", "name": "demo", "version": "1.0",
+                    "purl": "pkg:generic/demo@1.0", "licenses": [{"license": {"id": license}}]}],
+                "vulnerabilities": [
+                    {"id": "CVE-2099-1000", "affects": [{"ref": "demo"}]},
+                    {"id": id, "affects": [{"ref": "demo"}]},
+                    {"id": "CVE-2099-1003", "analysis": {"state": "not_affected"},
+                        "affects": [{"ref": "demo"}]},
+                    {"id": "CVE-2099-1004", "affects": [{"ref": "unknown"}]},
+                ],
+            });
+            std::fs::write(path, doc.to_string()).unwrap();
+        }
+        let output = compare_with_report(&reference, &candidate, None).unwrap();
+        let output: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            output["license_comparison"][0]["status"],
+            "different_labels"
+        );
+        assert_eq!(
+            output["advisory_comparison"][0]["shared_ids"],
+            json!(["CVE-2099-1000"])
+        );
+        assert_eq!(
+            output["advisory_comparison"][0]["reference_only_ids"],
+            json!(["CVE-2099-1001"])
+        );
+        assert_eq!(
+            output["advisory_comparison"][0]["candidate_only_ids"],
+            json!(["CVE-2099-1002"])
+        );
+        assert_eq!(output["advisory_inputs"]["reference_unresolved_entries"], 1);
     }
 }

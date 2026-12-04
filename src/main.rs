@@ -65,6 +65,9 @@ enum Command {
         reference: PathBuf,
         #[arg(long)]
         candidate: PathBuf,
+        /// Reddog JSON scan report from the same run as the candidate SBOM.
+        #[arg(long)]
+        candidate_report: Option<PathBuf>,
     },
     /// Manage offline vulnerability intelligence (sync KEV/EPSS/OSV or inspect status).
     Intel {
@@ -119,7 +122,7 @@ struct IntelSyncArgs {
 
 #[derive(Args)]
 struct ScanArgs {
-    /// host = machines, code = source code, all = both. Prompted when omitted on a terminal.
+    /// host = machines, code = source code, network = local network inventory, all = everything. Prompted when omitted on a terminal.
     #[arg(short, long, value_enum)]
     mode: Option<Mode>,
     /// Source directory to scan (repeatable).
@@ -333,10 +336,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::CompareSbom {
             reference,
             candidate,
+            candidate_report,
         } => {
             println!(
                 "{}",
-                report::sbom_compare::compare_json(&reference, &candidate)?
+                report::sbom_compare::compare_with_report(
+                    &reference,
+                    &candidate,
+                    candidate_report.as_deref(),
+                )?
             );
             Ok(ExitCode::Ok)
         }
@@ -440,6 +448,7 @@ fn prompt_mode() -> Result<Mode> {
     eprintln!("  1) เครื่อง (host)        — network services, TLS, web, SSH audit");
     eprintln!("  2) Source code (code)    — secrets, SAST, dependencies, IaC");
     eprintln!("  3) ทั้งหมด (all)");
+    eprintln!("  4) Network (network)    — local interfaces and routes");
     eprint!("> ");
     std::io::stderr().flush()?;
     let mut line = String::new();
@@ -448,6 +457,7 @@ fn prompt_mode() -> Result<Mode> {
         "1" | "host" => Mode::Host,
         "2" | "code" => Mode::Code,
         "3" | "all" => Mode::All,
+        "4" | "network" => Mode::Network,
         other => bail!("unknown choice `{other}`"),
     })
 }
@@ -469,8 +479,23 @@ async fn scan(a: ScanArgs) -> Result<ExitCode> {
         (None, Some(m)) => <Mode as clap::ValueEnum>::from_str(m, true)
             .map_err(|e| anyhow::anyhow!("reddog.toml mode: {e}"))?,
         (None, None) if std::io::stdin().is_terminal() && !a.json => prompt_mode()?,
-        (None, None) => bail!("--mode is required (host, code or all)"),
+        (None, None) => bail!("--mode is required (all, code, host or network)"),
     };
+
+    if mode == Mode::Network
+        && (!a.targets.is_empty()
+            || a.targets_file.is_some()
+            || !a.ssh.is_empty()
+            || a.ports.is_some()
+            || !a.paths.is_empty()
+            || !a.images.is_empty()
+            || !a.image_archives.is_empty())
+    {
+        bail!("network mode reads the local machine and takes no scan targets or paths");
+    }
+    if mode == Mode::Network && a.only.iter().any(|id| !mode.includes(id.domain())) {
+        bail!("network mode supports only the network-inventory scanner");
+    }
 
     let mut req = ScanRequest::defaults(mode);
     req.paths = if !a.paths.is_empty() {
@@ -484,7 +509,9 @@ async fn scan(a: ScanArgs) -> Result<ExitCode> {
         // Image-only scans must not silently include the working directory.
         Vec::new()
     };
-    req.targets = if a.targets.is_empty() {
+    req.targets = if mode == Mode::Network {
+        Vec::new()
+    } else if a.targets.is_empty() {
         cfg.targets.clone()
     } else {
         a.targets
@@ -492,7 +519,9 @@ async fn scan(a: ScanArgs) -> Result<ExitCode> {
     if let Some(f) = &a.targets_file {
         req.targets.extend(read_targets_file(f)?);
     }
-    req.ssh = if a.ssh.is_empty() {
+    req.ssh = if mode == Mode::Network {
+        Vec::new()
+    } else if a.ssh.is_empty() {
         cfg.ssh.clone()
     } else {
         a.ssh
@@ -579,6 +608,7 @@ pub fn scanner_list() -> Vec<ScannerInfo> {
             domain: match s.domain() {
                 scanners::Domain::Code => "code",
                 scanners::Domain::Host => "host",
+                scanners::Domain::Network => "network",
             },
             description: s.description(),
             external_tool: s.external_tool(),
@@ -601,6 +631,9 @@ pub async fn doctor(mode: DockerMode) -> Vec<DoctorLine> {
     let mut out = Vec::new();
     for info in scanner_list() {
         let (available, engine) = match info.external_tool {
+            None if info.id == ScannerId::NetworkInventory.name() => {
+                (scanners::network::available(), "local-os".into())
+            }
             None => (true, "builtin".to_string()),
             Some("ssh") => match runner::which("ssh") {
                 Some(p) => (true, format!("native:{}", p.display())),

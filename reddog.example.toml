@@ -1,7 +1,7 @@
 # reddog policy file. Copy to reddog.toml (auto-loaded) or pass --config.
 # CLI flags override values here.
 
-# host | code | all
+# all | code | host | network
 mode = "all"
 
 # Source directories (code / all)

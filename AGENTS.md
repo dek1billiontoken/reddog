@@ -1,6 +1,6 @@
 # reddog — agent notes
 
-Rust CLI for vulnerability assessment (`host` / `code` / `all`). User docs: `README.md`.
+Rust CLI for vulnerability assessment (`host` / `code` / `network` / `all`). User docs: `README.md`.
 
 ## Commands
 
@@ -14,6 +14,7 @@ cargo build --release                                   # target/release/reddog(
 - `src/engine.rs` — the only entry point for scans (CLI calls `execute`). Validation, `--authorized`, `allowed_networks`, policy, gate live here. Do not bypass it.
 - `src/scanners/mod.rs` — registry (`ScannerId`) and orchestration. Host phase order: ports ∥ nmap ∥ ssh-audit ∥ udp → web ∥ tls → nuclei.
 - `src/scanners/{code,host}/` — one module per scanner. Built-in rules and external tool parsers are pure functions with tests; keep it that way when adding a scanner.
+- `src/scanners/network.rs` — `network` mode: reads local interfaces and routes through OS utilities and writes `network-inventory.json`. Read-only, never contacts another host.
 - `src/scanners/code/inventory.rs` — lockfile parsers shared by `deps`, `license` and `sbom`.
 - `src/intel/` — strict HTTPS client (no reqwest), OSV client, CVSS v3 calculator, KEV/EPSS enrichment (applied in `engine::execute` after `run_all`).
 - `src/runner.rs` — native-or-Docker execution with timeout; Docker images are pinned in `config::Images`.

@@ -36,13 +36,33 @@
   summary .badge { margin-inline-end: .6rem; }
   .detail-text { white-space: pre-wrap; }
   code { overflow-wrap: anywhere; }
+  #report-heading, #metadata, #scan-output, #message { overflow-wrap: anywhere; }
   [data-error="true"] { color: #81231d; font-weight: 650; }
-  @media (max-width: 620px) { .filters { grid-template-columns: 1fr; } }
+  .import { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: .8rem; }
+  .portfolio-head { display: flex; align-items: baseline; justify-content: space-between; gap: .8rem; flex-wrap: wrap; }
+  .portfolio-head h2 { margin-top: 0; }
+  .secondary { background: #ede0cc; color: #59251b; }
+  .portfolio-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 1px; margin: 1rem 0; padding: 0; background: #ccbcaa; border: 1px solid #ccbcaa; border-radius: 8px; overflow: hidden; }
+  .portfolio-metrics li { list-style: none; background: #f8edda; padding: .8rem; }
+  .portfolio-metrics strong { display: block; color: #752419; font-size: 1.65rem; }
+  .portfolio-columns { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1.5rem; }
+  .portfolio-columns h3 { margin-top: .25rem; }
+  .portfolio-list { list-style: none; margin: 0; padding: 0; }
+  .portfolio-list li { padding: .65rem 0; border-top: 1px solid #d8cbbb; overflow-wrap: anywhere; }
+  .portfolio-list p { margin: .25rem 0; }
+  .text-button { background: transparent; color: #862920; text-align: left; padding: .15rem 0; text-decoration: underline; }
+  .risk-bars { display: grid; gap: .32rem; list-style: none; padding: 0; margin: .85rem 0 1.1rem; }
+  .risk-bars li { display: grid; grid-template-columns: 68px minmax(80px, 1fr) 45px; align-items: center; gap: .6rem; }
+  .risk-bars progress { width: 100%; accent-color: #952d22; }
+  .policy-list { margin: .8rem 0 0; }
+  @media (max-width: 620px) {
+    .filters, .import, .portfolio-columns { grid-template-columns: 1fr; }
+  }
 </style>
 <header><div class="bar"><img src="../assets/reddog.png" alt=""><span class="brand">reddog</span></div></header>
 <main>
-  <h1>ผลสแกนช่องโหว่</h1>
-  <p class="muted">เปิดรายงาน JSON จาก reddog ไฟล์จะถูกอ่านในเบราว์เซอร์ของคุณ</p>
+  <h1>ภาพรวมความเสี่ยง</h1>
+  <p class="muted">เปิดรายงาน reddog หลายไฟล์เพื่อดูว่าควรตรวจรายการไหนก่อน ไฟล์จะถูกอ่านในเบราว์เซอร์ของคุณ</p>
   <section id="console" class="panel" hidden aria-labelledby="scan-heading">
     <h2 id="scan-heading">สแกนซอร์สโค้ด</h2>
     <p><code id="source-path"></code></p>
@@ -51,13 +71,41 @@
     <ul id="scan-output"></ul>
   </section>
   <section class="panel" aria-label="เปิดรายงาน">
-    <label>ไฟล์รายงาน <input id="file" type="file" accept=".json,application/json"></label>
+    <div class="import">
+      <label>ไฟล์รายงาน <input id="file" type="file" accept=".json,application/json" multiple></label>
+      <label>ชื่อโปรเจกต์สำหรับไฟล์ชุดนี้ <input id="project-label" type="text" maxlength="100" placeholder="ไม่บังคับ"></label>
+    </div>
     <p id="message" role="status">เลือกไฟล์ <code>reddog-report.json</code> เพื่อดูผล</p>
+  </section>
+  <section id="portfolio" class="panel" hidden aria-labelledby="portfolio-heading">
+    <div class="portfolio-head">
+      <h2 id="portfolio-heading">ผลสแกนล่าสุดตามขอบเขต</h2>
+      <button id="clear-portfolio" type="button" class="secondary">ล้างรายงานทั้งหมด</button>
+    </div>
+    <ul id="portfolio-metrics" class="portfolio-metrics" aria-label="จำนวนรายงานและผลตรวจ"></ul>
+    <ul id="portfolio-risk" class="risk-bars" aria-label="จำนวนผลตรวจที่ยังเปิดตามระดับความรุนแรง"></ul>
+    <div class="portfolio-columns">
+      <section aria-labelledby="projects-heading">
+        <h3 id="projects-heading">โปรเจกต์และขอบเขต</h3>
+        <ul id="portfolio-projects" class="portfolio-list"></ul>
+      </section>
+      <div>
+        <section aria-labelledby="packages-heading">
+          <h3 id="packages-heading">แพ็กเกจที่พบช่องโหว่</h3>
+          <ul id="portfolio-packages" class="portfolio-list"></ul>
+        </section>
+        <section aria-labelledby="policy-heading" class="policy-list">
+          <h3 id="policy-heading">ผลนโยบายและไลเซนส์</h3>
+          <ul id="portfolio-policy" class="portfolio-list"></ul>
+        </section>
+      </div>
+    </div>
   </section>
   <section id="report" hidden aria-label="รายงาน">
     <div class="panel">
-      <h2>ภาพรวม</h2>
+      <h2 id="report-heading" tabindex="-1">รายละเอียดรายงาน</h2>
       <p id="metadata" class="muted"></p>
+      <p id="report-note" class="muted" hidden></p>
       <ul id="counts" class="counts"></ul>
       <details><summary id="run-summary">สถานะเครื่องมือตรวจ</summary><ul id="runs"></ul></details>
     </div>

@@ -4,6 +4,7 @@
 
 pub mod code;
 pub mod host;
+pub mod network;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -41,6 +42,7 @@ pub enum ScannerId {
     Nmap,
     Nuclei,
     SshAudit,
+    NetworkInventory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -51,7 +53,9 @@ pub enum Mode {
     /// Software supply chain: source code (secrets, SAST, dependencies, IaC,
     /// licenses, SBOM) and container images.
     Code,
-    /// Both.
+    /// Local network configuration inventory.
+    Network,
+    /// Code, host, and local network configuration.
     All,
 }
 
@@ -59,7 +63,10 @@ impl Mode {
     pub fn includes(self, d: Domain) -> bool {
         matches!(
             (self, d),
-            (Mode::All, _) | (Mode::Host, Domain::Host) | (Mode::Code, Domain::Code)
+            (Mode::All, _)
+                | (Mode::Host, Domain::Host)
+                | (Mode::Code, Domain::Code)
+                | (Mode::Network, Domain::Network)
         )
     }
 
@@ -67,6 +74,7 @@ impl Mode {
         match self {
             Mode::Host => "host",
             Mode::Code => "code",
+            Mode::Network => "network",
             Mode::All => "all",
         }
     }
@@ -76,10 +84,11 @@ impl Mode {
 pub enum Domain {
     Code,
     Host,
+    Network,
 }
 
 impl ScannerId {
-    pub const ALL: [ScannerId; 20] = [
+    pub const ALL: [ScannerId; 21] = [
         ScannerId::Secrets,
         ScannerId::GitHistory,
         ScannerId::Sast,
@@ -100,6 +109,7 @@ impl ScannerId {
         ScannerId::Nmap,
         ScannerId::Nuclei,
         ScannerId::SshAudit,
+        ScannerId::NetworkInventory,
     ];
 
     pub fn name(self) -> &'static str {
@@ -124,6 +134,7 @@ impl ScannerId {
             ScannerId::Nmap => "nmap",
             ScannerId::Nuclei => "nuclei",
             ScannerId::SshAudit => "ssh-audit",
+            ScannerId::NetworkInventory => "network-inventory",
         }
     }
 
@@ -142,6 +153,7 @@ impl ScannerId {
             | ScannerId::Gitleaks
             | ScannerId::TrivyImage
             | ScannerId::Sbom => Domain::Code,
+            ScannerId::NetworkInventory => Domain::Network,
             _ => Domain::Host,
         }
     }
@@ -188,6 +200,7 @@ impl ScannerId {
             ScannerId::Nmap => "Service versions, vulners CVE match, legacy TLS (nmap)",
             ScannerId::Nuclei => "Template-based vulnerability checks (Nuclei)",
             ScannerId::SshAudit => "Credentialed Linux audit over SSH (patches, sshd, firewall)",
+            ScannerId::NetworkInventory => "Local network interfaces and routing table",
         }
     }
 
@@ -516,10 +529,22 @@ pub async fn run_all(ctx: &ScanContext, quiet: bool) -> (Vec<ScannerRun>, Vec<Fi
         results
     };
 
-    let (code_results, host_results) = tokio::join!(code_phase, host_phase);
+    let network_phase = async {
+        if on(ScannerId::NetworkInventory) {
+            Some(timed(ScannerId::NetworkInventory, quiet, network::inventory(ctx)).await)
+        } else {
+            None
+        }
+    };
+    let (code_results, host_results, network_result) =
+        tokio::join!(code_phase, host_phase, network_phase);
     let mut runs = Vec::new();
     let mut findings = Vec::new();
-    for (run, f) in code_results.into_iter().chain(host_results) {
+    for (run, f) in code_results
+        .into_iter()
+        .chain(host_results)
+        .chain(network_result)
+    {
         runs.push(run);
         findings.extend(f);
     }

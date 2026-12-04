@@ -10,7 +10,7 @@ use ipnet::IpNet;
 use serde::Serialize;
 
 use crate::config::{self, Config};
-use crate::model::{Finding, Report, RunStatus, Severity, Summary};
+use crate::model::{Finding, Gate, Report, RunStatus, Severity, Summary};
 use crate::report::{self, Format};
 use crate::runner::DockerMode;
 use crate::scanners::code::validate_image_ref;
@@ -96,14 +96,6 @@ impl ScanRequest {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct Gate {
-    pub fail_on: Option<Severity>,
-    pub fail_on_kev: bool,
-    pub failed: bool,
-    pub scanner_failures: Vec<String>,
-}
-
 pub struct ScanOutput {
     pub report: Report,
     pub written: Vec<PathBuf>,
@@ -146,6 +138,7 @@ fn allowed_networks(cfg: &Config) -> Result<Vec<IpNet>> {
 pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
     let host_scan = req.mode.includes(scanners::Domain::Host);
     let code_scan = req.mode.includes(scanners::Domain::Code);
+    let local_network = req.mode.includes(scanners::Domain::Network);
 
     if host_scan && !req.authorized {
         bail!(
@@ -159,17 +152,19 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
     if code_scan && req.paths.is_empty() && req.images.is_empty() && req.image_archives.is_empty() {
         bail!("code mode needs at least one --path, --image or --image-archive");
     }
-    for image in &req.images {
-        validate_image_ref(image)?;
-    }
-    for archive in &req.image_archives {
-        if !archive.is_file() {
-            bail!("image archive {} is not a file", archive.display());
+    if req.mode != Mode::Network {
+        for image in &req.images {
+            validate_image_ref(image)?;
         }
-    }
-    for p in &req.paths {
-        if !p.is_dir() {
-            bail!("source path {} is not a directory", p.display());
+        for archive in &req.image_archives {
+            if !archive.is_file() {
+                bail!("image archive {} is not a file", archive.display());
+            }
+        }
+        for p in &req.paths {
+            if !p.is_dir() {
+                bail!("source path {} is not a directory", p.display());
+            }
         }
     }
 
@@ -199,7 +194,11 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
     } else {
         Vec::new()
     };
-    let port_list = ports::parse_ports(&req.ports)?;
+    let port_list = if host_scan {
+        ports::parse_ports(&req.ports)?
+    } else {
+        Vec::new()
+    };
 
     let external = req.with_external || cfg.external;
     let offline = req.offline || cfg.offline;
@@ -316,8 +315,9 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
     );
     warnings.extend(intel_warnings);
 
-    let mut scope: Vec<String> = req.paths.iter().map(|p| p.display().to_string()).collect();
+    let mut scope = Vec::new();
     if code_scan {
+        scope.extend(req.paths.iter().map(|p| p.display().to_string()));
         scope.extend(req.images.iter().map(|i| format!("image:{i}")));
         scope.extend(
             req.image_archives
@@ -329,6 +329,27 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         scope.extend(req.targets.iter().cloned());
         scope.extend(req.ssh.iter().map(|s| format!("ssh:{s}")));
     }
+    if local_network {
+        scope.push("local-network".into());
+    }
+    let failed = findings.iter().filter(|f| f.is_active()).any(|f| {
+        req.fail_on.is_some_and(|min| f.severity >= min)
+            || (req.fail_on_kev && f.exploit.as_ref().is_some_and(|e| e.kev))
+    });
+    let scanner_failures = if req.strict {
+        runs.iter()
+            .filter(|r| matches!(r.status, RunStatus::Failed { .. }))
+            .map(|r| r.scanner.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let gate = Gate {
+        fail_on: req.fail_on,
+        fail_on_kev: req.fail_on_kev,
+        failed,
+        scanner_failures,
+    };
     let report = Report {
         tool: "reddog".into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -340,34 +361,16 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         summary: Summary::from_findings(&findings),
         runs,
         findings,
+        gate: Some(gate.clone()),
     };
 
     let written = report::write_all(&report, &out_dir, &req.formats)?;
 
-    let failed = report.findings.iter().filter(|f| f.is_active()).any(|f| {
-        req.fail_on.is_some_and(|min| f.severity >= min)
-            || (req.fail_on_kev && f.exploit.as_ref().is_some_and(|e| e.kev))
-    });
-    let scanner_failures = if req.strict {
-        report
-            .runs
-            .iter()
-            .filter(|r| matches!(r.status, RunStatus::Failed { .. }))
-            .map(|r| r.scanner.clone())
-            .collect()
-    } else {
-        Vec::new()
-    };
     Ok(ScanOutput {
         report,
         written,
         warnings,
-        gate: Gate {
-            fail_on: req.fail_on,
-            fail_on_kev: req.fail_on_kev,
-            failed,
-            scanner_failures,
-        },
+        gate,
     })
 }
 

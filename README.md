@@ -9,8 +9,6 @@
   สแกนได้ทั้ง <b>เครื่อง/เครือข่าย</b> และ <b>source code / supply chain</b> ในไบนารีเดียว
 </p>
 
-<p align="center"><a href="assets/reddog.png">ดาวน์โหลดโลโก้ PNG พื้นหลังโปร่งใส</a></p>
-
 ---
 
 ## ทำไมต้อง reddog
@@ -34,6 +32,9 @@ reddog scan -m code -p ./my-service --fail-on high
 # สแกนเครื่อง (ต้องยืนยันว่าได้รับอนุญาตให้ทดสอบ)
 reddog scan -m host -t 192.168.10.20 --authorized
 
+# อ่านการตั้งค่าเครือข่ายของเครื่องที่รัน reddog
+reddog scan -m network --offline
+
 # ไม่ใส่ --mode บน terminal จะมีเมนูให้เลือก
 reddog scan
 ```
@@ -46,7 +47,8 @@ reddog scan
 |---|---|
 | `host` | TCP ports + บริการเสี่ยง, บริการที่ไม่มี auth (Redis / Docker API / Elasticsearch / …), TLS certificate + **SSLv3 / TLS 1.0 / 1.1 / cipher อ่อน** (raw handshake), UDP probe, HTTP security headers / cookies / CORS / ไฟล์อ่อนไหว, audit ภายในเครื่องผ่าน SSH |
 | `code` | Secrets (working tree + **git history**), **SAST + taint**, **IaC**, **CVE ของ dependency** (lockfile → OSV), **license**, **SBOM** CycloneDX / SPDX, **container image** (registry หรือไฟล์ `docker save`), **binary SCA** (Go, Rust, JAR/WAR, .NET) |
-| `all` | ทั้งสองอย่าง รันพร้อมกัน |
+| `network` | อ่านข้อมูล interface, IP และ routing table ของเครื่องที่รัน reddog แล้วบันทึกเป็น `network-inventory.json` |
+| `all` | รันโหมด code, host และ network ร่วมกัน โหมดนี้ต้องมีเป้าหมายสำหรับส่วน host และระบุ `--authorized` |
 
 ### Scanner
 
@@ -66,6 +68,7 @@ reddog scan
 | `tls` | host | certificate + protocol/cipher เก่า | ✅ |
 | `web` | host | HSTS / CSP, redirect HTTP→HTTPS และ downgrade, cookie, CORS, ไฟล์อ่อนไหว | ✅ |
 | `ssh-audit` | host | audit ภายในเครื่อง Linux ผ่าน OpenSSH (key auth) | ✅ เมื่อให้ `--ssh` |
+| `network-inventory` | network | อ่านข้อมูลเครือข่ายในเครื่องบน Windows, Linux และ macOS ด้วยคำสั่งของระบบ | ✅ |
 | `semgrep` | code | `semgrep` / `semgrep/semgrep:1.187.0` | opt-in |
 | `trivy-fs`, `trivy-image` | code | `trivy` / `aquasec/trivy:0.76.2` | opt-in |
 | `gitleaks` | code | `gitleaks` / `zricethezav/gitleaks:v8.30.1` | opt-in |
@@ -144,6 +147,10 @@ reddog diff --base old/reddog-report.json --head new/reddog-report.json    # new
 
 ## หน้าเว็บ
 
+เปิด `web/index.html` แล้วเลือก `reddog-report.json` หลายไฟล์เพื่อดูภาพรวม รายงานอยู่ในเบราว์เซอร์และล้างได้จากหน้าเว็บ ระบบใช้ผลล่าสุดต่อขอบเขตและโหมด หากรายงานใช้ path แบบสัมพัทธ์ เช่น `.` ให้ระบุชื่อโปรเจกต์ตอนนำเข้าเพื่อรวมประวัติของโปรเจกต์เดียวกัน
+
+กดชื่อขอบเขตเพื่อดูผลและสถานะเครื่องมือตรวจ รายงานใหม่มีผล CI gate ที่คำนวณตอนสแกน ส่วนรายงานเก่าที่ไม่มีข้อมูลนี้ยังเปิดดูผลเดิมได้
+
 **สแกนโค้ดจากหน้าเว็บ** — `reddog console --path . --authorized` แล้วเปิด URL ที่แสดงในเทอร์มินัล กดสแกนได้เลย
 หน้าเว็บใช้ตัวสแกนโค้ดแบบออฟไลน์กับโฟลเดอร์ใน `--path` บันทึกรายงานลง `reddog-reports/` หยุดด้วย Ctrl+C
 
@@ -215,6 +222,14 @@ Guardrail ที่บังคับในโค้ด ไม่ได้พึ
 
 ## เทียบกับ Black Duck
 
+### รันชุดทดสอบจากประกาศสาธารณะ
+
+```powershell
+powershell -NoProfile -File ./scripts/compare-public-advisories.ps1 -Reddog ./target/debug/reddog.exe
+```
+
+สคริปต์ดาวน์โหลด JAR รุ่นที่ระบุของ Log4j, Jetty และ Commons FileUpload จาก Maven Central ตรวจ SHA-256 แล้วให้ reddog อ่าน metadata ในไฟล์และเทียบ CVE ที่ประกาศไว้ ผลแต่ละเวอร์ชันและแหล่งอ้างอิงอยู่ใน `comparison.json` การทดสอบนี้ใช้ OSV ออนไลน์และวัดเฉพาะ CVE ที่ระบุในชุดทดสอบ
+
 ข้อมูลฝั่ง Black Duck อ้างอิงจากความสามารถที่เปิดเผยทั่วไป ควรตรวจกับเวอร์ชัน/สัญญาที่ใช้จริง
 
 | ความสามารถ | reddog | Black Duck | หมายเหตุ |
@@ -250,7 +265,16 @@ reddog compare-sbom --reference blackduck.cdx.json --candidate reddog-reports/<s
 - `normalized_matches` — คู่ชื่อและเวอร์ชันหลังปรับรูปแบบ (เช่น `FreeRTOS-Kernel` กับ `FreeRTOS`) นับแยกจาก `matched`
 - `name_version_candidates` — รายการอ้างอิงที่ไม่มี PURL แต่มีคู่ให้ตรวจทาน
 
-คำสั่งนี้วัดเฉพาะรายการแพ็กเกจ ส่วน CVE และเงื่อนไข license ต้องเทียบจากรายงานของแต่ละระบบ
+สำหรับแพ็กเกจที่ PURL ตรงกัน `license_comparison` แสดงป้ายไลเซนส์ที่ระบุไว้ในแต่ละไฟล์ และบอกเมื่อข้อมูลขาด ค่านี้ใช้ตรวจชื่อและ expression ที่รายงาน ส่วนข้อผูกพันตามไลเซนส์ยังต้องประเมินจากการใช้งานจริง
+
+หาก Black Duck ส่งออก CycloneDX ที่มี `vulnerabilities` ให้ใช้ SBOM และ JSON report ของ reddog จากรอบสแกนเดียวกัน
+
+```bash
+reddog scan -m code -p . --only deps,sbom
+reddog compare-sbom --reference blackduck.cdx.json --candidate reddog-reports/<scan-id>/sbom-src-0-reddog.cdx.json --candidate-report reddog-reports/<scan-id>/reddog-report.json
+```
+
+`advisory_comparison` เทียบรหัสช่องโหว่ต่อ PURL โดยใช้รหัส advisory และ CVE ที่ reddog พบ ค่า `null` หมายถึงมีข้อมูลช่องโหว่ไม่ครบสองฝั่ง ดูสถานะการสแกน `deps` และจำนวนรายการที่ผูกกับแพ็กเกจไม่ได้ใน `advisory_inputs` รหัสที่อยู่ฝั่งเดียวอาจเป็นรหัสคนละแบบของช่องโหว่เดียวกัน จึงต้องตรวจ alias ประกอบ
 
 ผลจากซอร์สในเครื่อง (ก่อน → หลังปรับ inventory):
 

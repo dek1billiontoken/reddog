@@ -183,6 +183,7 @@ mod tests {
             runs: vec![],
             summary: Summary::from_findings(&findings),
             findings,
+            gate: None,
         };
         let html = render(&report);
         assert!(!html.contains("<script>alert(1)</script>"));
