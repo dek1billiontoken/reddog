@@ -307,17 +307,35 @@ fn is_internal_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || o[0] == 0
+                || o[0] >= 240
                 || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            let s = v6.segments();
+            let o = v6.octets();
+            // Forms that carry an IPv4 address are judged by that address:
+            // mapped/compatible (::ffff:a.b.c.d, ::a.b.c.d), NAT64 (64:ff9b::/96,
+            // which DNS64 networks use for every public host, so it cannot be
+            // rejected outright) and 6to4 (2002:AABB:CCDD::/16).
+            let embedded = if let Some(v4) = v6.to_ipv4() {
+                Some(v4)
+            } else if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                Some(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+            } else if s[0] == 0x2002 {
+                Some(std::net::Ipv4Addr::new(o[2], o[3], o[4], o[5]))
+            } else {
+                None
+            };
+            if let Some(v4) = embedded {
                 return is_internal_ip(IpAddr::V4(v4));
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_unique_local()
+            v6.is_unique_local()
                 || v6.is_unicast_link_local()
                 || v6.is_multicast()
+                // Local-use NAT64 (64:ff9b:1::/48) and deprecated site-local.
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
+                || (s[0] & 0xffc0) == 0xfec0
         }
     }
 }
@@ -503,6 +521,14 @@ mod tests {
             "fe80::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
+            "::",
+            "::127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::1",
+            "2002:7f00:1::1",
+            "fec0::1",
+            "240.0.0.1",
+            "198.18.0.1",
         ] {
             assert!(is_internal_ip(ip.parse().unwrap()), "{ip}");
         }
@@ -511,6 +537,8 @@ mod tests {
             "100.128.0.1",
             "2606:4700::1111",
             "::ffff:1.1.1.1",
+            "64:ff9b::808:808",
+            "2002:808:808::1",
         ] {
             assert!(!is_internal_ip(ip.parse().unwrap()), "{ip}");
         }
