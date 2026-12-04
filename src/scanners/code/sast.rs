@@ -435,13 +435,40 @@ pub fn scan(roots: &[PathBuf], include_ignored: bool) -> anyhow::Result<Vec<Find
                 continue;
             }
             if let Some(text) = walk::read_text(&path) {
-                findings.extend(scan_text(&display, &text));
                 // Source-to-sink data flow complements the line rules.
-                findings.extend(super::taint::analyze(&display, &text));
+                let flows = super::taint::analyze(&display, &text);
+                findings.extend(drop_confirmed(scan_text(&display, &text), &flows));
+                findings.extend(flows);
             }
         }
     }
     Ok(findings)
+}
+
+/// CWE family named in a finding description (`... (CWE-78)` or `CWE-78; ...`).
+/// CWE-95 (eval injection) is reported with its parent CWE-94.
+fn cwe_family(description: &str) -> Option<&str> {
+    let start = description.find("CWE-")?;
+    let digits = description[start + 4..]
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(description.len(), |end| start + 4 + end);
+    let cwe = &description[start..digits];
+    Some(if cwe == "CWE-95" { "CWE-94" } else { cwe })
+}
+
+/// A line rule and a taint flow that flag the same weakness on the same line
+/// describe one bug; keep the flow, which names its source.
+fn drop_confirmed(line_rules: Vec<Finding>, flows: &[Finding]) -> Vec<Finding> {
+    line_rules
+        .into_iter()
+        .filter(|rule| {
+            !flows.iter().any(|flow| {
+                flow.location == rule.location
+                    && cwe_family(&flow.description).is_some()
+                    && cwe_family(&flow.description) == cwe_family(&rule.description)
+            })
+        })
+        .collect()
 }
 
 #[allow(dead_code)]
@@ -767,5 +794,28 @@ mod tests {
                 line: Some(4)
             }
         );
+    }
+
+    #[test]
+    fn line_rule_confirmed_by_a_flow_on_the_same_line_is_dropped() {
+        let code = "const q = req.query.code;\nconst r = eval(q);\nconst k = eval(cfg);\n";
+        let flows = super::super::taint::analyze("app.js", code);
+        assert!(
+            flows.iter().any(|f| f.rule_id == "taint.js.code-injection"),
+            "{flows:?}"
+        );
+        let kept = drop_confirmed(scan_text("app.js", code), &flows);
+        // Line 2 is explained by the flow (CWE-95 regex vs CWE-94 flow); line 3 has no flow.
+        let lines: Vec<_> = kept
+            .iter()
+            .map(|f| match &f.location {
+                Location::File { line, .. } => *line,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, vec![Some(3)], "{kept:?}");
+        assert_eq!(cwe_family("CWE-95; eval"), Some("CWE-94"));
+        assert_eq!(cwe_family("Command (CWE-78)"), Some("CWE-78"));
+        assert_eq!(cwe_family("no cwe"), None);
     }
 }

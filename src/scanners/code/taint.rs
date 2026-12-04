@@ -154,16 +154,58 @@ static FUNC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^\w$])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(").unwrap()
 });
 static NUM_SAN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^\w$])(?:int|parseInt|Number|Atoi|ParseInt|strconv\.Atoi)\s*\(").unwrap()
+    Regex::new(
+        r"(?i)(?:^|[^\w$])(?:int|intval|floatval|parseInt|Number|Atoi|ParseInt|strconv\.Atoi)\s*\(",
+    )
+    .unwrap()
 });
 static XSS_SAN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^\w$])(?:encodeURIComponent|htmlspecialchars|escapeHtml|escape)\s*\(")
-        .unwrap()
+    Regex::new(
+        r"(?i)(?:^|[^\w$])(?:encodeURIComponent|htmlspecialchars|htmlentities|escapeHtml|escape|forHtml\w*|HtmlEncode|EscapeString|HTMLEscapeString)\s*\(",
+    )
+    .unwrap()
 });
 static CMD_SAN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[^\w$])(?:escapeshellarg|shlex\.quote)\s*\(").unwrap());
-static PATH_SAN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^\w$])basename\s*\(").unwrap());
+static PATH_SAN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:^|[^\w$])(?:basename|filepath\.Base|path\.Base|Path\.GetFileName|FilenameUtils\.getName)\s*\(",
+    )
+    .unwrap()
+});
+/// A value read out of a fixed collection by a tainted key (`FEEDS[key]`,
+/// `PAGES.get(key)`) comes from the collection, not from the request.
+static LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\$?([A-Za-z_][\w]*)\s*(?:\[|\.(?:get|getOrDefault|GetValueOrDefault)\s*\()")
+        .unwrap()
+});
+/// A negated prefix check that rejects paths outside a root:
+/// `if (!target.startsWith(ROOT)) return` / `if not p.startswith(root): abort`.
+static PATH_GUARD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^if\s*\(?\s*(?:!|not\s+)\s*(\$?[A-Za-z_][\w]*)\.(?:startsWith|StartsWith|startswith)\s*\(.*(?:return|throw|abort|raise|exit|die)\b",
+    )
+    .unwrap()
+});
+/// Method chains that turn a value into a number or boolean.
+static NUM_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:\.[A-Za-z_]\w*(?:\(\))?)*?\.(?:length|size|hashCode|next|isEmpty|Length|Count)\b",
+    )
+    .unwrap()
+});
+const SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+];
 
 /// Analyze one source file. Dotted assignment targets are tracked as full names (for example `obj.field`).
 pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
@@ -231,11 +273,33 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
             apply_sanitizers(&code, t);
         }
         if let Some(name) = assigned {
-            if let Some(t) = flow.clone() {
-                vars.insert(name, t);
-            } else {
-                vars.remove(&name);
+            // The result of a sink call (rows from a query, output of a command,
+            // a deserialized object) is reported at the sink; it is data from
+            // another system, not the request, so it does not carry the taint.
+            // Likewise a value looked up in a fixed collection by a tainted key.
+            let rhs = assignment_rhs(&code)
+                .map(|rhs| rhs.split(';').next().unwrap_or(rhs))
+                .unwrap_or("");
+            // A source read such as Go's `r.URL.Query().Get("id")` can look like
+            // a sink call (`Query(`); reading the request is never laundering.
+            let laundered = (source_expr(rhs, lang).is_none()
+                && SINKS.iter().any(|sink| sink_matches(sink.key, rhs, lang)))
+                || lookup_rhs(&code, lang, &vars);
+            match flow.clone() {
+                Some(t) if !laundered => {
+                    vars.insert(name, t);
+                }
+                _ => {
+                    vars.remove(&name);
+                }
             }
+        }
+        // `if (!target.startsWith(ROOT)) return ...` after canonicalizing is the
+        // standard containment check; the path is safe past this guard.
+        if let Some(c) = PATH_GUARD.captures(trim)
+            && let Some(t) = vars.get_mut(&c[1])
+        {
+            t.safe_for.insert("path");
         }
         if raw.contains("reddog:ignore") {
             brace_depth += brace_delta(&code);
@@ -252,23 +316,18 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
             if sink.key == "sqli" && parameterized(&code, &args, lang) {
                 continue;
             }
+            let reaches = |name: &str| tainted_use(&args, name, sink.key, lang);
             let taint = vars
                 .iter()
-                .find(|(n, t)| {
-                    !t.safe_for.contains(sink.key) && contains_identifier(&args, n, lang)
-                })
+                .find(|(n, t)| !t.safe_for.contains(sink.key) && reaches(n))
                 .map(|(_, t)| t)
                 .or_else(|| {
-                    flow.as_ref().filter(|t| {
-                        !t.safe_for.contains(sink.key)
-                            && contains_identifier(&args, &t.source, lang)
-                    })
+                    flow.as_ref()
+                        .filter(|t| !t.safe_for.contains(sink.key) && reaches(&t.source))
                 })
                 .or_else(|| {
-                    vars.values().find(|t| {
-                        !t.safe_for.contains(sink.key)
-                            && contains_identifier(&args, &t.source, lang)
-                    })
+                    vars.values()
+                        .find(|t| !t.safe_for.contains(sink.key) && reaches(&t.source))
                 });
             let Some(t) = taint else { continue };
             let sink_expr = normalized_sink(&code, sink.key, lang);
@@ -417,9 +476,30 @@ fn assignment_target(s: &str, _l: Lang) -> Option<String> {
         if end < s.len() && matches!(b[end], b'=' | b'>') {
             continue;
         }
+        // `'n=' + x` is text, not an assignment to `n`.
+        if in_string_literal(s, start) {
+            continue;
+        }
         return c.get(1).map(|n| n.as_str().to_string());
     }
     None
+}
+
+/// Is byte offset `at` inside a quoted string literal on this line?
+fn in_string_literal(s: &str, at: usize) -> bool {
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for &c in &s.as_bytes()[..at] {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == b'\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if matches!(c, b'\'' | b'"' | b'`') => quote = Some(c),
+            None => {}
+        }
+    }
+    quote.is_some()
 }
 fn contains_identifier(s: &str, name: &str, l: Lang) -> bool {
     if name.is_empty() {
@@ -466,6 +546,142 @@ fn apply_sanitizers(s: &str, t: &mut Taint) {
     }
 }
 
+/// Right-hand side of the statement's assignment, if any.
+fn assignment_rhs(s: &str) -> Option<&str> {
+    for c in ASSIGN.captures_iter(s) {
+        let m = c.get(0)?;
+        let b = s.as_bytes();
+        if m.start() > 0 && matches!(b[m.start() - 1], b'=' | b'!' | b'<' | b'>') {
+            continue;
+        }
+        if m.end() < s.len() && matches!(b[m.end()], b'=' | b'>') {
+            continue;
+        }
+        return Some(&s[m.end()..]);
+    }
+    None
+}
+
+/// `x = TABLE[key]` / `x = TABLE.get(key)` where `TABLE` is neither a request
+/// object nor itself tainted: the result is one of the collection's values.
+fn lookup_rhs(s: &str, l: Lang, vars: &BTreeMap<String, Taint>) -> bool {
+    let Some(rhs) = assignment_rhs(s) else {
+        return false;
+    };
+    let rhs = rhs.trim_start();
+    let rhs = rhs.strip_prefix("await ").unwrap_or(rhs).trim_start();
+    let Some(c) = LOOKUP.captures(rhs) else {
+        return false;
+    };
+    let table = &c[1];
+    let starts_with_source = source_expr(rhs, l).is_some_and(|src| rhs.starts_with(&src));
+    !starts_with_source && !vars.contains_key(table) && !vars.contains_key(&format!("${table}"))
+}
+
+/// Does `name` reach the sink arguments in a way that still carries taint?
+fn tainted_use(args: &str, name: &str, kind: &str, l: Lang) -> bool {
+    contains_identifier(args, name, l) && !neutralized(args, name, kind)
+}
+
+/// True when every use of `name` in `args` is wrapped by a sanitizer for this
+/// sink class (`escapeHtml(q)`) or reduced to a number (`s.length()`).
+fn neutralized(args: &str, name: &str, kind: &str) -> bool {
+    let mut sanitizers: Vec<&Regex> = vec![&NUM_SAN];
+    match kind {
+        "xss" | "redirect" => sanitizers.push(&XSS_SAN),
+        "command" => sanitizers.push(&CMD_SAN),
+        "path" => sanitizers.push(&PATH_SAN),
+        _ => {}
+    }
+    let spans: Vec<(usize, usize)> = sanitizers
+        .iter()
+        .flat_map(|re| re.find_iter(args))
+        .filter_map(|m| {
+            let open = m.end() - 1;
+            close_paren(args, open).map(|close| (open, close))
+        })
+        .collect();
+    let bytes = args.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let mut seen = false;
+    let mut pos = 0;
+    while let Some(i) = args[pos..].find(name) {
+        let a = pos + i;
+        let b = a + name.len();
+        pos = b;
+        if (a > 0 && ident(bytes[a - 1])) || (b < bytes.len() && ident(bytes[b])) {
+            continue;
+        }
+        seen = true;
+        let wrapped = spans.iter().any(|&(open, close)| open < a && b <= close);
+        if !wrapped && !NUM_TAIL.is_match(&args[b..]) {
+            return false;
+        }
+    }
+    seen
+}
+
+/// First top-level argument of an argument list, ignoring commas inside
+/// strings, brackets and nested calls.
+fn first_arg(args: &str) -> &str {
+    let mut depth = 0i32;
+    let mut quote = None;
+    for (i, c) in args.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' | '`' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => return args[..i].trim(),
+                _ => {}
+            },
+        }
+    }
+    args.trim()
+}
+
+/// A single string literal (no concatenation or interpolation).
+fn string_literal(arg: &str) -> Option<&str> {
+    let arg = arg.trim();
+    let q = arg.chars().next()?;
+    if !matches!(q, '"' | '\'') || arg.len() < 2 || !arg.ends_with(q) {
+        return None;
+    }
+    let inner = &arg[1..arg.len() - 1];
+    (!inner.contains(q)).then_some(inner)
+}
+
+/// An argument-vector call whose program is a fixed, non-shell literal
+/// (`execFile("ping", [...])`, `["ping", host]`, `ProcessBuilder("ping", ...)`):
+/// no shell parses the arguments, so it is not command injection.
+fn argv_without_shell(s: &str, open: usize) -> bool {
+    if s.contains("shell=True") || s.contains("shell: true") || s.contains("UseShellExecute = true")
+    {
+        return false;
+    }
+    let args = balanced_args(s, open);
+    let mut first = first_arg(&args);
+    for prefix in ["new String[]", "new string[]", "new[]", "[]string"] {
+        if let Some(rest) = first.strip_prefix(prefix) {
+            first = rest.trim_start();
+        }
+    }
+    if let Some(inner) = first.strip_prefix('[').or_else(|| first.strip_prefix('{')) {
+        first = first_arg(inner.trim_end_matches([']', '}']));
+    }
+    string_literal(first).is_some_and(|program| {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        !SHELLS.iter().any(|shell| name.eq_ignore_ascii_case(shell))
+    })
+}
+
+/// Position of the `(` that opens the call to `needle` (which ends in `(`).
+fn call_open(s: &str, needle: &str) -> Option<usize> {
+    s.find(needle).map(|i| i + needle.len() - 1)
+}
+
 fn call_name_matches(found: &str, expected: &str) -> bool {
     found.eq_ignore_ascii_case(expected)
         || found
@@ -509,7 +725,14 @@ fn js_command_call(s: &str) -> bool {
         let tail_is_exec = name.len() >= 4
             && name[name.len() - 4..].eq_ignore_ascii_case("exec")
             && (name.len() == 4 || name.as_bytes()[name.len() - 5] == b'.');
-        !(tail_is_exec && regex_receiver(s, m.end() - 4))
+        if tail_is_exec && regex_receiver(s, m.end() - 4) {
+            return false;
+        }
+        // execFile/spawn run a program directly unless `shell: true` is set.
+        let tail = name.rsplit('.').next().unwrap_or(name);
+        let direct = ["execFile", "execFileSync", "spawn", "spawnSync"].contains(&tail);
+        let open = s[m.end()..].find('(').map(|i| m.end() + i);
+        !(direct && open.is_some_and(|open| argv_without_shell(s, open)))
     })
 }
 
@@ -552,9 +775,40 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
             })
         })
     };
+    // SQL method names are matched case-sensitively: Go's `template.Execute`
+    // is not Python's `cursor.execute`.
+    let exact = |names: &[&str]| {
+        FUNC.captures_iter(s).any(|c| {
+            c.get(1).is_some_and(|m| {
+                let found = m.as_str();
+                names
+                    .iter()
+                    .any(|n| found == *n || found.rsplit_once('.').is_some_and(|(_, t)| t == *n))
+            })
+        })
+    };
+    // A direct, non-shell program run (`ProcessBuilder("ping", ...)`).
+    let direct =
+        |needle: &str| call_open(s, needle).is_some_and(|open| argv_without_shell(s, open));
+    // PHP `file_get_contents('/srv/' . $x)` reads a file; with a bare URL
+    // argument it fetches a remote resource.
+    // Some(true) for a literal path prefix, Some(false) for a bare argument.
+    let php_reader = |names: &[&str]| -> Option<bool> {
+        if l != Lang::Php {
+            return None;
+        }
+        FUNC.captures_iter(s).find_map(|c| {
+            let m = c.get(1)?;
+            if !names.contains(&m.as_str()) {
+                return None;
+            }
+            let open = m.end() + s[m.end()..].find('(')?;
+            Some(first_arg(&balanced_args(s, open)).starts_with(['\'', '"']))
+        })
+    };
     match k {
         "sqli" => {
-            function(&[
+            exact(&[
                 "query",
                 "Query",
                 "execute",
@@ -564,25 +818,52 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
             ]) || s.contains("SqlCommand(")
         }
         "command" => match l {
-            Lang::Py => function(PY_COMMAND),
+            Lang::Py => {
+                function(PY_COMMAND)
+                    && !FUNC.captures_iter(s).any(|c| {
+                        c.get(1).is_some_and(|m| {
+                            PY_COMMAND.iter().any(|n| call_name_matches(m.as_str(), n))
+                                && s[m.end()..]
+                                    .find('(')
+                                    .is_some_and(|i| argv_without_shell(s, m.end() + i))
+                        })
+                    })
+            }
             Lang::Js => js_command_call(s),
             Lang::Php => function(&["exec", "system", "shell_exec", "passthru"]) || s.contains('`'),
-            Lang::Java => s.contains("Runtime.getRuntime") || s.contains("ProcessBuilder("),
-            Lang::Cs => s.contains("Process.Start("),
-            Lang::Go => false,
+            Lang::Java => {
+                (s.contains("Runtime.getRuntime") && !direct("exec("))
+                    || (s.contains("ProcessBuilder(") && !direct("ProcessBuilder("))
+            }
+            Lang::Cs => s.contains("Process.Start(") && !direct("Process.Start("),
+            Lang::Go => s.contains("exec.Command(") && !direct("exec.Command("),
         },
-        "path" => function(&[
-            "readFile",
-            "readFileSync",
-            "open",
-            "File",
-            "createReadStream",
-        ]),
+        "path" => {
+            function(&[
+                "readFile",
+                "readFileSync",
+                "open",
+                "File",
+                "createReadStream",
+                "ReadAllBytes",
+                "ReadAllText",
+                "OpenRead",
+            ]) || php_reader(&["file_get_contents", "readfile"]) == Some(true)
+        }
         "ssrf" => {
-            function(&["fetch"])
-                || ["axios.get(", "requests.get(", "http.Get(", "client.Get("]
-                    .iter()
-                    .any(|call| s.contains(call))
+            function(&[
+                "fetch",
+                "GetStringAsync",
+                "GetAsync",
+                "GetStreamAsync",
+                "DownloadString",
+                "curl_init",
+            ]) || ["axios.get(", "requests.get(", "http.Get(", "client.Get("]
+                .iter()
+                .any(|call| s.contains(call))
+                || (s.contains("new URL(")
+                    && (s.contains("openStream(") || s.contains("openConnection(")))
+                || php_reader(&["file_get_contents"]) == Some(false)
         }
         "xss" => match l {
             Lang::Js => {
@@ -606,7 +887,18 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
                         || s.contains("HttpResponse(")
                         || s.contains("render_template_string("))
             }
-            Lang::Go => false,
+            // Writing markup straight to the ResponseWriter bypasses html/template.
+            Lang::Go => {
+                [
+                    "fmt.Fprintf(",
+                    "fmt.Fprint(",
+                    "fmt.Fprintln(",
+                    "io.WriteString(",
+                ]
+                .iter()
+                .any(|call| s.contains(call))
+                    && s.contains('<')
+            }
         },
         "eval" => match l {
             Lang::Py => function(&["eval", "exec"]),
@@ -614,13 +906,26 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
             Lang::Php => function(&["eval"]),
             _ => false,
         },
-        "redirect" => function(&["redirect", "sendRedirect"]),
-        "deserialize" => function(&[
-            "pickle.loads",
-            "unserialize",
-            "ObjectInputStream",
-            "gob.NewDecoder",
-        ]),
+        "redirect" => {
+            function(&["redirect", "sendRedirect"])
+                || (l == Lang::Php
+                    && s.contains("header(")
+                    && s.to_ascii_lowercase().contains("location:"))
+        }
+        "deserialize" => {
+            function(&[
+                "pickle.loads",
+                "unserialize",
+                "ObjectInputStream",
+                "gob.NewDecoder",
+            ]) || (l == Lang::Cs
+                // BinaryFormatter-style `.Deserialize`; the JSON and XML
+                // serializers bind to a declared type.
+                && s.contains(".Deserialize(")
+                && !["JsonSerializer.", "JsonConvert.", "XmlSerializer"]
+                    .iter()
+                    .any(|safe| s.contains(safe)))
+        }
         _ => false,
     }
 }
@@ -667,6 +972,7 @@ fn sink_arguments(k: &str, s: &str, l: Lang) -> String {
             "executeQuery",
             "executeUpdate",
             "prepare",
+            "SqlCommand",
         ][..],
         "command" => match l {
             Lang::Py => PY_COMMAND,
@@ -678,6 +984,7 @@ fn sink_arguments(k: &str, s: &str, l: Lang) -> String {
                 "passthru",
                 "Process.Start",
                 "ProcessBuilder",
+                "exec.Command",
             ][..],
         },
         "path" => &[
@@ -686,11 +993,35 @@ fn sink_arguments(k: &str, s: &str, l: Lang) -> String {
             "open",
             "File",
             "createReadStream",
+            "ReadAllBytes",
+            "ReadAllText",
+            "OpenRead",
+            "file_get_contents",
+            "readfile",
         ][..],
-        "ssrf" => &["fetch", "get", "Get"][..],
+        "ssrf" => &[
+            "fetch",
+            "get",
+            "Get",
+            "GetStringAsync",
+            "GetAsync",
+            "GetStreamAsync",
+            "DownloadString",
+            "URL",
+            "file_get_contents",
+            "curl_init",
+        ][..],
+        // Go writes markup through fmt/io; other languages return earlier.
+        "xss" => &["Fprintf", "Fprint", "Fprintln", "WriteString"][..],
         "eval" => &["eval", "exec", "Function"][..],
-        "redirect" => &["redirect", "sendRedirect"][..],
-        "deserialize" => &["loads", "unserialize", "ObjectInputStream", "NewDecoder"][..],
+        "redirect" => &["redirect", "sendRedirect", "header"][..],
+        "deserialize" => &[
+            "loads",
+            "unserialize",
+            "ObjectInputStream",
+            "NewDecoder",
+            "Deserialize",
+        ][..],
         _ => &[],
     };
     for c in FUNC.captures_iter(s) {
@@ -708,26 +1039,37 @@ fn sink_arguments(k: &str, s: &str, l: Lang) -> String {
     String::new()
 }
 fn balanced_args(s: &str, open: usize) -> String {
+    close_paren(s, open)
+        .map(|close| s[open + 1..close].to_string())
+        .unwrap_or_default()
+}
+/// Index of the `)` matching the `(` at `open`.
+fn close_paren(s: &str, open: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(open) != Some(&b'(') {
-        return String::new();
+        return None;
     }
     let mut d = 0i32;
-    for i in open..bytes.len() {
-        if bytes[i] == b'(' {
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        if b == b'(' {
             d += 1
-        } else if bytes[i] == b')' {
+        } else if b == b')' {
             d -= 1;
             if d == 0 {
-                return s[open + 1..i].to_string();
+                return Some(i);
             }
         }
     }
-    String::new()
+    None
 }
 fn parameterized(full: &str, args: &str, l: Lang) -> bool {
     if l == Lang::Php && full.contains("prepare(") {
         return plain_first_arg(args);
+    }
+    // PDO: `$stmt->execute([$id])` binds values to an already prepared query.
+    if l == Lang::Php && full.contains("->execute(") {
+        let a = args.trim_start();
+        return a.starts_with('[') || a.starts_with("array(");
     }
     if l == Lang::Cs {
         return (full.contains("SqlParameter")
@@ -1027,6 +1369,96 @@ mod tests {
         for line in ["/a+/gi.exec(h);", "new RegExp('^a').exec(h);"] {
             let f = analyze("a.js", &wrap(line));
             assert!(f.is_empty(), "{line}: {f:?}");
+        }
+    }
+
+    #[test]
+    fn lookups_and_sink_results_do_not_carry_taint() {
+        let lookup = "const id=req.query.id;\nconst user=USERS[id];\nres.send(user);\n";
+        assert!(
+            analyze("a.js", lookup).is_empty(),
+            "{:?}",
+            ids("a.js", lookup)
+        );
+        let lookup_get = "const id=req.query.id;\nconst user=users.get(id);\nres.send(user);\n";
+        assert!(analyze("a.js", lookup_get).is_empty());
+        let concat =
+            "const id=req.query.id;\nconst q='select * from t where id='+id;\ndb.query(q);\n";
+        assert!(ids("a.js", concat).contains(&"taint.js.sqli".to_string()));
+    }
+
+    #[test]
+    fn sanitizer_or_numeric_use_on_the_sink_line_neutralizes_it() {
+        assert!(assignment_target("res.send('n=' + name);", Lang::Js).is_none());
+        let wrap = |line: &str| format!("const name=req.query.name;\n{line}\n");
+        for line in [
+            "res.send(escapeHtml(name));",
+            "res.send('n=' + name.length);",
+        ] {
+            let f = analyze("a.js", &wrap(line));
+            assert!(f.is_empty(), "{line}: {f:?}");
+        }
+        // One unsanitized use is enough.
+        let mixed = wrap("res.send(escapeHtml(name) + name);");
+        assert!(ids("a.js", &mixed).contains(&"taint.js.xss".to_string()));
+    }
+
+    #[test]
+    fn argument_vectors_without_a_shell_are_not_command_injection() {
+        let py = |line: &str| format!("p=request.args.get('p')\n{line}\n");
+        assert!(analyze("a.py", &py("subprocess.run(['ls', p])")).is_empty());
+        assert!(!analyze("a.py", &py("subprocess.run(p, shell=True)")).is_empty());
+        let js = |line: &str| {
+            format!("const cp = require('child_process');\nconst h=req.query.h;\n{line}\n")
+        };
+        assert!(analyze("a.js", &js("cp.execFile('git', ['log', h]);")).is_empty());
+        let shell = js("cp.spawn('sh', ['-c', h]);");
+        assert!(
+            ids("a.js", &shell).contains(&"taint.js.command-injection".to_string()),
+            "{:?}",
+            ids("a.js", &shell)
+        );
+    }
+
+    #[test]
+    fn sql_sink_names_are_case_sensitive() {
+        let go = "func h(w http.ResponseWriter, r *http.Request) {\n\tname := r.URL.Query().Get(\"n\")\n\ttmpl.Execute(w, name)\n}\n";
+        assert!(
+            !ids("a.go", go).iter().any(|id| id == "taint.go.sqli"),
+            "{:?}",
+            ids("a.go", go)
+        );
+    }
+
+    #[test]
+    fn php_prepared_execute_and_intval_are_safe() {
+        let pdo = "$id = $_GET['id'];\n$stmt = $pdo->prepare('SELECT * FROM t WHERE id = ?');\n$stmt->execute([$id]);\n";
+        assert!(analyze("a.php", pdo).is_empty(), "{:?}", ids("a.php", pdo));
+        let num = "$a = intval($_GET['a']);\necho json_encode(['r' => $a]);\n";
+        assert!(analyze("a.php", num).is_empty(), "{:?}", ids("a.php", num));
+        let raw = "$a = $_GET['a'];\necho $a;\n";
+        assert!(ids("a.php", raw).contains(&"taint.php.xss".to_string()));
+    }
+
+    #[test]
+    fn root_prefix_guard_clears_path_taint() {
+        let body = |guard: &str| {
+            format!(
+                "string name = Request.Query[\"f\"];\nvar target = Path.GetFullPath(Path.Combine(Root, name));\n{guard}\nvar data = File.ReadAllBytes(target);\n"
+            )
+        };
+        let guarded = body("if (!target.StartsWith(Root)) return BadRequest();");
+        assert!(
+            analyze("A.cs", &guarded).is_empty(),
+            "{:?}",
+            ids("A.cs", &guarded)
+        );
+        // A positive (non-negated) check does not reject anything.
+        for guard in ["", "if (target.StartsWith(Root)) Log(target);"] {
+            assert!(
+                ids("A.cs", &body(guard)).contains(&"taint.cs.path-traversal".to_string()),
+                "{guard}"
+            );
         }
     }
 }

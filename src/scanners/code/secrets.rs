@@ -108,7 +108,8 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             "generic-credential-assignment",
             "Hard-coded credential assignment",
             Severity::Medium,
-            r#"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)\b["']?\s*[:=]\s*["']([^"'\s]{8,})["']"#,
+            // Optional prefix words cover names such as `DATABASE_PASSWORD`.
+            r#"(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)\b["']?\s*[:=]\s*["']([^"'\s]{8,})["']"#,
             1,
             3.2,
         ),
@@ -218,6 +219,14 @@ pub fn scan_text_as(scanner: &str, path: &str, text: &str, env_file: bool) -> Ve
             );
         }
     }
+    // A provider-specific rule already explains the line; the generic
+    // assignment rule would report the same credential twice.
+    let specific: Vec<_> = out
+        .iter()
+        .filter(|f| f.rule_id != "generic-credential-assignment")
+        .map(|f| f.location.clone())
+        .collect();
+    out.retain(|f| f.rule_id != "generic-credential-assignment" || !specific.contains(&f.location));
     out
 }
 
@@ -286,6 +295,35 @@ mod tests {
             "token = \"xxxxxxxxxxxxxxxx\"\n",
         );
         assert!(scan_text("config.yml", text, false).is_empty());
+    }
+
+    #[test]
+    fn prefixed_names_match_and_specific_rules_win() {
+        // Split so repository secret scanners do not flag the test literal.
+        let prefixed = concat!("DATABASE_PASSWORD = \"q8Zr4n", "V2xT7mK1pW9sYb\"\n");
+        let ids: Vec<_> = scan_text("settings.py", prefixed, false)
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect();
+        assert_eq!(ids, vec!["generic-credential-assignment"]);
+        // A provider rule already reports this line; no generic duplicate.
+        let token = concat!(
+            "github_access_token = \"ghp_",
+            "q8Zr4nV2xT7mK1pW9sYbL3cD6fG0hJ5kM8nP\"\n"
+        );
+        let generic_only = RULES
+            .iter()
+            .find(|r| r.id == "generic-credential-assignment")
+            .unwrap();
+        assert!(
+            generic_only.re.is_match(token),
+            "fixture must hit both rules"
+        );
+        let ids: Vec<_> = scan_text("deploy.js", token, false)
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect();
+        assert_eq!(ids, vec!["github-token"]);
     }
 
     #[test]
