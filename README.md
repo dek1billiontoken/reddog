@@ -292,7 +292,7 @@ cargo run --locked -- bench --manifest bench/corpus.toml
 ข้อจำกัดที่รู้แล้วของ taint analyzer ซึ่งเป็นการวิเคราะห์ทีละบรรทัดแบบ heuristic:
 
 - ไม่ติดตามข้ามฟังก์ชันหรือข้ามไฟล์
-- การตรวจ path แบบ `if (!p.startsWith(root)) return` ต้องอยู่บรรทัดเดียวกัน และ analyzer ไม่ตรวจว่า path ถูก normalize ก่อนหรือไม่
+- การตรวจ path แบบ `if (!p.startsWith(root))` (รวม `strings.HasPrefix` และ `str_starts_with`) นับเป็นตัวกันเมื่อ path ถูก canonicalize ก่อน (`GetFullPath`, `getCanonicalPath`, `normalize`, `realpath`, `abspath`, `filepath.Clean`/`Abs`, `path.resolve`) และ branch ที่ตรวจไม่ผ่านต้องออกจาก handler (`return`/`throw`/`abort` …) ภายใน 3 statement ถัดไป ไม่ได้ตรวจว่า root ลงท้ายด้วยตัวคั่น path หรือไม่
 - ค่าที่ได้จากการ lookup ในตารางหรือผลลัพธ์ของ sink ถือว่าไม่ปนเปื้อนแล้ว
 
 ## เทียบกับ Black Duck

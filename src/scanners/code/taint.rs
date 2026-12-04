@@ -179,14 +179,27 @@ static LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\$?([A-Za-z_][\w]*)\s*(?:\[|\.(?:get|getOrDefault|GetValueOrDefault)\s*\()")
         .unwrap()
 });
-/// A negated prefix check that rejects paths outside a root:
-/// `if (!target.startsWith(ROOT)) return` / `if not p.startswith(root): abort`.
+/// A negated prefix check on a path: `if (!target.startsWith(ROOT))`,
+/// `if not p.startswith(root):`, `if !strings.HasPrefix(p, root)`,
+/// `if (!str_starts_with($p, $root))`. Group 1 or 2 is the checked variable.
 static PATH_GUARD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^if\s*\(?\s*(?:!|not\s+)\s*(\$?[A-Za-z_][\w]*)\.(?:startsWith|StartsWith|startswith)\s*\(.*(?:return|throw|abort|raise|exit|die)\b",
+        r"^if\s*\(?\s*(?:!|not\s+)\s*(?:(\$?[A-Za-z_][\w]*)\.(?:startsWith|StartsWith|startswith)\s*\(|(?:strings\.HasPrefix|str_starts_with)\s*\(\s*(\$?[A-Za-z_][\w]*)\s*,)",
     )
     .unwrap()
 });
+/// Calls that canonicalize a path so `..` segments are resolved.
+static NORMALIZE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:GetFullPath|getCanonicalPath|toRealPath|normalize|realpath|abspath|filepath\.Abs|filepath\.Clean|path\.resolve)\s*\(",
+    )
+    .unwrap()
+});
+/// Statements that leave the current handler.
+static TERMINATOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:return|throw|abort|raise|exit|die|panic)\b").unwrap());
+/// How many statements after an `if` line may hold its rejecting branch.
+const GUARD_LOOKAHEAD: usize = 3;
 /// Method chains that turn a value into a number or boolean.
 static NUM_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -244,7 +257,11 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut brace_depth = 0isize;
     let mut py_indent = 0usize;
-    for (line_no, raw, code) in statements {
+    // Variables last assigned from a canonicalizing call; a prefix check on
+    // anything else is bypassable with `../`.
+    let mut normalized: BTreeSet<String> = BTreeSet::new();
+    for (idx, stmt) in statements.iter().enumerate() {
+        let (line_no, raw, code) = stmt.clone();
         let trim = code.trim();
         let indent = code.len() - code.trim_start().len();
         let boundary = match lang {
@@ -254,6 +271,7 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
         };
         if boundary {
             vars.clear();
+            normalized.clear();
         }
         if lang == Lang::Py && !trim.is_empty() {
             py_indent = indent;
@@ -285,6 +303,11 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
             let laundered = (source_expr(rhs, lang).is_none()
                 && SINKS.iter().any(|sink| sink_matches(sink.key, rhs, lang)))
                 || lookup_rhs(&code, lang, &vars);
+            if NORMALIZE.is_match(rhs) {
+                normalized.insert(name.clone());
+            } else {
+                normalized.remove(&name);
+            }
             match flow.clone() {
                 Some(t) if !laundered => {
                     vars.insert(name, t);
@@ -294,12 +317,16 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
                 }
             }
         }
-        // `if (!target.startsWith(ROOT)) return ...` after canonicalizing is the
-        // standard containment check; the path is safe past this guard.
-        if let Some(c) = PATH_GUARD.captures(trim)
-            && let Some(t) = vars.get_mut(&c[1])
-        {
-            t.safe_for.insert("path");
+        // `if (!target.startsWith(ROOT)) return ...` on a canonicalized path is
+        // the standard containment check; the path is safe past this guard.
+        if let Some(c) = PATH_GUARD.captures(trim) {
+            let name = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
+            if normalized.contains(name)
+                && guard_rejects(trim, &statements[idx + 1..])
+                && let Some(t) = vars.get_mut(name)
+            {
+                t.safe_for.insert("path");
+            }
         }
         if raw.contains("reddog:ignore") {
             brace_depth += brace_delta(&code);
@@ -576,6 +603,25 @@ fn lookup_rhs(s: &str, l: Lang, vars: &BTreeMap<String, Taint>) -> bool {
     let table = &c[1];
     let starts_with_source = source_expr(rhs, l).is_some_and(|src| rhs.starts_with(&src));
     !starts_with_source && !vars.contains_key(table) && !vars.contains_key(&format!("${table}"))
+}
+
+/// Does the `if` on `line` leave the handler when the check fails? The
+/// rejecting statement may be on the same line or in the next few statements
+/// of its block; reaching `}` or `else` first means it does not.
+fn guard_rejects(line: &str, rest: &[(usize, String, String)]) -> bool {
+    if TERMINATOR.is_match(line) {
+        return true;
+    }
+    for (_, _, code) in rest.iter().take(GUARD_LOOKAHEAD) {
+        let t = code.trim();
+        if t.starts_with('}') || t.starts_with("else") || t.starts_with("elif") {
+            return false;
+        }
+        if TERMINATOR.is_match(t) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Does `name` reach the sink arguments in a way that still carries taint?
@@ -1453,6 +1499,31 @@ mod tests {
             "{:?}",
             ids("A.cs", &guarded)
         );
+        let block =
+            body("if (!target.StartsWith(Root))\n{\n    Log(target);\n    return BadRequest();\n}");
+        assert!(
+            analyze("A.cs", &block).is_empty(),
+            "{:?}",
+            ids("A.cs", &block)
+        );
+        // Without canonicalization `../` passes a prefix check.
+        let raw = "string name = Request.Query[\"f\"];\nvar target = Path.Combine(Root, name);\nif (!target.StartsWith(Root)) return BadRequest();\nvar data = File.ReadAllBytes(target);\n";
+        assert!(ids("A.cs", raw).contains(&"taint.cs.path-traversal".to_string()));
+        let py = |guard: &str| {
+            format!(
+                "def h():\n    name = request.args.get('f')\n    p = os.path.realpath(os.path.join(ROOT, name))\n{guard}\n    return open(p).read()\n"
+            )
+        };
+        let rejects = py("    if not p.startswith(ROOT):\n        abort(400)");
+        assert!(
+            analyze("a.py", &rejects).is_empty(),
+            "{:?}",
+            ids("a.py", &rejects)
+        );
+        // The rejecting branch is the `else`: the guard does not protect the read.
+        let logs_only =
+            py("    if not p.startswith(ROOT):\n        log(p)\n    else:\n        abort(400)");
+        assert!(!analyze("a.py", &logs_only).is_empty());
         // A positive (non-negated) check does not reject anything.
         for guard in ["", "if (target.StartsWith(Root)) Log(target);"] {
             assert!(
