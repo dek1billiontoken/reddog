@@ -285,6 +285,29 @@ pub fn bearer_challenge(value: &str) -> Result<(String, String, String)> {
     if !realm.starts_with("https://") {
         bail!("registry token realm must use HTTPS");
     }
+    // The registry chooses the realm; refuse to be steered at local or
+    // internal addresses (auth hosts such as auth.docker.io differ from the
+    // registry host, so the host itself cannot be pinned).
+    let host = super::http::Url::parse(&realm)?.host.to_ascii_lowercase();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let internal_ip = host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    });
+    if internal_ip || host == "localhost" || host.ends_with(".localhost") {
+        bail!("registry token realm points at a local or internal address");
+    }
     Ok((
         realm,
         service.unwrap_or_default(),
@@ -345,7 +368,11 @@ impl Session<'_> {
         if !service.is_empty() {
             url.push_str(&format!("&service={}", query_escape(&service)));
         }
-        let resp = self.http.get_with(&url, &[], 64 * 1024).await?.ok()?;
+        let resp = self.http.get_with(&url, &[], 64 * 1024).await?;
+        // Status only: the token endpoint's body is registry-controlled text.
+        if !(200..300).contains(&resp.status) {
+            bail!("registry token endpoint returned HTTP {}", resp.status);
+        }
         let v: serde_json::Value =
             serde_json::from_slice(&resp.body).context("registry token response")?;
         v.get("token")
@@ -488,6 +515,18 @@ mod tests {
         assert_eq!(service, "registry.docker.io");
         assert_eq!(scope, "repository:library/nginx:pull");
         assert!(bearer_challenge(r#"Bearer realm="http://evil/token""#).is_err());
+        for internal in [
+            "https://127.0.0.1/token",
+            "https://169.254.169.254/latest",
+            "https://10.0.0.5:8443/t",
+            "https://[::1]/t",
+            "https://localhost/t",
+        ] {
+            assert!(
+                bearer_challenge(&format!(r#"Bearer realm="{internal}""#)).is_err(),
+                "{internal}"
+            );
+        }
         assert!(
             verify_digest(
                 &format!("sha256:{}", hex::encode(Sha256::digest(b"m"))),

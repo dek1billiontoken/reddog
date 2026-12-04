@@ -567,6 +567,10 @@ fn zip_entries(
     if count > 8192 {
         return out;
     }
+    // One budget for the whole archive: a zip bomb cannot reset it per entry,
+    // and entries that point at the same local header are inflated once.
+    let mut remaining = decompressed_cap;
+    let mut seen_offsets = std::collections::HashSet::new();
     for _ in 0..count {
         if b.get(pos..pos + 4) != Some(b"PK\x01\x02") {
             break;
@@ -585,7 +589,7 @@ fn zip_entries(
             break;
         };
         let next = pos.saturating_add(46 + n + x + c);
-        if !wanted(&name) {
+        if !wanted(&name) || !seen_offsets.insert(lo) {
             pos = next;
             continue;
         }
@@ -600,19 +604,24 @@ fn zip_entries(
             break;
         };
         let data = match method {
-            0 if comp.len() <= decompressed_cap => Some(comp.to_vec()),
+            0 => Some(comp.to_vec()),
             8 => {
                 let d = DeflateDecoder::new(comp);
                 let mut v = Vec::new();
-                d.take(decompressed_cap as u64 + 1)
+                // A corrupt entry is skipped; only the budget ends the walk.
+                d.take(remaining as u64 + 1)
                     .read_to_end(&mut v)
                     .ok()
-                    .filter(|_| v.len() <= decompressed_cap)
                     .map(|_| v)
             }
             _ => None,
         };
         if let Some(data) = data {
+            // Over budget: stop rather than keep inflating later entries.
+            if data.len() > remaining {
+                break;
+            }
+            remaining -= data.len();
             out.push((name, data));
         }
         pos = next;
@@ -792,6 +801,17 @@ dep\tlocal.example/x\tv0.1.0\th1:sum\n=>\t../x\t\t\nmod\texample/app\t(devel)\t\
             p.iter()
                 .any(|x| x.name == "a:b" && x.source.contains("!/BOOT-INF/lib/n.jar"))
         );
+    }
+    #[test]
+    fn zip_budget_is_shared_across_entries() {
+        let big = vec![b'a'; 600];
+        let z = zip_fixture(&[
+            ("META-INF/maven/a/b/pom.properties", &big, 8),
+            ("META-INF/maven/c/d/pom.properties", &big, 8),
+        ]);
+        // Each entry fits the cap alone, but not both together.
+        assert_eq!(zip_entries(&z, 1000, wanted_jar_entry).len(), 1);
+        assert_eq!(zip_entries(&z, 1200, wanted_jar_entry).len(), 2);
     }
     fn zip_fixture(entries: &[(&str, &[u8], u16)]) -> Vec<u8> {
         let mut b = Vec::new();

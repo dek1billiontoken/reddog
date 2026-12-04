@@ -13,6 +13,10 @@ use super::inventory::Package;
 pub const MAX_ARCHIVE_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_FILES: usize = 200_000;
+pub const MAX_LAYERS: usize = 256;
+/// Total decompressed bytes across all layers of one image; also bounds work
+/// when an archive manifest references the same blob many times.
+pub const MAX_TOTAL_DECOMPRESSED: usize = 4 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageOs {
@@ -61,17 +65,23 @@ fn is_whiteout(path: &str) -> bool {
 }
 
 /// Parses an ordered sequence of uncompressed or gzip-compressed tar layers.
-pub fn inventory_layers(image: &str, layers: &[Vec<u8>]) -> Result<ImageInventory> {
-    if layers.len() > 256 {
+pub fn inventory_layers<L: AsRef<[u8]>>(image: &str, layers: &[L]) -> Result<ImageInventory> {
+    if layers.len() > MAX_LAYERS {
         bail!("image has too many layers");
     }
     let mut fs = BTreeMap::<String, Vec<u8>>::new();
     let mut warnings = Vec::new();
+    let mut total = 0usize;
     for layer in layers {
+        let layer = layer.as_ref();
         if layer.len() > MAX_ARCHIVE_BYTES {
             bail!("image layer exceeds size limit");
         }
         let bytes = decompress(layer)?;
+        total = total.saturating_add(bytes.len());
+        if total > MAX_TOTAL_DECOMPRESSED {
+            bail!("image layers exceed {MAX_TOTAL_DECOMPRESSED} decompressed bytes");
+        }
         let (entries, oversized) = read_tar(&bytes, relevant, MAX_FILE_BYTES)?;
         warnings.extend(
             oversized
@@ -513,13 +523,16 @@ pub fn inventory_archive(path: &Path) -> Result<ImageInventory> {
         let ent = entries
             .first()
             .ok_or_else(|| anyhow!("docker archive manifest is empty"))?;
-        let mut layers = Vec::new();
+        if ent.layers.len() > MAX_LAYERS {
+            bail!("image has too many layers");
+        }
+        let mut layers: Vec<&[u8]> = Vec::with_capacity(ent.layers.len());
         for p in &ent.layers {
             let key = normalize_path(p).ok_or_else(|| anyhow!("unsafe layer path"))?;
             let b = fs
                 .get(&key)
                 .ok_or_else(|| anyhow!("archive layer missing"))?;
-            layers.push(b.clone());
+            layers.push(b);
         }
         return inventory_layers(
             ent.tags
@@ -558,10 +571,10 @@ pub fn inventory_archive(path: &Path) -> Result<ImageInventory> {
             .get("layers")
             .and_then(serde_json::Value::as_array)
             .ok_or_else(|| anyhow!("OCI image manifest has no layers"))?;
-        if layers.len() > 256 {
+        if layers.len() > MAX_LAYERS {
             bail!("image has too many layers");
         }
-        let mut layer_bytes = Vec::with_capacity(layers.len());
+        let mut layer_bytes: Vec<&[u8]> = Vec::with_capacity(layers.len());
         for layer in layers {
             let digest = layer
                 .get("digest")
@@ -569,8 +582,7 @@ pub fn inventory_archive(path: &Path) -> Result<ImageInventory> {
                 .ok_or_else(|| anyhow!("OCI layer descriptor has no digest"))?;
             layer_bytes.push(
                 fs.get(&oci_blob_path(digest)?)
-                    .ok_or_else(|| anyhow!("OCI image layer blob is missing"))?
-                    .clone(),
+                    .ok_or_else(|| anyhow!("OCI image layer blob is missing"))?,
             );
         }
         return inventory_layers(
