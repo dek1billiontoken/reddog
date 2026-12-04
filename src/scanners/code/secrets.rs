@@ -198,7 +198,8 @@ pub fn scan_text_as(scanner: &str, path: &str, text: &str, env_file: bool) -> Ve
             }
             let line = text[..m.start()].matches('\n').count() as u32 + 1;
             let secret_id = crate::model::fingerprint(&[value]);
-            out.push(
+            out.push((
+                m.range(),
                 Finding::new(
                     scanner,
                     rule.id,
@@ -216,18 +217,26 @@ pub fn scan_text_as(scanner: &str, path: &str, text: &str, env_file: bool) -> Ve
                      and load it from a secrets manager at runtime.",
                 )
                 .fingerprint_with(&secret_id),
-            );
+            ));
         }
     }
-    // A provider-specific rule already explains the line; the generic
-    // assignment rule would report the same credential twice.
+    // When a provider-specific rule matched the same value, the generic
+    // assignment rule would report that credential twice. Compare value spans,
+    // not lines: another secret on the same line must still be reported.
     let specific: Vec<_> = out
         .iter()
-        .filter(|f| f.rule_id != "generic-credential-assignment")
-        .map(|f| f.location.clone())
+        .filter(|(_, f)| f.rule_id != "generic-credential-assignment")
+        .map(|(span, _)| span.clone())
         .collect();
-    out.retain(|f| f.rule_id != "generic-credential-assignment" || !specific.contains(&f.location));
-    out
+    out.into_iter()
+        .filter(|(span, f)| {
+            f.rule_id != "generic-credential-assignment"
+                || !specific
+                    .iter()
+                    .any(|s| s.start < span.end && span.start < s.end)
+        })
+        .map(|(_, f)| f)
+        .collect()
 }
 
 fn looks_like_placeholder(v: &str) -> bool {
@@ -324,6 +333,18 @@ mod tests {
             .map(|f| f.rule_id)
             .collect();
         assert_eq!(ids, vec!["github-token"]);
+        // A different credential on the same line is still reported.
+        let two = concat!(
+            "cfg(token=\"ghp_",
+            "q8Zr4nV2xT7mK1pW9sYbL3cD6fG0hJ5kM8nP\", db_password=\"Zq81mXv0",
+            "Lr7NpT2wKs9d\")\n"
+        );
+        let mut ids: Vec<_> = scan_text("deploy.py", two, false)
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["generic-credential-assignment", "github-token"]);
     }
 
     #[test]
