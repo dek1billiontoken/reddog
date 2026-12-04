@@ -238,18 +238,19 @@ powershell -NoProfile -File ./scripts/compare-public-advisories.ps1 -Reddog ./ta
 | จัดลำดับตามการโจมตีจริง | ✅ KEV + EPSS, `--fail-on-kev` | ✅ | |
 | Container image | ✅ `image` (Debian / Ubuntu / Alpine + lockfile ใน image) | ✅ | RPM distro ยังไม่รองรับ — ใช้ `trivy-image` (opt-in) |
 | License compliance + policy | ✅ `license` + `[license]` | ✅ | Black Duck มี legal report และ obligation tracking ละเอียดกว่า |
-| SBOM CycloneDX / SPDX | ✅ | ✅ | |
+| SBOM CycloneDX / SPDX | ✅ ส่งออกและอ่านได้ทั้งสองแบบ | ✅ | `compare-sbom` ใช้ SBOM ที่ Black Duck export เป็นฝั่งอ้างอิงได้ |
 | Policy, ข้อยกเว้นมีวันหมดอายุ, baseline | ✅ `reddog.toml`, `--baseline` | ✅ | Black Duck มี approval workflow บน UI |
-| CI gate | ✅ exit code + SARIF | ✅ | |
+| CI gate | ✅ exit code, SARIF และ gate ที่บันทึกในรายงาน | ✅ | หน้าเว็บแสดงขอบเขตที่ไม่ผ่าน gate พร้อมเกณฑ์ที่ใช้ |
 | SAST | ⚠️ rule pack + taint ภายในไฟล์ (Semgrep opt-in) | ➕ Coverity (ขายแยก) | ยังไม่ตาม flow ข้ามฟังก์ชัน / ข้ามไฟล์ |
 | Secrets (รวม git history) | ✅ | ⚠️ จำกัด | |
 | IaC / Dockerfile / k8s | ✅ | ⚠️ จำกัด | |
-| สแกนเครื่อง / network / TLS / web | ✅ host mode | ❌ | นอกขอบเขต Black Duck |
+| สแกนเครื่อง / network / TLS / web | ✅ host mode + `network` (interface/route ของเครื่องที่รัน) | ❌ | นอกขอบเขต Black Duck |
 | AI agent (`--json` CLI) + guardrail | ✅ | ❌ | |
 | ไม่ต้องรันโค้ด scanner ของบุคคลที่สาม | ✅ ค่าเริ่มต้น | ❌ agent ของผู้ขาย | |
 | Snippet scanning | ❌ | ✅ | ต้องใช้ knowledge base ขนาดใหญ่ |
 | Binary analysis | ⚠️ metadata ที่ฝังในไฟล์ (Go, cargo-auditable, JAR, .NET) | ✅ | ไม่มี signature matching สำหรับ C/C++ |
-| Dashboard กลาง / RBAC | ❌ ไฟล์รายงาน (ส่งเข้า DefectDojo / GitHub ผ่าน SARIF ได้) | ✅ | |
+| Dashboard กลาง / RBAC | ⚠️ หน้าเว็บ portfolio จากไฟล์รายงาน (ไม่ต้องติดตั้ง แต่ไม่มี RBAC หรือเซิร์ฟเวอร์กลาง) | ✅ Hub + RBAC | |
+| เทียบ SBOM / ไลเซนส์ / advisory กับรายงาน Black Duck | ✅ `compare-sbom --candidate-report` ต่อ PURL | ➖ ใช้ UI/รายงานแยก | ใช้ SBOM และรายงาน JSON จาก Black Duck เป็นฝั่งอ้างอิง |
 | ค่าใช้จ่าย | ฟรี | License เชิงพาณิชย์ | |
 
 ### วัดความครอบคลุมของ SBOM
