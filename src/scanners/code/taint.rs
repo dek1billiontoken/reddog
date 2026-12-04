@@ -188,18 +188,18 @@ static PATH_GUARD: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-/// Calls that canonicalize a path so `..` segments are resolved.
+/// Path APIs that canonicalize a path so `..` segments are resolved.
 static NORMALIZE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:GetFullPath|getCanonicalPath|toRealPath|normalize|realpath|abspath|filepath\.Abs|filepath\.Clean|path\.resolve)\s*\(",
+        r"(?:\bPath\.GetFullPath|\.getCanonicalPath|\.toRealPath|\.normalize|\bos\.path\.(?:realpath|abspath|normpath)|\bfilepath\.(?:Abs|Clean|Join)|\bpath\.(?:resolve|normalize)|(?:^|[^\w$>.])realpath)\s*\(|\.resolve\(\s*(?:strict\s*=\s*\w+\s*)?\)",
     )
     .unwrap()
 });
-/// Statements that leave the current handler.
+/// A statement that leaves the current handler.
 static TERMINATOR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:return|throw|abort|raise|exit|die|panic)\b").unwrap());
-/// How many statements after an `if` line may hold its rejecting branch.
-const GUARD_LOOKAHEAD: usize = 3;
+    LazyLock::new(|| Regex::new(r"^(?:return|throw|abort|raise|exit|die|panic)\b").unwrap());
+/// How many statements after an `if` line are searched for its body.
+const GUARD_LOOKAHEAD: usize = 8;
 /// Method chains that turn a value into a number or boolean.
 static NUM_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -322,7 +322,7 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
         if let Some(c) = PATH_GUARD.captures(trim) {
             let name = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
             if normalized.contains(name)
-                && guard_rejects(trim, &statements[idx + 1..])
+                && guard_rejects(&code, &statements[idx + 1..], lang)
                 && let Some(t) = vars.get_mut(name)
             {
                 t.safe_for.insert("path");
@@ -605,20 +605,56 @@ fn lookup_rhs(s: &str, l: Lang, vars: &BTreeMap<String, Taint>) -> bool {
     !starts_with_source && !vars.contains_key(table) && !vars.contains_key(&format!("${table}"))
 }
 
-/// Does the `if` on `line` leave the handler when the check fails? The
-/// rejecting statement may be on the same line or in the next few statements
-/// of its block; reaching `}` or `else` first means it does not.
-fn guard_rejects(line: &str, rest: &[(usize, String, String)]) -> bool {
-    if TERMINATOR.is_match(line) {
-        return true;
-    }
-    for (_, _, code) in rest.iter().take(GUARD_LOOKAHEAD) {
-        let t = code.trim();
-        if t.starts_with('}') || t.starts_with("else") || t.starts_with("elif") {
+/// Does the `if` on `code` leave the handler when the check fails? Only
+/// statements directly inside the `if` body count: the same-line body, the
+/// single statement after a brace-less `if`, the top level of its `{}` block,
+/// or the deeper-indented Python suite.
+fn guard_rejects(code: &str, rest: &[(usize, String, String)], lang: Lang) -> bool {
+    let Some(close) = code.find('(').and_then(|open| close_paren(code, open)) else {
+        return false;
+    };
+    let after = code[close + 1..].trim();
+    let body_start = |t: &str| TERMINATOR.is_match(t.trim_start_matches(['{', ' ']).trim());
+    if lang == Lang::Py {
+        let Some(inline) = after.strip_prefix(':') else {
             return false;
+        };
+        if !inline.trim().is_empty() {
+            return body_start(inline);
         }
-        if TERMINATOR.is_match(t) {
+        let indent = |s: &str| s.len() - s.trim_start().len();
+        let base = indent(code);
+        return rest
+            .iter()
+            .take(GUARD_LOOKAHEAD)
+            .map(|(_, _, c)| c)
+            .filter(|c| !c.trim().is_empty())
+            .take_while(|c| indent(c) > base)
+            .any(|c| body_start(c));
+    }
+    let mut stmts = rest.iter().take(GUARD_LOOKAHEAD).map(|(_, _, c)| c.trim());
+    if let Some(block) = after.strip_prefix('{') {
+        if !block.trim().is_empty() {
+            return body_start(block);
+        }
+    } else if !after.is_empty() {
+        return body_start(after);
+    } else {
+        match stmts.next() {
+            Some("{") => {}
+            Some(single) => return body_start(single),
+            None => return false,
+        }
+    }
+    // Inside the block: only its top-level statements are the body.
+    let mut depth = 1isize;
+    for t in stmts {
+        if depth == 1 && body_start(t) {
             return true;
+        }
+        depth += brace_delta(t);
+        if depth <= 0 {
+            return false;
         }
     }
     false
@@ -1524,6 +1560,18 @@ mod tests {
         let logs_only =
             py("    if not p.startswith(ROOT):\n        log(p)\n    else:\n        abort(400)");
         assert!(!analyze("a.py", &logs_only).is_empty());
+        // A `return` after the `if` body is not part of the guard.
+        let after_body = "string name = Request.Query[\"f\"];\nvar target = Path.GetFullPath(Path.Combine(Root, name));\nif (!target.StartsWith(Root))\n    Log(target);\nvar data = File.ReadAllBytes(target);\nreturn File(data);\n";
+        assert!(ids("A.cs", after_body).contains(&"taint.cs.path-traversal".to_string()));
+        let closed = body(
+            "if (!target.StartsWith(Root))\n{\n    Log(target);\n}\nif (debug) { return Ok(); }",
+        );
+        assert!(ids("A.cs", &closed).contains(&"taint.cs.path-traversal".to_string()));
+        let dedented = py("    if not p.startswith(ROOT):\n        log(p)");
+        assert!(
+            !analyze("a.py", &dedented).is_empty(),
+            "dedented return is not the guard body"
+        );
         // A positive (non-negated) check does not reject anything.
         for guard in ["", "if (target.StartsWith(Root)) Log(target);"] {
             assert!(

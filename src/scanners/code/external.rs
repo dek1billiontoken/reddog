@@ -344,6 +344,10 @@ struct GitleaksLeak {
     /// itself reads `REDACTED`. Only ever hashed, never emitted.
     #[serde(default, rename = "Match")]
     matched: String,
+    /// Shannon entropy of the secret: separates different values behind the
+    /// same redacted match without revealing them.
+    #[serde(default)]
+    entropy: f64,
 }
 
 pub fn parse_gitleaks(json: &str, strip_prefix: &str) -> Result<Vec<Finding>> {
@@ -377,12 +381,18 @@ pub fn parse_gitleaks(json: &str, strip_prefix: &str) -> Result<Vec<Finding>> {
             )
             // gitleaks' own Fingerprint is `commit:file:rule:line`; it changes
             // whenever lines move or a commit touches the file, which breaks
-            // baselines and suppressions. Key on the redacted match instead.
-            .fingerprint_with(if l.matched.is_empty() {
-                &l.commit
-            } else {
-                &l.matched
-            })
+            // baselines and suppressions. Key on the redacted match plus the
+            // secret's entropy, so two values assigned to the same name stay
+            // distinct.
+            .fingerprint_with(&format!(
+                "{}|{:.6}",
+                if l.matched.is_empty() {
+                    &l.commit
+                } else {
+                    &l.matched
+                },
+                l.entropy
+            ))
         })
         .collect())
 }
@@ -487,10 +497,10 @@ mod tests {
 
     #[test]
     fn gitleaks_fingerprint_ignores_line_and_commit() {
-        let leak = |line: u32, commit: &str, matched: &str| {
+        let leak = |line: u32, commit: &str, matched: &str, entropy: f64| {
             format!(
                 r#"[{{"RuleID":"generic-api-key","File":"/reddog/in0/a.rs","StartLine":{line},
-                  "Match":"{matched}","Secret":"REDACTED","Commit":"{commit}",
+                  "Match":"{matched}","Secret":"REDACTED","Commit":"{commit}","Entropy":{entropy},
                   "Fingerprint":"{commit}:a.rs:generic-api-key:{line}"}}]"#
             )
         };
@@ -499,8 +509,10 @@ mod tests {
                 .fingerprint
                 .clone()
         };
-        let a = fp(leak(10, "aaaa", "API_TOKEN=REDACTED"));
-        assert_eq!(a, fp(leak(42, "bbbb", "API_TOKEN=REDACTED")));
-        assert_ne!(a, fp(leak(10, "aaaa", "DB_TOKEN=REDACTED")));
+        let a = fp(leak(10, "aaaa", "API_TOKEN=REDACTED", 3.9));
+        assert_eq!(a, fp(leak(42, "bbbb", "API_TOKEN=REDACTED", 3.9)));
+        assert_ne!(a, fp(leak(10, "aaaa", "DB_TOKEN=REDACTED", 3.9)));
+        // Same name, different value: still two findings.
+        assert_ne!(a, fp(leak(12, "aaaa", "API_TOKEN=REDACTED", 4.2)));
     }
 }
