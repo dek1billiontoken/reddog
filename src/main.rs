@@ -72,6 +72,9 @@ enum Command {
         /// Reddog JSON scan report from the same run as the candidate SBOM.
         #[arg(long)]
         candidate_report: Option<PathBuf>,
+        /// JSON mapping of reviewed fork/upstream PURL pairs and their evidence.
+        #[arg(long)]
+        identity_map: Option<PathBuf>,
     },
     /// Manage offline vulnerability intelligence (sync KEV/EPSS/OSV or inspect status).
     Intel {
@@ -367,6 +370,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             reference,
             candidate,
             candidate_report,
+            identity_map,
         } => {
             println!(
                 "{}",
@@ -374,6 +378,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     &reference,
                     &candidate,
                     candidate_report.as_deref(),
+                    identity_map.as_deref(),
                 )?
             );
             Ok(ExitCode::Ok)

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{Category, Location, Report, RunStatus};
@@ -308,10 +309,59 @@ fn load(path: &Path) -> Result<Inventory> {
     parse(&doc).with_context(|| format!("read SBOM inventory {}", path.display()))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityMap {
+    mappings: Vec<IdentityMatch>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityMatch {
+    reference_purl: String,
+    candidate_purl: String,
+    source: String,
+    note: String,
+}
+
+fn load_identity_map(
+    path: &Path,
+    reference: &Inventory,
+    candidate: &Inventory,
+) -> Result<Vec<IdentityMatch>> {
+    let data =
+        std::fs::read(path).with_context(|| format!("read identity map {}", path.display()))?;
+    let data = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data);
+    let mut map: IdentityMap = serde_json::from_slice(data)
+        .with_context(|| format!("parse identity map {}", path.display()))?;
+    let mut seen_references = BTreeSet::new();
+    let mut seen_candidates = BTreeSet::new();
+    for entry in &map.mappings {
+        let reference_purl = &entry.reference_purl;
+        let candidate_purl = &entry.candidate_purl;
+        if entry.source.trim().is_empty() || entry.note.trim().is_empty() {
+            bail!("identity mapping for {reference_purl} requires a source and note");
+        }
+        if !reference.purls.contains(reference_purl) || candidate.purls.contains(reference_purl) {
+            bail!("identity map reference PURL is not reference-only: {reference_purl}");
+        }
+        if !candidate.purls.contains(candidate_purl) || reference.purls.contains(candidate_purl) {
+            bail!("identity map candidate PURL is not candidate-only: {candidate_purl}");
+        }
+        if !seen_references.insert(reference_purl) || !seen_candidates.insert(candidate_purl) {
+            bail!("identity map must be one-to-one: {reference_purl} -> {candidate_purl}");
+        }
+    }
+    map.mappings
+        .sort_by(|a, b| a.reference_purl.cmp(&b.reference_purl));
+    Ok(map.mappings)
+}
+
 pub fn compare_with_report(
     reference: &Path,
     candidate: &Path,
     candidate_report: Option<&Path>,
+    identity_map: Option<&Path>,
 ) -> Result<String> {
     let reference = load(reference)?;
     let mut candidate_inventory = load(candidate)?;
@@ -403,7 +453,7 @@ pub fn compare_with_report(
                 })
                 .collect::<Vec<_>>()
         });
-    Ok(serde_json::to_string_pretty(&json!({
+    let mut result = json!({
         "matching": "case-sensitive versioned PURL without qualifiers or subpath",
         "reference_coverage": coverage,
         "counts": {
@@ -430,12 +480,118 @@ pub fn compare_with_report(
             "candidate_unresolved_entries": candidate.unresolved_advisories,
             "candidate_scan": candidate_scan,
         },
-    }))?)
+    });
+    if let Some(path) = identity_map {
+        let mappings = load_identity_map(path, &reference, &candidate)?;
+        let resolved: BTreeSet<_> = mappings.iter().map(|entry| &entry.reference_purl).collect();
+        let unresolved: Vec<_> = reference_only
+            .iter()
+            .filter(|purl| !resolved.contains(*purl))
+            .collect();
+        result["counts"]["identity_matches"] = json!(mappings.len());
+        result["identity_matches"] = json!(mappings);
+        result["unresolved_reference_purls"] = json!(unresolved);
+    }
+    Ok(serde_json::to_string_pretty(&result)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_sbom(path: &Path, purls: &[&str]) {
+        let components: Vec<_> = purls.iter().map(|purl| json!({"purl": purl})).collect();
+        std::fs::write(
+            path,
+            json!({"bomFormat": "CycloneDX", "components": components}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn stm32cuben6_identity_matches_leave_exact_coverage_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference.json");
+        let candidate = dir.path().join("candidate.json");
+        let exact = [
+            "pkg:github/azure-rtos/filex@v6.4.0_rel",
+            "pkg:github/azure-rtos/threadx@v6.4.0_rel",
+            "pkg:github/azure-rtos/usbx@v6.4.0_rel",
+        ];
+        let azure_sdk = "pkg:github/azure/azure-sdk-for-c@1.5.0";
+        let mut reference_purls = exact.to_vec();
+        reference_purls.extend([
+            azure_sdk,
+            "pkg:github/eclipse-threadx/levelx@v6.4.0_rel",
+            "pkg:github/eclipse-threadx/netxduo@v6.4.0_rel",
+            "pkg:github/mbed-tls/mbedtls@v3.6.6",
+            "pkg:github/mcu-tools/mcuboot@v1.7.2",
+        ]);
+        let mut candidate_purls = exact.to_vec();
+        candidate_purls.extend([
+            "pkg:github/STMicroelectronics/stm32-mw-levelx@d672b69543320d0c9263983cdc0d249baf2ac739",
+            "pkg:github/STMicroelectronics/stm32-mw-netxduo@b69efb70496e1c45f15a2bdcd2571ca714cd9b2d",
+            "pkg:github/STMicroelectronics/stm32-mw-mbedtls@v3.6.6_20260511",
+            "pkg:github/STMicroelectronics/stm32-mw-mcuboot@2c60cea6899301de819e2a44b088296bcd4abe3a",
+        ]);
+        write_sbom(&reference, &reference_purls);
+        write_sbom(&candidate, &candidate_purls);
+        let map = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bench/sbom/stm32cuben6-v1.4.1-identities.json");
+        let output = compare_with_report(&reference, &candidate, None, Some(&map)).unwrap();
+        let doc: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(doc["matched"], json!(exact));
+        assert_eq!(doc["counts"]["reference_only"], 5);
+        assert_eq!(doc["reference_coverage"], 0.375);
+        assert_eq!(doc["counts"]["identity_matches"], 4);
+        assert_eq!(doc["unresolved_reference_purls"], json!([azure_sdk]));
+        assert!(doc["advisory_comparison"].is_null());
+    }
+
+    #[test]
+    fn identity_map_rejects_stale_overlapping_or_ambiguous_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = dir.path().join("map.json");
+        let upstream = "pkg:github/project/upstream@1";
+        let shared = "pkg:github/project/shared@1";
+        let fork = "pkg:github/project/fork@1";
+        let entry = |reference_purl, candidate_purl, note| {
+            json!({"reference_purl": reference_purl, "candidate_purl": candidate_purl,
+                "source": "README.md#L1", "note": note})
+        };
+        let reference = Inventory {
+            purls: [upstream.into(), shared.into()].into(),
+            ..Default::default()
+        };
+        let candidate = Inventory {
+            purls: [fork.into(), shared.into()].into(),
+            ..Default::default()
+        };
+        for (rows, error) in [
+            (
+                vec![entry(upstream, fork, " ")],
+                "requires a source and note",
+            ),
+            (
+                vec![entry(upstream, "pkg:github/project/fork@2", "reviewed")],
+                "not candidate-only",
+            ),
+            (vec![entry(shared, fork, "reviewed")], "not reference-only"),
+            (
+                vec![entry(upstream, fork, "reviewed"); 2],
+                "must be one-to-one",
+            ),
+        ] {
+            std::fs::write(&map, json!({"mappings": rows}).to_string()).unwrap();
+            assert!(
+                load_identity_map(&map, &reference, &candidate)
+                    .err()
+                    .expect("invalid identity map")
+                    .to_string()
+                    .contains(error)
+            );
+        }
+    }
 
     #[test]
     fn normalizes_vendor_names_and_version_decorations() {
@@ -496,7 +652,7 @@ mod tests {
         )
         .unwrap();
         let doc: Value =
-            serde_json::from_str(&compare_with_report(&reference, &candidate, None).unwrap())
+            serde_json::from_str(&compare_with_report(&reference, &candidate, None, None).unwrap())
                 .unwrap();
         assert_eq!(doc["counts"]["matched"], 1);
         assert_eq!(doc["reference_coverage"], 0.5);
@@ -537,7 +693,7 @@ mod tests {
             });
             std::fs::write(path, doc.to_string()).unwrap();
         }
-        let output = compare_with_report(&reference, &candidate, None).unwrap();
+        let output = compare_with_report(&reference, &candidate, None, None).unwrap();
         let output: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(
             output["license_comparison"][0]["status"],

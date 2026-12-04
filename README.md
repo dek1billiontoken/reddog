@@ -294,6 +294,17 @@ cargo test --locked --test sca_bench
 
 ทั้งสองเทสต์รันใน CI ผ่าน `cargo test --locked` ผลนี้วัดความสม่ำเสมอของ scanner และตัวเปรียบเทียบกับข้อมูลจำลอง การเทียบ Black Duck ใช้ SBOM ที่ export จากซอร์สและขอบเขตเดียวกัน
 
+### จับคู่ fork กับ upstream จากหลักฐาน
+
+```bash
+reddog compare-sbom --reference blackduck.cdx.json --candidate reddog.cdx.json \
+  --identity-map bench/sbom/stm32cuben6-v1.4.1-identities.json
+```
+
+ไฟล์ตัวอย่างใช้กับ SBOM ของ STM32CubeN6 v1.4.1 จาก commit `80a3a665fccaf9a429343a7ab96a97c1b8a6467a` และจับคู่ LevelX, NetX Duo, Mbed TLS และ MCUboot กับ fork ของ ST ที่ RedDog พบ แต่ละ mapping ต้องระบุ `reference_purl`, `candidate_purl`, `source` และ `note` โดย PURL ทั้งสองต้องมีจริงใน SBOM ฝั่งที่ระบุและยังไม่ตรงกับอีกฝั่งแบบ PURL ตรง คู่ซ้ำหรือ PURL ที่หายไปทำให้คำสั่งแจ้งข้อผิดพลาด
+
+ผลแสดงคู่จากไฟล์ mapping ใน `identity_matches` และรายการอ้างอิงที่ยังขาดคู่ใน `unresolved_reference_purls` คะแนน `reference_coverage` วัด PURL ตรงตามเดิม ความสัมพันธ์ fork/upstream ใช้ประกอบการตรวจและไม่ถูกนำไปนับรวมผลเปรียบเทียบ CVE หรือไลเซนส์
+
 ### รันชุดทดสอบจากประกาศสาธารณะ
 
 ```powershell

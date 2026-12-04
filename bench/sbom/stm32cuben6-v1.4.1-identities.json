@@ -1,0 +1,28 @@
+{
+  "mappings": [
+    {
+      "reference_purl": "pkg:github/eclipse-threadx/levelx@v6.4.0_rel",
+      "candidate_purl": "pkg:github/STMicroelectronics/stm32-mw-levelx@d672b69543320d0c9263983cdc0d249baf2ac739",
+      "source": "https://github.com/STMicroelectronics/stm32-mw-levelx/blob/d672b69543320d0c9263983cdc0d249baf2ac739/README.md#L3-L6",
+      "note": "STM32CubeN6 v1.4.1 pins this STM32 fork. Its README identifies the LevelX upstream and the 6.4.0 base release."
+    },
+    {
+      "reference_purl": "pkg:github/eclipse-threadx/netxduo@v6.4.0_rel",
+      "candidate_purl": "pkg:github/STMicroelectronics/stm32-mw-netxduo@b69efb70496e1c45f15a2bdcd2571ca714cd9b2d",
+      "source": "https://github.com/STMicroelectronics/stm32-mw-netxduo/blob/b69efb70496e1c45f15a2bdcd2571ca714cd9b2d/README.md#L3-L6",
+      "note": "STM32CubeN6 v1.4.1 pins this STM32 fork. Its README identifies the NetX Duo upstream and the 6.4.0 base release."
+    },
+    {
+      "reference_purl": "pkg:github/mbed-tls/mbedtls@v3.6.6",
+      "candidate_purl": "pkg:github/STMicroelectronics/stm32-mw-mbedtls@v3.6.6_20260511",
+      "source": "https://github.com/STMicroelectronics/stm32-mw-mbedtls/blob/7ee7e20ec1460857446d2fa5628c1fd5ce6cd411/include/mbedtls/build_info.h#L27-L38",
+      "note": "The pinned STM32 Mbed TLS fork reports upstream version 3.6.6 in its version header."
+    },
+    {
+      "reference_purl": "pkg:github/mcu-tools/mcuboot@v1.7.2",
+      "candidate_purl": "pkg:github/STMicroelectronics/stm32-mw-mcuboot@2c60cea6899301de819e2a44b088296bcd4abe3a",
+      "source": "https://github.com/STMicroelectronics/stm32-mw-mcuboot/blob/2c60cea6899301de819e2a44b088296bcd4abe3a/README.md#L3-L8",
+      "note": "The pinned fork's README identifies it as MCUboot 1.7.2 modified by STMicroelectronics."
+    }
+  ]
+}
