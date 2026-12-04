@@ -473,13 +473,44 @@ fn call_name_matches(found: &str, expected: &str) -> bool {
             .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(expected))
 }
 
-/// `RegExp.prototype.exec` / `/pattern/.exec()` match strings; they never run a
-/// shell, so the bare `exec` name must not treat them as command sinks.
-fn regex_exec(s: &str) -> bool {
-    if s.contains("RegExp(") {
-        return true;
+/// True when the `exec` call whose name starts at `name_start` is invoked on a
+/// regex (`/a/g.exec(x)` or `new RegExp(p).exec(x)`), which matches strings and
+/// never runs a shell. Only that call's own receiver is examined, so other
+/// text on the line cannot hide a real command sink.
+fn regex_receiver(s: &str, name_start: usize) -> bool {
+    let Some(receiver) = s[..name_start].trim_end().strip_suffix('.') else {
+        return false;
+    };
+    let receiver = receiver.trim_end();
+    let without_flags = receiver.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    if let Some(body) = without_flags.strip_suffix('/') {
+        // A regex literal closes with an unescaped `/` and opens with another.
+        return !body.ends_with('\\') && body.contains('/');
     }
-    s.find(".exec(").is_some_and(|i| s[..i].contains('/'))
+    // `new RegExp(p).exec(x)`: the receiver is exactly one balanced RegExp call.
+    receiver.rfind("RegExp(").is_some_and(|i| {
+        let call = &receiver[i..];
+        call.ends_with(')') && call.matches('(').count() == call.matches(')').count()
+    })
+}
+
+/// JS command sink check per call: a bare `exec` is skipped only when its own
+/// receiver is a regex; qualified names (`child_process.exec`, `cp.exec`) and
+/// the distinctive `execSync`/`spawn` family always count.
+fn js_command_call(s: &str) -> bool {
+    FUNC.captures_iter(s).any(|c| {
+        let Some(m) = c.get(1) else { return false };
+        let name = m.as_str();
+        if !JS_COMMAND.iter().any(|n| call_name_matches(name, n)) {
+            return false;
+        }
+        // Judge the receiver from the `exec` token itself: in `/a/gi.exec(x)`
+        // the flags `gi` are captured as part of the name.
+        let tail_is_exec = name.len() >= 4
+            && name[name.len() - 4..].eq_ignore_ascii_case("exec")
+            && (name.len() == 4 || name.as_bytes()[name.len() - 5] == b'.');
+        !(tail_is_exec && regex_receiver(s, m.end() - 4))
+    })
 }
 
 /// Command sinks. `sink_matches` and `sink_arguments` must use the same list,
@@ -534,7 +565,7 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
         }
         "command" => match l {
             Lang::Py => function(PY_COMMAND),
-            Lang::Js => function(JS_COMMAND) && !regex_exec(s),
+            Lang::Js => js_command_call(s),
             Lang::Php => function(&["exec", "system", "shell_exec", "passthru"]) || s.contains('`'),
             Lang::Java => s.contains("Runtime.getRuntime") || s.contains("ProcessBuilder("),
             Lang::Cs => s.contains("Process.Start("),
@@ -971,5 +1002,31 @@ mod tests {
 });
 ";
         assert!(analyze("a.js", re).is_empty());
+    }
+
+    #[test]
+    fn regex_exclusion_only_covers_the_regex_call_itself() {
+        let wrap = |line: &str| {
+            format!(
+                "const {{ exec }} = require('child_process');\napp.get('/x', (req, res) => {{\n  const h = req.query.h;\n  {line}\n}});\n"
+            )
+        };
+        // Other text on the line must not hide a real command sink.
+        for line in [
+            "const r = a / b; cp.exec(h);",
+            "const re = new RegExp('x'); exec(h);",
+            "exec('/bin/sh -c ' + h); // see /docs/",
+            "require('child_process').exec(h);",
+        ] {
+            let f = analyze("a.js", &wrap(line));
+            assert!(
+                f.iter().any(|x| x.rule_id == "taint.js.command-injection"),
+                "{line}: {f:?}"
+            );
+        }
+        for line in ["/a+/gi.exec(h);", "new RegExp('^a').exec(h);"] {
+            let f = analyze("a.js", &wrap(line));
+            assert!(f.is_empty(), "{line}: {f:?}");
+        }
     }
 }
