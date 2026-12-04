@@ -206,15 +206,17 @@ fn read_uvarint(b: &[u8]) -> Option<(u64, usize)> {
 /// Parse cargo-auditable's zlib compressed `.dep-v0` payload.
 pub fn parse_auditable(bytes: &[u8], source: &str) -> Vec<Package> {
     let mut out = Vec::new();
-    for section in sections(bytes, b".dep-v0") {
-        let Ok(json) = inflate_limited(&section, MAX_SECTION) else {
-            continue;
+    // cargo-auditable writes exactly one `.dep-v0`; only the first match is
+    // read, so crafted headers listing it thousands of times cost nothing.
+    if let Some(section) = section(bytes, b".dep-v0") {
+        let Ok(json) = inflate_limited(section, MAX_SECTION) else {
+            return out;
         };
         let Ok(doc) = serde_json::from_slice::<Value>(&json) else {
-            continue;
+            return out;
         };
         let Some(list) = doc.get("packages").and_then(Value::as_array) else {
-            continue;
+            return out;
         };
         for p in list {
             if p.get("kind").and_then(Value::as_str) != Some("registry") {
@@ -252,14 +254,14 @@ fn inflate_limited(input: &[u8], cap: usize) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn sections(bytes: &[u8], wanted: &[u8]) -> Vec<Vec<u8>> {
+fn section<'a>(bytes: &'a [u8], wanted: &[u8]) -> Option<&'a [u8]> {
     if bytes.starts_with(b"\x7fELF") {
-        return elf_sections(bytes, wanted);
+        return elf_section(bytes, wanted);
     }
     if bytes.starts_with(b"MZ") {
-        return pe_sections(bytes, wanted);
+        return pe_section(bytes, wanted);
     }
-    macho_sections(bytes, wanted)
+    macho_section(bytes, wanted)
 }
 
 fn slice(bytes: &[u8], off: u64, size: u64) -> Option<&[u8]> {
@@ -295,16 +297,15 @@ fn cstr(b: &[u8]) -> &[u8] {
     &b[..b.iter().position(|x| *x == 0).unwrap_or(b.len())]
 }
 
-fn elf_sections(b: &[u8], wanted: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
+fn elf_section<'a>(b: &'a [u8], wanted: &[u8]) -> Option<&'a [u8]> {
     if b.len() < 64 {
-        return out;
+        return None;
     }
     let class = b[4];
     let le = match b[5] {
         1 => true,
         2 => false,
-        _ => return out,
+        _ => return None,
     };
     let (off, ent, num, stridx) = if class == 2 {
         (
@@ -321,10 +322,10 @@ fn elf_sections(b: &[u8], wanted: &[u8]) -> Vec<Vec<u8>> {
             u16at(b, 50, le).unwrap_or(0),
         )
     } else {
-        return out;
+        return None;
     };
     if num == 0 || ent == 0 || num > 4096 || stridx >= num {
-        return out;
+        return None;
     }
     let get = |idx: u16| -> Option<(u32, u64, u64)> {
         let base = usize::try_from(off)
@@ -340,12 +341,8 @@ fn elf_sections(b: &[u8], wanted: &[u8]) -> Vec<Vec<u8>> {
         };
         Some((name, so, sz))
     };
-    let Some((_, no, ns)) = get(stridx) else {
-        return out;
-    };
-    let Some(names) = slice(b, no, ns) else {
-        return out;
-    };
+    let (_, no, ns) = get(stridx)?;
+    let names = slice(b, no, ns)?;
     for idx in 0..num {
         let Some((name, so, sz)) = get(idx) else {
             break;
@@ -357,26 +354,21 @@ fn elf_sections(b: &[u8], wanted: &[u8]) -> Vec<Vec<u8>> {
             && sz <= MAX_SECTION as u64
             && let Some(s) = slice(b, so, sz)
         {
-            out.push(s.to_vec())
+            return Some(s);
         }
     }
-    out
+    None
 }
 
-fn pe_sections(b: &[u8], wanted: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let Some(peoff) = u32at(b, 0x3c, true).map(|n| n as usize) else {
-        return out;
-    };
+fn pe_section<'a>(b: &'a [u8], wanted: &[u8]) -> Option<&'a [u8]> {
+    let peoff = u32at(b, 0x3c, true)? as usize;
     if b.get(peoff..peoff + 4) != Some(b"PE\0\0") {
-        return out;
+        return None;
     }
-    let Some(nsec) = u16at(b, peoff + 6, true) else {
-        return out;
-    };
+    let nsec = u16at(b, peoff + 6, true)?;
     let opt = u16at(b, peoff + 20, true).unwrap_or(0) as usize;
     if nsec > 4096 {
-        return out;
+        return None;
     }
     let base = peoff.saturating_add(24).saturating_add(opt);
     for i in 0..nsec {
@@ -388,29 +380,28 @@ fn pe_sections(b: &[u8], wanted: &[u8]) -> Vec<Vec<u8>> {
             if size as usize <= MAX_SECTION
                 && let Some(x) = slice(b, u64::from(off), u64::from(size))
             {
-                out.push(x.to_vec())
+                return Some(x);
             }
         }
     }
-    out
+    None
 }
 
-fn macho_sections(b: &[u8], wanted: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
+fn macho_section<'a>(b: &'a [u8], wanted: &[u8]) -> Option<&'a [u8]> {
     if b.len() < 28 {
-        return out;
+        return None;
     }
     let (le, is64) = match b.get(..4) {
         Some([0xce, 0xfa, 0xed, 0xfe]) => (true, false),
         Some([0xcf, 0xfa, 0xed, 0xfe]) => (true, true),
         Some([0xfe, 0xed, 0xfa, 0xce]) => (false, false),
         Some([0xfe, 0xed, 0xfa, 0xcf]) => (false, true),
-        _ => return out,
+        _ => return None,
     };
     let header = if is64 { 32 } else { 28 };
     let n = u32at(b, 16, le).unwrap_or(u32::MAX);
     if n > 4096 {
-        return out;
+        return None;
     }
     let mut pos = header;
     for _ in 0..n {
@@ -451,14 +442,14 @@ fn macho_sections(b: &[u8], wanted: &[u8]) -> Vec<Vec<u8>> {
                     if size <= MAX_SECTION as u64
                         && let Some(s) = slice(b, u64::from(off), size)
                     {
-                        out.push(s.to_vec())
+                        return Some(s);
                     }
                 }
             }
         }
         pos += sz;
     }
-    out
+    None
 }
 
 /// Parse a .NET runtime deps manifest.

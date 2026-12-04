@@ -6,7 +6,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::http::{HttpClient, Response};
+use std::net::{IpAddr, SocketAddr};
+
+use super::http::{HttpClient, Response, Url};
 
 pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_LAYER_BYTES: usize = 512 * 1024 * 1024;
@@ -285,34 +287,67 @@ pub fn bearer_challenge(value: &str) -> Result<(String, String, String)> {
     if !realm.starts_with("https://") {
         bail!("registry token realm must use HTTPS");
     }
-    // The registry chooses the realm; refuse to be steered at local or
-    // internal addresses (auth hosts such as auth.docker.io differ from the
-    // registry host, so the host itself cannot be pinned).
-    let host = super::http::Url::parse(&realm)?.host.to_ascii_lowercase();
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let internal_ip = host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-        }
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local()
-        }
-    });
-    if internal_ip || host == "localhost" || host.ends_with(".localhost") {
-        bail!("registry token realm points at a local or internal address");
-    }
     Ok((
         realm,
         service.unwrap_or_default(),
         scope.unwrap_or_default(),
     ))
+}
+
+/// Loopback, private, link-local, CGNAT, unspecified, broadcast or multicast,
+/// including IPv4-mapped IPv6 forms of those.
+fn is_internal_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_internal_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+        }
+    }
+}
+
+/// The registry picks the token realm, so a hostile registry could point it
+/// at an internal service. A realm on the registry's own host is allowed (the
+/// user chose that host, e.g. a private registry on 10.x); any other realm
+/// host must resolve only to public addresses. The token request then skips
+/// redirects so a public realm cannot bounce elsewhere. Residual DNS-rebinding
+/// between this check and the connect is bounded by certificate validation:
+/// the internal endpoint would need a publicly trusted cert for the name.
+async fn check_realm(realm: &str, registry: &str) -> Result<()> {
+    let realm = Url::parse(realm)?;
+    let registry = Url::parse(&format!("https://{registry}/"))?;
+    let host = realm.host.to_ascii_lowercase();
+    if host == registry.host.to_ascii_lowercase() {
+        return Ok(());
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        bail!("registry token realm points at a local address");
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, realm.port))
+        .await
+        .with_context(|| format!("resolving registry token realm {host}"))?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| is_internal_ip(a.ip())) {
+        bail!("registry token realm {host} resolves to a local or internal address");
+    }
+    Ok(())
 }
 
 fn query_escape(s: &str) -> String {
@@ -359,6 +394,7 @@ impl Session<'_> {
 
     async fn fetch_token(&self, challenge: &str) -> Result<String> {
         let (realm, service, scope) = bearer_challenge(challenge)?;
+        check_realm(&realm, &self.image.registry).await?;
         let scope = if scope.is_empty() {
             format!("repository:{}:pull", self.image.repository)
         } else {
@@ -368,7 +404,7 @@ impl Session<'_> {
         if !service.is_empty() {
             url.push_str(&format!("&service={}", query_escape(&service)));
         }
-        let resp = self.http.get_with(&url, &[], 64 * 1024).await?;
+        let resp = self.http.get_no_redirect(&url, 64 * 1024).await?;
         // Status only: the token endpoint's body is registry-controlled text.
         if !(200..300).contains(&resp.status) {
             bail!("registry token endpoint returned HTTP {}", resp.status);
@@ -451,6 +487,59 @@ fn verify_digest(expected: &str, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_ip_ranges() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.1.2.3",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(is_internal_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "8.8.8.8",
+            "100.128.0.1",
+            "2606:4700::1111",
+            "::ffff:1.1.1.1",
+        ] {
+            assert!(!is_internal_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn realm_policy() {
+        for (realm, registry) in [
+            ("https://127.0.0.1/token", "ghcr.io"),
+            ("https://169.254.169.254/latest", "registry-1.docker.io"),
+            ("https://10.0.0.5:8443/t", "quay.io"),
+            ("https://[::1]/t", "ghcr.io"),
+            ("https://[::ffff:127.0.0.1]/t", "ghcr.io"),
+            ("https://localhost/t", "ghcr.io"),
+        ] {
+            assert!(check_realm(realm, registry).await.is_err(), "{realm}");
+        }
+        // A private registry may serve tokens from its own host.
+        assert!(
+            check_realm("https://10.0.0.5:5000/token", "10.0.0.5:5000")
+                .await
+                .is_ok()
+        );
+        assert!(
+            check_realm("https://registry.corp.local/token", "REGISTRY.corp.local")
+                .await
+                .is_ok()
+        );
+    }
     #[test]
     fn references_parse_and_reject_injection() {
         let r = ImageReference::parse("nginx").unwrap();
@@ -515,18 +604,6 @@ mod tests {
         assert_eq!(service, "registry.docker.io");
         assert_eq!(scope, "repository:library/nginx:pull");
         assert!(bearer_challenge(r#"Bearer realm="http://evil/token""#).is_err());
-        for internal in [
-            "https://127.0.0.1/token",
-            "https://169.254.169.254/latest",
-            "https://10.0.0.5:8443/t",
-            "https://[::1]/t",
-            "https://localhost/t",
-        ] {
-            assert!(
-                bearer_challenge(&format!(r#"Bearer realm="{internal}""#)).is_err(),
-                "{internal}"
-            );
-        }
         assert!(
             verify_digest(
                 &format!("sha256:{}", hex::encode(Sha256::digest(b"m"))),

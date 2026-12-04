@@ -216,6 +216,13 @@ impl HttpClient {
         bail!("too many redirects starting at {url}")
     }
 
+    /// GET that does not follow redirects; a 3xx comes back as the response.
+    /// Used where the caller vetted the destination and a redirect would skip
+    /// that check (registry token realms).
+    pub async fn get_no_redirect(&self, url: &str, max_body: usize) -> Result<Response> {
+        self.request("GET", url, None, &[], max_body).await
+    }
+
     pub async fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<Response> {
         self.request(
             "POST",
