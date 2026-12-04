@@ -27,12 +27,15 @@ pub enum ScannerId {
     Iac,
     Deps,
     License,
+    Image,
+    Binaries,
     Semgrep,
     TrivyFs,
     Gitleaks,
     TrivyImage,
     Sbom,
     Ports,
+    Udp,
     Web,
     Tls,
     Nmap,
@@ -76,19 +79,22 @@ pub enum Domain {
 }
 
 impl ScannerId {
-    pub const ALL: [ScannerId; 17] = [
+    pub const ALL: [ScannerId; 20] = [
         ScannerId::Secrets,
         ScannerId::GitHistory,
         ScannerId::Sast,
         ScannerId::Iac,
         ScannerId::Deps,
         ScannerId::License,
+        ScannerId::Image,
+        ScannerId::Binaries,
         ScannerId::Semgrep,
         ScannerId::TrivyFs,
         ScannerId::Gitleaks,
         ScannerId::TrivyImage,
         ScannerId::Sbom,
         ScannerId::Ports,
+        ScannerId::Udp,
         ScannerId::Web,
         ScannerId::Tls,
         ScannerId::Nmap,
@@ -104,12 +110,15 @@ impl ScannerId {
             ScannerId::Iac => "iac",
             ScannerId::Deps => "deps",
             ScannerId::License => "license",
+            ScannerId::Image => "image",
+            ScannerId::Binaries => "binaries",
             ScannerId::Semgrep => "semgrep",
             ScannerId::TrivyFs => "trivy-fs",
             ScannerId::Gitleaks => "gitleaks",
             ScannerId::TrivyImage => "trivy-image",
             ScannerId::Sbom => "sbom",
             ScannerId::Ports => "ports",
+            ScannerId::Udp => "udp",
             ScannerId::Web => "web",
             ScannerId::Tls => "tls",
             ScannerId::Nmap => "nmap",
@@ -126,6 +135,8 @@ impl ScannerId {
             | ScannerId::Iac
             | ScannerId::Deps
             | ScannerId::License
+            | ScannerId::Image
+            | ScannerId::Binaries
             | ScannerId::Semgrep
             | ScannerId::TrivyFs
             | ScannerId::Gitleaks
@@ -147,6 +158,12 @@ impl ScannerId {
             ScannerId::License => {
                 "Built-in license detection and policy (LICENSE files, SPDX headers, lockfiles)"
             }
+            ScannerId::Image => {
+                "Built-in container image inventory (registry pull or docker save) matched against OSV"
+            }
+            ScannerId::Binaries => {
+                "Built-in binary SCA: Go buildinfo, cargo-auditable, JAR/WAR, .NET deps.json"
+            }
             ScannerId::Semgrep => "SAST rules (Semgrep)",
             ScannerId::TrivyFs => {
                 "Dependency CVEs, IaC/Dockerfile misconfiguration, license compliance (Trivy)"
@@ -156,10 +173,15 @@ impl ScannerId {
                 "Container image OS/package CVEs, embedded secrets, licenses (Trivy)"
             }
             ScannerId::Sbom => {
-                "Built-in CycloneDX or SPDX SBOM from lockfiles (images via Trivy, external)"
+                "Built-in CycloneDX or SPDX SBOM for source paths and container images"
             }
             ScannerId::Ports => "Built-in TCP scan, risky exposure, unauthenticated service probes",
-            ScannerId::Web => "Built-in HTTP security headers, cookies, CORS, sensitive paths",
+            ScannerId::Udp => {
+                "Built-in UDP probes: open DNS resolver, NTP monlist/mode 6, SNMP public, SSDP, memcached"
+            }
+            ScannerId::Web => {
+                "Built-in HTTP security headers (HSTS, CSP strength), redirects, cookies, CORS, sensitive paths"
+            }
             ScannerId::Tls => {
                 "Built-in certificate checks plus raw-handshake legacy protocol/weak cipher probe"
             }
@@ -216,6 +238,8 @@ pub struct ScanContext {
     pub selected: Vec<ScannerId>,
     /// Container image references (registry/name:tag or @digest).
     pub container_images: Vec<String>,
+    /// Local `docker save` / OCI layout archives (validated existing files).
+    pub image_archives: Vec<PathBuf>,
     pub license: LicensePolicy,
     pub sbom_format: SbomFormat,
     /// Where scanners may write artifacts (the per-scan report directory).
@@ -230,8 +254,6 @@ pub struct ScanContext {
     pub trivy_cache_dir: Option<PathBuf>,
     /// Optional local Nuclei templates directory or file.
     pub nuclei_templates: Option<PathBuf>,
-    /// Third-party engines allowed (also gates Trivy SBOMs for images).
-    pub external: bool,
     /// Commits to inspect in git-history.
     pub git_depth: usize,
 }
@@ -244,13 +266,6 @@ pub enum SbomFormat {
 }
 
 impl SbomFormat {
-    pub fn trivy_format(self) -> &'static str {
-        match self {
-            SbomFormat::Cyclonedx => "cyclonedx",
-            SbomFormat::SpdxJson => "spdx-json",
-        }
-    }
-
     pub fn extension(self) -> &'static str {
         match self {
             SbomFormat::Cyclonedx => "cdx.json",
@@ -394,6 +409,20 @@ pub async fn run_all(ctx: &ScanContext, quiet: bool) -> (Vec<ScannerRun>, Vec<Fi
                 code::run_license(ctx),
             )));
         }
+        if on(ScannerId::Image) {
+            jobs.push(Box::pin(timed(
+                ScannerId::Image,
+                quiet,
+                code::run_image(ctx),
+            )));
+        }
+        if on(ScannerId::Binaries) {
+            jobs.push(Box::pin(timed(
+                ScannerId::Binaries,
+                quiet,
+                code::run_binaries(ctx),
+            )));
+        }
         if on(ScannerId::Semgrep) {
             jobs.push(Box::pin(timed(
                 ScannerId::Semgrep,
@@ -454,8 +483,15 @@ pub async fn run_all(ctx: &ScanContext, quiet: bool) -> (Vec<ScannerRun>, Vec<Fi
                 None
             }
         };
-        let (a, b, c) = tokio::join!(ports_job, nmap_job, ssh_job);
-        results.extend([a, b, c].into_iter().flatten());
+        let udp_job = async {
+            if on(ScannerId::Udp) {
+                Some(timed(ScannerId::Udp, quiet, host::run_udp(ctx)).await)
+            } else {
+                None
+            }
+        };
+        let (a, b, c, u) = tokio::join!(ports_job, nmap_job, ssh_job, udp_job);
+        results.extend([a, b, c, u].into_iter().flatten());
 
         let web_job = async {
             if on(ScannerId::Web) {

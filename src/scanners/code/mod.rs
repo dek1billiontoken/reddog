@@ -1,12 +1,15 @@
+pub mod binaries;
 pub mod deps;
 pub mod external;
 pub mod git_history;
 pub mod iac;
+pub mod image;
 pub mod inventory;
 pub mod license;
 pub mod sast;
 pub mod sbom;
 pub mod secrets;
+pub mod taint;
 mod vendored;
 pub mod walk;
 
@@ -113,17 +116,28 @@ pub async fn run_deps(ctx: &ScanContext) -> ScanResult {
             "no supported dependency evidence found".into(),
         ));
     }
+    match_osv(ctx, deps::SCANNER, inv.packages, "builtin").await
+}
+
+/// OSV matching shared by `deps`, `image` and `binaries`: the OSV API, or
+/// the local OSV database under `--offline` (zero outbound requests).
+async fn match_osv(
+    ctx: &ScanContext,
+    scanner: &'static str,
+    packages: Vec<inventory::Package>,
+    label: &str,
+) -> ScanResult {
+    let count = packages.len();
     if ctx.offline {
         let intel_dir = ctx.intel_dir.clone();
-        let packages = inv.packages;
-        let count = packages.len();
-        let res = tokio::task::spawn_blocking(move || deps::scan_offline(&intel_dir, &packages))
-            .await
-            .map_err(|e| ScanError::Fail(e.into()))??;
+        let res =
+            tokio::task::spawn_blocking(move || deps::scan_offline(scanner, &intel_dir, &packages))
+                .await
+                .map_err(|e| ScanError::Fail(e.into()))??;
         return match res {
             Some((findings, warnings)) => {
                 let mut outcome =
-                    Outcome::new(format!("builtin+osv-offline ({count} packages)"), findings);
+                    Outcome::new(format!("{label}+osv-offline ({count} packages)"), findings);
                 outcome.errors = warnings;
                 Ok(outcome)
             }
@@ -134,12 +148,118 @@ pub async fn run_deps(ctx: &ScanContext) -> ScanResult {
         };
     }
     let http = HttpClient::new(Duration::from_secs(30))?;
-    let (findings, errors) = deps::scan(&http, &ctx.osv_url, &inv.packages).await?;
-    let mut outcome = Outcome::new(
-        format!("builtin+osv ({} packages)", inv.packages.len()),
-        findings,
-    );
+    let (findings, errors) = deps::scan(scanner, &http, &ctx.osv_url, &packages).await?;
+    let mut outcome = Outcome::new(format!("{label}+osv ({count} packages)"), findings);
     outcome.errors = errors;
+    Ok(outcome)
+}
+
+/// Native image inventory: a registry pull (anonymous, digest-verified) or a
+/// local `docker save` / OCI layout archive. Never runs anything from the image.
+async fn image_inventory(
+    ctx: &ScanContext,
+    source: &ImageSource,
+) -> anyhow::Result<image::ImageInventory> {
+    match source {
+        ImageSource::Archive(path) => {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || image::inventory_archive(&path)).await?
+        }
+        ImageSource::Registry(raw) => {
+            if ctx.offline {
+                anyhow::bail!(
+                    "offline: registry pulls are disabled; scan a `docker save` archive with --image-archive"
+                );
+            }
+            let reference = crate::intel::registry::ImageReference::parse(raw)?;
+            // Layer downloads can be large; allow the external-tool budget.
+            let http = HttpClient::new(ctx.tool_timeout)?;
+            let layers = crate::intel::registry::fetch_layers(&http, &reference).await?;
+            let name = raw.clone();
+            tokio::task::spawn_blocking(move || image::inventory_layers(&name, &layers)).await?
+        }
+    }
+}
+
+enum ImageSource {
+    Registry(String),
+    Archive(PathBuf),
+}
+
+impl ImageSource {
+    fn all(ctx: &ScanContext) -> Vec<ImageSource> {
+        ctx.container_images
+            .iter()
+            .cloned()
+            .map(ImageSource::Registry)
+            .chain(ctx.image_archives.iter().cloned().map(ImageSource::Archive))
+            .collect()
+    }
+
+    fn label(&self) -> String {
+        match self {
+            ImageSource::Registry(r) => r.clone(),
+            ImageSource::Archive(p) => p.display().to_string(),
+        }
+    }
+}
+
+/// Inventories every image, keeping per-image failures as warnings.
+async fn image_inventories(ctx: &ScanContext) -> (Vec<image::ImageInventory>, Vec<String>) {
+    let mut inventories = Vec::new();
+    let mut notes = Vec::new();
+    for source in ImageSource::all(ctx) {
+        let label = source.label();
+        match image_inventory(ctx, &source).await {
+            Ok(inv) => {
+                notes.extend(inv.warnings.iter().map(|w| format!("{label}: {w}")));
+                inventories.push(inv);
+            }
+            Err(e) => notes.push(format!("{label}: {e:#}")),
+        }
+    }
+    (inventories, notes)
+}
+
+pub async fn run_image(ctx: &ScanContext) -> ScanResult {
+    if ctx.container_images.is_empty() && ctx.image_archives.is_empty() {
+        return Err(ScanError::Skip(
+            "no container images given (--image / --image-archive)".into(),
+        ));
+    }
+    let (inventories, notes) = image_inventories(ctx).await;
+    if inventories.is_empty() {
+        return Err(ScanError::Fail(anyhow::anyhow!(notes.join("; "))));
+    }
+    let systems: Vec<String> = inventories
+        .iter()
+        .map(|i| match &i.os {
+            Some(os) => format!("{} {}", os.id, os.version),
+            None => "no OS".into(),
+        })
+        .collect();
+    let packages: Vec<_> = inventories.into_iter().flat_map(|i| i.packages).collect();
+    let label = format!("builtin [{}]", systems.join(", "));
+    let mut outcome = match_osv(ctx, "image", packages, &label).await?;
+    outcome.errors.extend(notes);
+    Ok(outcome)
+}
+
+pub async fn run_binaries(ctx: &ScanContext) -> ScanResult {
+    require_paths(ctx)?;
+    let roots = ctx.paths.clone();
+    let include_ignored = ctx.include_ignored;
+    let inv = tokio::task::spawn_blocking(move || binaries::collect(&roots, include_ignored))
+        .await
+        .map_err(|e| ScanError::Fail(e.into()))?;
+    if inv.packages.is_empty() {
+        return Err(ScanError::Skip(
+            "no binaries with embedded component metadata (Go, cargo-auditable, JAR, .deps.json)"
+                .into(),
+        ));
+    }
+    let mut outcome = match_osv(ctx, "binaries", inv.packages, "builtin").await?;
+    outcome.errors.extend(inv.notes);
     Ok(outcome)
 }
 
@@ -339,7 +459,7 @@ fn artifact_name(prefix: &str, raw: &str, ext: &str) -> String {
 }
 
 pub async fn run_sbom(ctx: &ScanContext) -> ScanResult {
-    if ctx.paths.is_empty() && ctx.container_images.is_empty() {
+    if ctx.paths.is_empty() && ctx.container_images.is_empty() && ctx.image_archives.is_empty() {
         return Err(ScanError::Skip("no paths or images to inventory".into()));
     }
     std::fs::create_dir_all(&ctx.artifact_dir).map_err(anyhow::Error::from)?;
@@ -372,57 +492,27 @@ pub async fn run_sbom(ctx: &ScanContext) -> ScanResult {
         outcome.artifacts.push(path);
     }
 
-    if !ctx.container_images.is_empty() {
-        if ctx.external {
-            image_sboms_with_trivy(ctx, &mut outcome).await;
-        } else {
-            outcome.errors.push(
-                "container image SBOMs need an image analyzer; rerun with --with-external".into(),
-            );
+    if !ctx.container_images.is_empty() || !ctx.image_archives.is_empty() {
+        let (inventories, notes) = image_inventories(ctx).await;
+        outcome.errors.extend(notes);
+        for inv in inventories {
+            let version = env!("CARGO_PKG_VERSION");
+            let doc = match ctx.sbom_format {
+                SbomFormat::Cyclonedx => sbom::cyclonedx(&inv.packages, &inv.image, version),
+                SbomFormat::SpdxJson => sbom::spdx(&inv.packages, &inv.image, version),
+            };
+            let path = ctx
+                .artifact_dir
+                .join(artifact_name("image", &inv.image, ext));
+            let bytes = serde_json::to_vec_pretty(&doc).map_err(anyhow::Error::from)?;
+            std::fs::write(&path, bytes).map_err(anyhow::Error::from)?;
+            outcome.artifacts.push(path);
         }
     }
     if outcome.artifacts.is_empty() {
         return Err(ScanError::Skip(outcome.errors.join("; ")));
     }
     Ok(outcome)
-}
-
-/// Opt-in third-party path: Trivy is the only image analyzer reddog drives.
-async fn image_sboms_with_trivy(ctx: &ScanContext, outcome: &mut Outcome) {
-    let engine = match runner::resolve(&trivy_engine(ctx), ctx.docker).await {
-        Ok(e) => e,
-        Err(reason) => {
-            outcome.errors.push(format!("image SBOM: {reason}"));
-            return;
-        }
-    };
-    outcome.engine = format!("builtin+{}", engine.label());
-    let ext = ctx.sbom_format.extension();
-    for image in &ctx.container_images {
-        let mut inv = Invocation::new(engine.clone());
-        inv.args([
-            "image",
-            "--format",
-            ctx.sbom_format.trivy_format(),
-            "--quiet",
-        ]);
-        configure_trivy(&mut inv, ctx, false);
-        inv.arg(image);
-        let file = artifact_name("image", image, ext);
-        match inv.run(ctx.tool_timeout, &[0]).await {
-            Ok(out) if out.stdout.trim_start().starts_with('{') => {
-                let path = ctx.artifact_dir.join(&file);
-                match std::fs::write(&path, out.stdout.as_bytes()) {
-                    Ok(()) => outcome.artifacts.push(path),
-                    Err(e) => outcome.errors.push(format!("{file}: {e}")),
-                }
-            }
-            Ok(_) => outcome
-                .errors
-                .push(format!("{file}: trivy produced no SBOM document")),
-            Err(e) => outcome.errors.push(format!("{file}: {e:#}")),
-        }
-    }
 }
 
 pub async fn run_gitleaks(ctx: &ScanContext) -> ScanResult {

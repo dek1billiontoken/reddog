@@ -12,7 +12,7 @@ cargo build --release                                   # target/release/reddog(
 ## Layout
 
 - `src/engine.rs` — the only entry point for scans (CLI calls `execute`). Validation, `--authorized`, `allowed_networks`, policy, gate live here. Do not bypass it.
-- `src/scanners/mod.rs` — registry (`ScannerId`) and orchestration. Host phase order: ports ∥ nmap ∥ ssh-audit → web ∥ tls → nuclei.
+- `src/scanners/mod.rs` — registry (`ScannerId`) and orchestration. Host phase order: ports ∥ nmap ∥ ssh-audit ∥ udp → web ∥ tls → nuclei.
 - `src/scanners/{code,host}/` — one module per scanner. Built-in rules and external tool parsers are pure functions with tests; keep it that way when adding a scanner.
 - `src/scanners/code/inventory.rs` — lockfile parsers shared by `deps`, `license` and `sbom`.
 - `src/intel/` — strict HTTPS client (no reqwest), OSV client, CVSS v3 calculator, KEV/EPSS enrichment (applied in `engine::execute` after `run_all`).

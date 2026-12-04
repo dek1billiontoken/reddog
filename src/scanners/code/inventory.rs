@@ -28,11 +28,33 @@ impl Package {
         matches!(
             self.ecosystem,
             "crates.io" | "npm" | "PyPI" | "Go" | "Packagist" | "RubyGems" | "Maven" | "NuGet"
-        )
+        ) || self.os_distro().is_some()
+    }
+
+    /// `(purl type, namespace, distro qualifier)` for OS packages from
+    /// container images, whose OSV ecosystem is `<Distro>:<release>`.
+    fn os_distro(&self) -> Option<(&'static str, &'static str, String)> {
+        let (distro, release) = self.ecosystem.split_once(':')?;
+        match distro {
+            "Debian" => Some(("deb", "debian", format!("debian-{release}"))),
+            "Ubuntu" => Some(("deb", "ubuntu", format!("ubuntu-{release}"))),
+            "Alpine" => Some((
+                "apk",
+                "alpine",
+                format!("alpine-{}", release.trim_start_matches('v')),
+            )),
+            _ => None,
+        }
     }
 
     /// Package URL (https://github.com/package-url/purl-spec).
     pub fn purl(&self) -> String {
+        if let Some((kind, ns, distro)) = self.os_distro() {
+            return format!(
+                "pkg:{kind}/{ns}/{}@{}?distro={distro}",
+                self.name, self.version
+            );
+        }
         let (kind, ns_name) = match self.ecosystem {
             "crates.io" => ("cargo", self.name.clone()),
             "npm" => ("npm", self.name.replace('@', "%40")),
@@ -66,8 +88,7 @@ pub(super) fn pkg(eco: &'static str, name: &str, version: &str, source: &str) ->
 }
 
 /// Lockfile parsers keyed by file name. Returns None for unsupported files.
-#[cfg(test)]
-fn parse_lockfile(file_name: &str, source: &str, text: &str) -> Option<Vec<Package>> {
+pub(crate) fn parse_lockfile(file_name: &str, source: &str, text: &str) -> Option<Vec<Package>> {
     let lower = file_name.to_ascii_lowercase();
     Some(lockfile_kind(&lower)?(text, source))
 }

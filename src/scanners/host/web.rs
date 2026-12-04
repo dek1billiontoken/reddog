@@ -291,6 +291,21 @@ pub fn assess(svc: &WebService, r: &HttpResponse) -> Vec<Finding> {
             );
         }
     } else {
+        if (300..400).contains(&r.status)
+            && r.header("location")
+                .is_some_and(|l| l.to_ascii_lowercase().starts_with("http://"))
+        {
+            add(
+                "https-downgrade-redirect",
+                Severity::Medium,
+                "HTTPS redirects to cleartext HTTP",
+                format!(
+                    "{url} redirects to {}.",
+                    r.header("location").unwrap_or_default()
+                ),
+                "Keep redirects on https:// so sessions never cross cleartext.",
+            );
+        }
         match r.header("strict-transport-security") {
             None => add(
                 "missing-hsts",
@@ -314,6 +329,18 @@ pub fn assess(svc: &WebService, r: &HttpResponse) -> Vec<Finding> {
                         "Use max-age of at least 31536000 seconds.",
                     );
                 }
+                let include_subdomains = v
+                    .split(';')
+                    .any(|p| p.trim().eq_ignore_ascii_case("includesubdomains"));
+                if !include_subdomains {
+                    add(
+                        "hsts-no-includesubdomains",
+                        Severity::Info,
+                        "HSTS does not cover subdomains",
+                        format!("{url} sends HSTS without includeSubDomains."),
+                        "Add `includeSubDomains` once every subdomain serves HTTPS.",
+                    );
+                }
             }
         }
     }
@@ -322,14 +349,46 @@ pub fn assess(svc: &WebService, r: &HttpResponse) -> Vec<Finding> {
     let is_page = (200..300).contains(&r.status);
     let csp = r.header("content-security-policy");
     if is_page {
-        if csp.is_none() {
-            add(
-                "missing-csp",
-                Severity::Low,
-                "Missing Content-Security-Policy header",
-                format!("{url} sends no CSP; XSS impact is not contained."),
-                "Define a restrictive Content-Security-Policy.",
-            );
+        match csp {
+            None => {
+                let report_only = r.header("content-security-policy-report-only").is_some();
+                add(
+                    "missing-csp",
+                    Severity::Low,
+                    "Missing Content-Security-Policy header",
+                    if report_only {
+                        format!("{url} sends only CSP-Report-Only, which blocks nothing.")
+                    } else {
+                        format!("{url} sends no CSP; XSS impact is not contained.")
+                    },
+                    "Define a restrictive Content-Security-Policy.",
+                );
+            }
+            Some(policy) => {
+                let weaknesses = csp_weaknesses(policy);
+                if !weaknesses.is_empty() {
+                    let script_exec = weaknesses.iter().any(|w| w.allows_script);
+                    add(
+                        "weak-csp",
+                        if script_exec {
+                            Severity::Medium
+                        } else {
+                            Severity::Low
+                        },
+                        "Content-Security-Policy is weak",
+                        format!(
+                            "{url} CSP: {}.",
+                            weaknesses
+                                .iter()
+                                .map(|w| w.issue)
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ),
+                        "Drop 'unsafe-inline'/'unsafe-eval' and wildcard sources from script-src \
+                         (use nonces or hashes), and set object-src 'none' and base-uri 'self'.",
+                    );
+                }
+            }
         }
         let frame_protected = r.header("x-frame-options").is_some()
             || csp.is_some_and(|c| c.contains("frame-ancestors"));
@@ -400,15 +459,27 @@ pub fn assess(svc: &WebService, r: &HttpResponse) -> Vec<Finding> {
 
     for cookie in r.all("set-cookie") {
         let name = cookie.split('=').next().unwrap_or("").trim().to_string();
-        let attrs = cookie.to_ascii_lowercase();
+        // Attribute names only: a cookie *value* containing "secure" must not count.
+        let attrs: Vec<String> = cookie
+            .split(';')
+            .skip(1)
+            .map(|a| {
+                a.split('=')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let has = |a: &str| attrs.iter().any(|x| x == a);
         let mut missing = Vec::new();
-        if svc.tls && !attrs.contains("secure") {
+        if svc.tls && !has("secure") {
             missing.push("Secure");
         }
-        if !attrs.contains("httponly") {
+        if !has("httponly") {
             missing.push("HttpOnly");
         }
-        if !attrs.contains("samesite") {
+        if !has("samesite") {
             missing.push("SameSite");
         }
         if !missing.is_empty() {
@@ -434,6 +505,77 @@ pub fn assess(svc: &WebService, r: &HttpResponse) -> Vec<Finding> {
                 .fingerprint_with(&name),
             );
         }
+    }
+    out
+}
+
+pub struct CspWeakness {
+    pub issue: &'static str,
+    /// The weakness lets injected script run, i.e. CSP does not mitigate XSS.
+    pub allows_script: bool,
+}
+
+/// Evaluates the enforced policy the way browsers resolve script execution:
+/// `script-src` falls back to `default-src`; nonces/hashes neutralize
+/// 'unsafe-inline' in CSP2+ browsers.
+pub fn csp_weaknesses(policy: &str) -> Vec<CspWeakness> {
+    let directives: Vec<(String, Vec<String>)> = policy
+        .split(';')
+        .filter_map(|d| {
+            let mut parts = d.split_whitespace();
+            let name = parts.next()?.to_ascii_lowercase();
+            Some((name, parts.map(str::to_ascii_lowercase).collect()))
+        })
+        .collect();
+    let get = |name: &str| {
+        directives
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_slice())
+    };
+    let mut out = Vec::new();
+    let mut push = |issue, allows_script| {
+        out.push(CspWeakness {
+            issue,
+            allows_script,
+        })
+    };
+
+    match get("script-src").or_else(|| get("default-src")) {
+        None => push("no script-src or default-src", true),
+        Some(src) => {
+            let has = |t: &str| src.iter().any(|s| s == t);
+            let has_nonce_or_hash = src.iter().any(|s| {
+                s.starts_with("'nonce-")
+                    || s.starts_with("'sha256-")
+                    || s.starts_with("'sha384-")
+                    || s.starts_with("'sha512-")
+            });
+            if has("'unsafe-inline'") && !has_nonce_or_hash && !has("'strict-dynamic'") {
+                push("script-src allows 'unsafe-inline'", true);
+            }
+            if has("'unsafe-eval'") {
+                push("script-src allows 'unsafe-eval'", false);
+            }
+            if src
+                .iter()
+                .any(|s| s == "*" || s == "http:" || s == "https:" || s == "data:")
+            {
+                push(
+                    "script-src allows wildcard, scheme-only or data: sources",
+                    true,
+                );
+            }
+        }
+    }
+    let object_locked = get("object-src")
+        .or_else(|| get("default-src"))
+        .is_some_and(|v| v == ["'none'"]);
+    if !object_locked {
+        push("object-src is not 'none'", false);
+    }
+    if get("base-uri").is_none() {
+        push("base-uri is not restricted", false);
     }
     out
 }
@@ -491,12 +633,72 @@ Access-Control-Allow-Credentials: true\r\n\r\n<title>Index of /</title>";
         assert!(assess(&svc(false), &redirect).is_empty());
 
         let page = parse_response(
-            b"HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=31536000\r\n\
-Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\n\
+            b"HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\n\
+Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'\r\n\
 X-Content-Type-Options: nosniff\r\nSet-Cookie: sid=1; Secure; HttpOnly; SameSite=Lax\r\n\r\nok",
         )
         .unwrap();
         assert!(assess(&svc(true), &page).is_empty());
+    }
+
+    #[test]
+    fn csp_strength() {
+        let issues = |p: &str| -> Vec<&str> { csp_weaknesses(p).iter().map(|w| w.issue).collect() };
+        assert!(
+            issues("default-src 'none'; script-src 'self'; object-src 'none'; base-uri 'self'")
+                .is_empty()
+        );
+        let weak = csp_weaknesses("default-src * 'unsafe-inline' 'unsafe-eval'");
+        assert!(weak.iter().any(|w| w.allows_script));
+        assert_eq!(
+            weak.len(),
+            5,
+            "{:?}",
+            issues("default-src * 'unsafe-inline' 'unsafe-eval'")
+        );
+        // A nonce neutralizes 'unsafe-inline' (CSP2 back-compat pattern).
+        assert!(
+            !csp_weaknesses(
+                "script-src 'nonce-abc' 'unsafe-inline'; object-src 'none'; base-uri 'none'"
+            )
+            .iter()
+            .any(|w| w.allows_script)
+        );
+        assert!(issues("frame-ancestors 'none'").contains(&"no script-src or default-src"));
+    }
+
+    #[test]
+    fn redirects_hsts_and_cookie_attributes() {
+        let downgrade = parse_response(
+            b"HTTP/1.1 302 Found\r\nLocation: http://app.corp/login\r\n\
+Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n\r\n",
+        )
+        .unwrap();
+        let ids: Vec<String> = assess(&svc(true), &downgrade)
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect();
+        assert_eq!(ids, ["https-downgrade-redirect"]);
+
+        let page = parse_response(
+            b"HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=31536000\r\n\
+Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'\r\n\
+X-Content-Type-Options: nosniff\r\nSet-Cookie: token=secure-httponly; Path=/\r\n\r\nok",
+        )
+        .unwrap();
+        let findings = assess(&svc(true), &page);
+        let ids: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(ids.contains(&"hsts-no-includesubdomains"), "{ids:?}");
+        // The value "secure-httponly" must not satisfy the attribute checks.
+        let cookie = findings
+            .iter()
+            .find(|f| f.rule_id == "insecure-cookie")
+            .expect("cookie finding");
+        assert!(
+            cookie.title.contains("Secure, HttpOnly, SameSite"),
+            "{}",
+            cookie.title
+        );
     }
 
     #[test]

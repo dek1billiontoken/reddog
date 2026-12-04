@@ -51,7 +51,10 @@ fn rank(id: &str) -> u8 {
     }
 }
 
+/// `scanner` names the reporting scanner (`deps`, `image`, `binaries`) so
+/// the same CVE in a lockfile and in an image stay distinct findings.
 pub fn build_findings(
+    scanner: &str,
     packages: &[Package],
     ids_per_package: &[Vec<String>],
     vulns: &HashMap<String, Vuln>,
@@ -108,7 +111,7 @@ pub fn build_findings(
             };
             out.push(
                 Finding::new(
-                    SCANNER,
+                    scanner,
                     v.id.clone(),
                     Category::Vulnerability,
                     severity,
@@ -135,6 +138,7 @@ pub fn build_findings(
 /// Queries OSV for packages in supported ecosystems. Returns findings plus non-fatal warnings
 /// (advisories that could not be fetched).
 pub async fn scan(
+    scanner: &str,
     http: &HttpClient,
     osv_url: &str,
     packages: &[Package],
@@ -159,12 +163,13 @@ pub async fn scan(
     let ids = client.query_batch(&queries).await?;
     let all: HashSet<String> = ids.iter().flatten().cloned().collect();
     let (vulns, errors) = client.fetch_all(all).await;
-    Ok((build_findings(&packages, &ids, &vulns), errors))
+    Ok((build_findings(scanner, &packages, &ids, &vulns), errors))
 }
 
 /// Matches packages against a local offline OSV database in `intel_dir`.
 /// Returns `Ok(None)` when no offline OSV data exists in `intel_dir`.
 pub fn scan_offline(
+    scanner: &str,
     intel_dir: &Path,
     packages: &[Package],
 ) -> Result<Option<(Vec<Finding>, Vec<String>)>> {
@@ -175,7 +180,10 @@ pub fn scan_offline(
         return Ok(Some((Vec::new(), warnings)));
     }
     let ids = db.match_packages(packages);
-    Ok(Some((build_findings(packages, &ids, &db.vulns), warnings)))
+    Ok(Some((
+        build_findings(scanner, packages, &ids, &db.vulns),
+        warnings,
+    )))
 }
 
 #[cfg(test)]
@@ -219,7 +227,7 @@ mod tests {
             "GHSA-bbbb".into(),
             "RUSTSEC-2026-1".into(),
         ]];
-        let f = build_findings(&[pkg], &ids, &vulns);
+        let f = build_findings(SCANNER, &[pkg], &ids, &vulns);
         let got: Vec<(&str, Severity)> =
             f.iter().map(|f| (f.rule_id.as_str(), f.severity)).collect();
         assert_eq!(
@@ -247,7 +255,7 @@ mod tests {
             license: None,
             purl_qualifiers: None,
         }];
-        assert!(scan_offline(dir.path(), &pkgs).unwrap().is_none());
+        assert!(scan_offline(SCANNER, dir.path(), &pkgs).unwrap().is_none());
 
         let osv_dir = dir.path().join("osv");
         std::fs::create_dir_all(&osv_dir).unwrap();
@@ -257,7 +265,7 @@ mod tests {
         )
         .unwrap();
 
-        let (findings, warnings) = scan_offline(dir.path(), &pkgs).unwrap().unwrap();
+        let (findings, warnings) = scan_offline(SCANNER, dir.path(), &pkgs).unwrap().unwrap();
         assert!(warnings.is_empty());
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule_id, "GHSA-35jh-r3h4-6jhm");

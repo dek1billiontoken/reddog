@@ -25,6 +25,8 @@ pub struct ScanRequest {
     pub ssh: Vec<String>,
     /// Container image references (code/all modes).
     pub images: Vec<String>,
+    /// Local `docker save` / OCI layout archives (code/all modes).
+    pub image_archives: Vec<PathBuf>,
     pub sbom_format: SbomFormat,
     pub ports: String,
     pub authorized: bool,
@@ -64,6 +66,7 @@ impl ScanRequest {
             targets: Vec::new(),
             ssh: Vec::new(),
             images: Vec::new(),
+            image_archives: Vec::new(),
             sbom_format: SbomFormat::Cyclonedx,
             ports: "top".into(),
             authorized: false,
@@ -153,11 +156,16 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
     if host_scan && req.targets.is_empty() && req.ssh.is_empty() {
         bail!("host mode needs at least one --target or --ssh");
     }
-    if code_scan && req.paths.is_empty() && req.images.is_empty() {
-        bail!("code mode needs at least one --path or --image");
+    if code_scan && req.paths.is_empty() && req.images.is_empty() && req.image_archives.is_empty() {
+        bail!("code mode needs at least one --path, --image or --image-archive");
     }
     for image in &req.images {
         validate_image_ref(image)?;
+    }
+    for archive in &req.image_archives {
+        if !archive.is_file() {
+            bail!("image archive {} is not a file", archive.display());
+        }
     }
     for p in &req.paths {
         if !p.is_dir() {
@@ -255,6 +263,11 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         } else {
             Vec::new()
         },
+        image_archives: if code_scan {
+            req.image_archives.clone()
+        } else {
+            Vec::new()
+        },
         license: cfg.license.clone(),
         sbom_format: req.sbom_format,
         artifact_dir: out_dir.clone(),
@@ -263,7 +276,6 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         intel_dir: intel_dir.clone(),
         trivy_cache_dir: cfg.trivy_cache_dir.clone(),
         nuclei_templates: cfg.nuclei_templates.clone(),
-        external,
         git_depth: req.git_depth,
     };
     let (runs, mut findings) = scanners::run_all(&ctx, req.quiet).await;
@@ -307,6 +319,11 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
     let mut scope: Vec<String> = req.paths.iter().map(|p| p.display().to_string()).collect();
     if code_scan {
         scope.extend(req.images.iter().map(|i| format!("image:{i}")));
+        scope.extend(
+            req.image_archives
+                .iter()
+                .map(|p| format!("image-archive:{}", p.display())),
+        );
     }
     if host_scan {
         scope.extend(req.targets.iter().cloned());

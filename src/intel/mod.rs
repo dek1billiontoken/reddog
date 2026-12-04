@@ -9,6 +9,7 @@ pub mod exploit;
 pub mod http;
 pub mod offline_osv;
 pub mod osv;
+pub mod registry;
 pub mod sync;
 
 pub const DEFAULT_OSV_URL: &str = "https://api.osv.dev";

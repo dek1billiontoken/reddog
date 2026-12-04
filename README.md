@@ -9,7 +9,7 @@
 | mode | สแกนอะไร |
 |---|---|
 | `host` (เครื่อง) | TCP ports + บริการเสี่ยง, probe บริการที่ไม่มี auth (Redis/Docker API/Elasticsearch/…), TLS certificate + **SSLv3/TLS 1.0/1.1/cipher อ่อน** (raw handshake), HTTP security headers/cookies/CORS/ไฟล์อ่อนไหว, audit ภายในเครื่องผ่าน SSH |
-| `code` (source code / supply chain) | Secrets (working tree + **git history**), **SAST**, **IaC** (Dockerfile/compose/k8s), **CVE ของ dependency** (lockfile → OSV), **license compliance**, **SBOM** CycloneDX/SPDX, container image (`--image`, ต้อง `--with-external`) |
+| `code` (source code / supply chain) | Secrets (working tree + **git history**), **SAST**, **IaC** (Dockerfile/compose/k8s), **CVE ของ dependency** (lockfile → OSV), **license compliance**, **SBOM** CycloneDX/SPDX, container image built-in (`--image` ดึงจาก registry / `--image-archive` ไฟล์ `docker save`), **binary SCA** (Go, Rust cargo-auditable, JAR/WAR, .NET) |
 | `all` | ทั้งสองอย่าง (รันพร้อมกัน) |
 
 ผลลัพธ์รวมเป็นโมเดลเดียว (severity, fingerprint คงที่, remediation, **KEV/EPSS**) แล้วออกเป็น **JSON / SARIF 2.1.0 / HTML** ในโฟลเดอร์ `reddog-reports/<scan-id>/`
@@ -81,12 +81,15 @@ reddog จึงทำ scanner หลักทั้งหมดเป็น **b
 |---|---|---|---|
 | secrets | code | built-in | ✅ |
 | git-history | code | built-in (เรียก `git log` แบบปิด pager/fsmonitor/external diff) | ✅ |
-| sast | code | built-in rule pack (JS/TS, Python, Go, Java, PHP, C#, Rust) | ✅ |
+| sast | code | built-in rule pack (JS/TS, Python, Go, Java, PHP, C#, Rust) + taint data-flow ในไฟล์ (JS/TS, Python, Java, Go, PHP, C#) | ✅ |
+| image | code | built-in: ดึง image แบบ anonymous (ตรวจ sha256 ทุก layer) หรืออ่าน `docker save`/OCI archive → dpkg/apk + lockfile ใน image → OSV | ✅ (เมื่อให้ `--image`/`--image-archive`) |
+| binaries | code | built-in: Go buildinfo, cargo-auditable, JAR/WAR/EAR (pom.properties, JAR ซ้อน), .NET `*.deps.json` → OSV | ✅ |
 | iac | code | built-in (Dockerfile, docker-compose, Kubernetes) | ✅ |
 | deps | code | inventory จาก lockfile และซอร์ส + OSV | ✅ (ออนไลน์หรือใช้ฐาน OSV ในเครื่อง) |
 | license | code | built-in (LICENSE/COPYING, SPDX header, license ใน lockfile) | ✅ |
 | sbom | code | built-in (CycloneDX 1.6 / SPDX 2.3 พร้อม purl) | ✅ |
-| ports, web, tls | host | built-in | ✅ |
+| ports, web, tls | host | built-in (web: HSTS/CSP strength, redirect HTTP→HTTPS/downgrade, cookie, CORS) | ✅ |
+| udp | host | built-in (DNS open resolver/version, NTP monlist/mode 6, SNMP `public`, SSDP, memcached) | ✅ |
 | ssh-audit | host | OpenSSH client (key auth) | ✅ |
 | semgrep | code | `semgrep` / `semgrep/semgrep:1.187.0` | opt-in |
 | trivy-fs, trivy-image | code | `trivy` / `aquasec/trivy:0.76.2` | opt-in |
@@ -123,8 +126,12 @@ reddog intel sync --path . --out ./offline-intel
 reddog intel sync --sbom reddog-reports/<id>/sbom-src-app.cdx.json --out ./offline-intel
 reddog intel status --intel-dir ./offline-intel
 
-# Container image + SBOM แบบ SPDX (image ต้องใช้ Trivy จึงต้อง opt-in)
-reddog scan -m code --image registry.corp.local/team/api:1.4.2 --sbom-format spdx-json --with-external
+# Container image + SBOM แบบ SPDX (built-in: ดึง manifest/layer แบบ anonymous, ไม่รันอะไรจาก image)
+reddog scan -m code --image registry.corp.local/team/api:1.4.2 --sbom-format spdx-json
+
+# Image ส่วนตัวหรือเครื่อง offline: export ด้วย docker save แล้วสแกนไฟล์
+docker save team/api:1.4.2 -o api.tar
+reddog scan -m code --image-archive api.tar --offline --intel-dir ./offline-intel
 
 # ทั้งหมด
 reddog scan -m all -p . -t app.corp.local --authorized --ports top
@@ -184,19 +191,19 @@ Inventory แบบออฟไลน์อ่านหลักฐานใน 
 |---|---|---|---|
 | CVE ของ dependency (lockfile) | ✅ `deps` built-in + OSV | ✅ | Black Duck มีฐาน BDSA ของตัวเอง; OSV รวม GHSA/PyPA/RustSec/Go/NVD alias |
 | ลำดับความสำคัญตามการโจมตีจริง | ✅ CISA KEV + EPSS ทุก finding ที่มี CVE, `--fail-on-kev` | ✅ | |
-| Container image (OS + app packages) | ⚠️ `trivy-image` (opt-in) | ✅ | ส่วนเดียวที่ยังพึ่ง engine ภายนอก |
+| Container image (OS + app packages) | ✅ `image` built-in (Debian/Ubuntu/Alpine + lockfile ใน image) | ✅ | RPM distro (RHEL/Fedora/Amazon Linux) ยังไม่รองรับ — ใช้ `trivy-image` (opt-in) |
 | License compliance + policy | ✅ `license` built-in + `[license]` | ✅ | Black Duck มี legal report และ obligation tracking ละเอียดกว่า |
 | SBOM CycloneDX / SPDX | ✅ `sbom` built-in (purl) | ✅ | |
 | Policy, ข้อยกเว้นมีวันหมดอายุ, baseline | ✅ `reddog.toml`, `--baseline` | ✅ | Black Duck มี approval workflow บน UI |
 | CI gate | ✅ exit code + SARIF | ✅ | |
-| SAST | ⚠️ `sast` rule pack แบบ regex (Semgrep opt-in) | ➕ Coverity (ขายแยก) | ยังไม่มี data-flow/taint analysis |
+| SAST | ⚠️ `sast` rule pack + taint ภายในไฟล์ (Semgrep opt-in) | ➕ Coverity (ขายแยก) | ยังไม่ตาม flow ข้ามฟังก์ชัน/ข้ามไฟล์ |
 | Secrets (รวม git history) | ✅ `secrets` + `git-history` built-in | ⚠️ จำกัด | |
 | IaC / Dockerfile / k8s | ✅ `iac` built-in | ⚠️ จำกัด | |
 | สแกนเครื่อง / network / TLS / web | ✅ host mode (รวม legacy TLS probe) | ❌ | นอกขอบเขต Black Duck |
 | AI agent (`--json` CLI) + guardrail | ✅ | ❌ | |
 | ไม่ต้องรันโค้ด scanner ของบุคคลที่สาม | ✅ ค่าเริ่มต้น | ❌ agent ของผู้ขาย | |
 | Snippet scanning (โค้ด copy-paste) | ❌ | ✅ | ต้องใช้ knowledge base ขนาดใหญ่ ไม่มีของ open source เทียบได้ |
-| Binary analysis (ไฟล์ไม่มี manifest) | ❌ (เฉพาะ image ผ่าน Trivy opt-in) | ✅ | |
+| Binary analysis (ไฟล์ไม่มี manifest) | ⚠️ `binaries` (metadata ที่ฝังในไฟล์: Go, cargo-auditable, JAR, .NET) | ✅ | ไม่มี signature matching สำหรับ C/C++ ที่ไม่มี metadata |
 | Dashboard กลางหลายทีม / RBAC | ❌ ไฟล์รายงาน (ส่งต่อเข้า DefectDojo/GitHub ผ่าน SARIF ได้) | ✅ | |
 | ค่าใช้จ่าย | ฟรี | License เชิงพาณิชย์ | |
 
@@ -226,13 +233,20 @@ Inventory แบบออฟไลน์อ่านหลักฐานใน 
 
 ## ข้อจำกัด
 
-- `sast` เป็น rule แบบบรรทัด (regex) — จับรูปแบบอันตรายที่เห็นชัด ไม่ตาม data-flow; ข้ามบรรทัดด้วย comment `reddog:ignore`
+- `sast` = rule แบบบรรทัด (regex) + taint ภายในไฟล์ (heuristic lexer ไม่ใช่ parser เต็ม): ตามตัวแปรใน scope ของฟังก์ชัน
+  ไม่ตามข้ามฟังก์ชัน/ข้ามไฟล์ และไม่เข้าใจ alias; ข้ามบรรทัดด้วย comment `reddog:ignore`
+- `image` รองรับ dpkg (รวม distroless `status.d`) และ apk; RPM, layer แบบ zstd และ image ที่ต้อง login ยังไม่รองรับ
+  (image ส่วนตัวให้ใช้ `docker save` + `--image-archive`); advisory ของ Debian/Ubuntu ใน OSV รวมรายการที่ distro
+  ยังไม่ออก fix จึงมีจำนวน finding มาก; `--offline` เทียบเวอร์ชัน dpkg/apk ด้วยตัวเปรียบเทียบทั่วไป อาจคลาดเคลื่อนกับ epoch/`~`
+- `binaries` อ่านเฉพาะ metadata ที่ฝังในไฟล์ (Go ≥1.18, Rust ที่ build ด้วย cargo-auditable, JAR ที่มี pom.properties/MANIFEST,
+  `.deps.json`) และข้ามไฟล์ที่ `.gitignore` ไว้ (เช่น `target/`, `dist/`) เว้นแต่ใช้ `--include-ignored`
 - `deps` ส่งเฉพาะ ecosystem ที่รองรับไปยัง OSV ออนไลน์ และใช้รายการ inventory ทั้งหมดเมื่อจับคู่กับฐาน OSV ในเครื่อง เวอร์ชันต้องมีหลักฐานแน่นอน
 - `license` ใช้ LICENSE, SPDX header และข้อมูล license จาก inventory ในเครื่อง
 - legacy TLS probe ส่ง ClientHello ดิบแล้วอ่าน ServerHello แรก — ยืนยันว่าเซิร์ฟเวอร์ "ยอม" protocol/cipher แต่ไม่ได้ทำ handshake จนจบ
 - CVE จาก nmap/vulners (opt-in) เป็นการจับคู่จากเวอร์ชัน (อาจ false positive ถ้า distro backport patch)
 - `ssh-audit` รองรับเฉพาะ Linux/POSIX; การตรวจที่ต้องใช้สิทธิ์ root จะข้ามถ้าไม่มี passwordless sudo
-- ยังไม่มี UDP scan (ทั้ง built-in และ nmap ใช้ TCP connect `-sT`)
+- `udp` ส่ง probe เฉพาะบริการที่รู้จัก (53, 123, 161, 1900, 11211) — UDP ไม่มี handshake จึงรายงานเฉพาะบริการที่ตอบกลับ
+  ไม่ใช่ port scan ทั่วไป (port ที่ filtered กับ closed แยกไม่ออก); `nmap` ยังใช้ TCP connect `-sT`
 
 ## พัฒนา
 

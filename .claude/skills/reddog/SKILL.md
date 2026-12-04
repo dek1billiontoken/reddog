@@ -14,8 +14,8 @@ Progress goes to stderr; `--json` prints a compact summary on stdout. Never inte
 reddog doctor --json
 ```
 
-Default scanners are all built-in (secrets, git-history, sast, iac, deps, license, sbom, ports, web, tls, ssh-audit) and need nothing installed.
-Third-party engines (semgrep, trivy-fs, trivy-image, gitleaks, nmap, nuclei) are **opt-in** (`--with-external`) because running external scanner code is itself a supply-chain risk. Only add `--with-external` when the user asks for it or needs container-image CVEs.
+Default scanners are all built-in (secrets, git-history, sast with taint data-flow, iac, deps, license, image, binaries, sbom, ports, udp, web, tls, ssh-audit) and need nothing installed.
+Third-party engines (semgrep, trivy-fs, trivy-image, gitleaks, nmap, nuclei) are **opt-in** (`--with-external`) because running external scanner code is itself a supply-chain risk. Only add `--with-external` when the user asks for it, or for RPM-based images (RHEL/Fedora/Amazon Linux), which the built-in `image` scanner does not cover.
 `deps` and KEV/EPSS enrichment fetch advisory data from OSV/CISA/FIRST over HTTPS; use `--offline` on air-gapped machines or when the user forbids outbound traffic.
 
 ## 2. Pick the mode
@@ -23,7 +23,8 @@ Third-party engines (semgrep, trivy-fs, trivy-image, gitleaks, nmap, nuclei) are
 | User wants | Command |
 |---|---|
 | source code / repo | `reddog scan -m code -p <dir> --json -q` (secrets + history, SAST, IaC, dependency CVEs, licenses, SBOM) |
-| container image | `reddog scan -m code --image <registry/name:tag> --with-external --json -q` (needs Trivy/Docker) |
+| container image | `reddog scan -m code --image <registry/name:tag> --json -q` (anonymous pull, built-in) |
+| private / offline image | `docker save <img> -o img.tar` then `reddog scan -m code --image-archive img.tar --json -q` |
 | machines / IPs / URLs | `reddog scan -m host -t <ip|cidr|host> --authorized --json -q` |
 | credentialed Linux audit | add `--ssh user@host` (key auth only; `--ssh-trivy` for package CVEs) |
 | everything | `reddog scan -m all -p <dir> -t <host> --authorized --json -q` |

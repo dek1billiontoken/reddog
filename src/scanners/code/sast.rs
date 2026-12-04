@@ -436,6 +436,8 @@ pub fn scan(roots: &[PathBuf], include_ignored: bool) -> anyhow::Result<Vec<Find
             }
             if let Some(text) = walk::read_text(&path) {
                 findings.extend(scan_text(&display, &text));
+                // Source-to-sink data flow complements the line rules.
+                findings.extend(super::taint::analyze(&display, &text));
             }
         }
     }

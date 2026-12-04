@@ -5,6 +5,7 @@ pub mod ssh_audit;
 pub mod targets;
 pub mod tls;
 pub mod tls_legacy;
+pub mod udp;
 pub mod web;
 
 use crate::runner::{self, Engine, Invocation, Tool};
@@ -28,6 +29,18 @@ pub async fn run_ports(ctx: &ScanContext, open_out: &mut Vec<OpenPort>) -> ScanR
     .await;
     *open_out = open;
     Ok(Outcome::new("builtin", findings))
+}
+
+pub async fn run_udp(ctx: &ScanContext) -> ScanResult {
+    if ctx.targets.is_empty() {
+        return Err(ScanError::Skip(
+            "no network targets given (--target)".into(),
+        ));
+    }
+    Ok(Outcome::new(
+        "builtin",
+        udp::scan(&ctx.targets, ctx.concurrency, ctx.connect_timeout).await,
+    ))
 }
 
 pub async fn run_web(

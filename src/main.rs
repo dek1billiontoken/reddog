@@ -134,9 +134,14 @@ struct ScanArgs {
     /// Credentialed SSH audit target: [user@]host[:port] or ssh_config alias (repeatable).
     #[arg(long = "ssh")]
     ssh: Vec<String>,
-    /// Container image to scan for CVEs, secrets and licenses (repeatable; code/all mode).
+    /// Container image reference pulled anonymously from its registry and
+    /// inventoried natively (repeatable; code/all mode).
     #[arg(long = "image")]
     images: Vec<String>,
+    /// Local `docker save` or OCI layout archive (.tar/.tar.gz) to inventory
+    /// (repeatable; code/all mode). Works offline and for private images.
+    #[arg(long = "image-archive")]
+    image_archives: Vec<PathBuf>,
     /// SBOM document format written by the `sbom` scanner.
     #[arg(long, value_enum, default_value = "cyclonedx")]
     sbom_format: scanners::SbomFormat,
@@ -208,7 +213,7 @@ struct ScanArgs {
     /// Upper bound on hosts after CIDR expansion.
     #[arg(long, default_value_t = 256)]
     max_hosts: usize,
-    /// Also scan files ignored by .gitignore (built-in secrets scanner).
+    /// Also scan files ignored by .gitignore (e.g. build output for `binaries`).
     #[arg(long)]
     include_ignored: bool,
     /// Run `trivy rootfs` on SSH targets that have trivy installed.
@@ -472,7 +477,8 @@ async fn scan(a: ScanArgs) -> Result<ExitCode> {
         a.paths
     } else if !cfg.paths.is_empty() {
         cfg.paths.iter().map(PathBuf::from).collect()
-    } else if a.images.is_empty() && cfg.container_images.is_empty() {
+    } else if a.images.is_empty() && a.image_archives.is_empty() && cfg.container_images.is_empty()
+    {
         vec![PathBuf::from(".")]
     } else {
         // Image-only scans must not silently include the working directory.
@@ -496,6 +502,7 @@ async fn scan(a: ScanArgs) -> Result<ExitCode> {
     } else {
         a.images
     };
+    req.image_archives = a.image_archives;
     req.sbom_format = a.sbom_format;
     req.ports = a
         .ports

@@ -169,9 +169,36 @@ impl HttpClient {
     }
 
     pub async fn get(&self, url: &str) -> Result<Response> {
+        self.get_with(url, &[], self.max_body).await
+    }
+
+    /// GET with extra request headers (e.g. registry `Accept`/`Authorization`)
+    /// and a per-call response cap. `Authorization` is dropped when a redirect
+    /// leaves the original host, so a token never reaches a blob CDN.
+    pub async fn get_with(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_body: usize,
+    ) -> Result<Response> {
+        for (k, v) in headers {
+            if k.is_empty()
+                || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || v.bytes().any(|b| b.is_ascii_control())
+            {
+                bail!("invalid request header {k}");
+            }
+        }
+        let origin = Url::parse(url)?.host;
         let mut current = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
-            let resp = self.request("GET", &current, None).await?;
+            let same_host = Url::parse(&current)?.host == origin;
+            let hdrs: Vec<(&str, &str)> = headers
+                .iter()
+                .copied()
+                .filter(|(k, _)| same_host || !k.eq_ignore_ascii_case("authorization"))
+                .collect();
+            let resp = self.request("GET", &current, None, &hdrs, max_body).await?;
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 let loc = resp
                     .header("location")
@@ -190,8 +217,14 @@ impl HttpClient {
     }
 
     pub async fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<Response> {
-        self.request("POST", url, Some(serde_json::to_vec(body)?))
-            .await
+        self.request(
+            "POST",
+            url,
+            Some(serde_json::to_vec(body)?),
+            &[],
+            self.max_body,
+        )
+        .await
     }
 
     fn bypass_proxy(&self, host: &str) -> bool {
@@ -201,7 +234,14 @@ impl HttpClient {
             .any(|n| n == "*" || h == *n || h.ends_with(&format!(".{n}")))
     }
 
-    async fn request(&self, method: &str, url: &str, body: Option<Vec<u8>>) -> Result<Response> {
+    async fn request(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<Vec<u8>>,
+        headers: &[(&str, &str)],
+        max_body: usize,
+    ) -> Result<Response> {
         let u = Url::parse(url)?;
         let work = async {
             let tcp = match &self.proxy {
@@ -223,7 +263,7 @@ impl HttpClient {
                 .with_context(|| {
                     format!("TLS handshake with {} (certificate validated)", u.host)
                 })?;
-            exchange(tls, method, &u, body.as_deref(), self.max_body).await
+            exchange(tls, method, &u, body.as_deref(), headers, max_body).await
         };
         tokio::time::timeout(self.timeout, work)
             .await
@@ -262,17 +302,28 @@ async fn exchange<S>(
     method: &str,
     u: &Url,
     body: Option<&[u8]>,
+    headers: &[(&str, &str)],
     max_body: usize,
 ) -> Result<Response>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let accept = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
+        .map_or("application/json", |(_, v)| v);
     let mut req = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: reddog/{}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: reddog/{}\r\nAccept: {accept}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         u.path,
         u.authority(),
         env!("CARGO_PKG_VERSION")
     );
+    // Header names/values were validated in `get_with` (no CR/LF injection).
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("accept") {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
     if let Some(b) = body {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
