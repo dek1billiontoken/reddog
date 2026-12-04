@@ -1,8 +1,10 @@
-# reddog
+<p align="center">
+  <img src="./assets/reddog.png" alt="มาสคอต reddog หมาแดงยิ้มกวนสไตล์การ์ตูนย้อนยุค" width="200">
+</p>
 
-![มาสคอต reddog หมาแดงยิ้มกวนสไตล์การ์ตูนย้อนยุค](./assets/reddog.png)
+<h1 align="center">reddog</h1>
 
-[ดาวน์โหลดโลโก้ PNG พื้นหลังโปร่งใส](assets/reddog.png)
+<p align="center"><a href="assets/reddog.png">ดาวน์โหลดโลโก้ PNG พื้นหลังโปร่งใส</a></p>
 
 เครื่องมือ Vulnerability Assessment ระดับองค์กร เขียนด้วย Rust — เลือกสแกนได้ 3 แบบ
 
