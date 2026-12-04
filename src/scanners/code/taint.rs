@@ -473,6 +473,15 @@ fn call_name_matches(found: &str, expected: &str) -> bool {
             .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(expected))
 }
 
+/// `RegExp.prototype.exec` / `/pattern/.exec()` match strings; they never run a
+/// shell, so the bare `exec` name must not treat them as command sinks.
+fn regex_exec(s: &str) -> bool {
+    if s.contains("RegExp(") {
+        return true;
+    }
+    s.find(".exec(").is_some_and(|i| s[..i].contains('/'))
+}
+
 /// Command sinks. `sink_matches` and `sink_arguments` must use the same list,
 /// or a matched sink yields no argument span and the flow is dropped.
 const PY_COMMAND: &[&str] = &[
@@ -488,11 +497,17 @@ const PY_COMMAND: &[&str] = &[
 /// Bare `exec` is excluded (RegExp.prototype.exec); destructured
 /// `execSync`/`spawnSync` are distinctive enough to match unqualified.
 const JS_COMMAND: &[&str] = &[
+    // Bare names cover destructured/aliased imports such as
+    // `const { exec } = require("child_process")`.
+    "exec",
+    "execSync",
+    "execFile",
+    "execFileSync",
+    "spawn",
+    "spawnSync",
     "child_process.exec",
     "child_process.execSync",
     "child_process.spawn",
-    "execSync",
-    "spawnSync",
 ];
 
 fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
@@ -519,7 +534,7 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
         }
         "command" => match l {
             Lang::Py => function(PY_COMMAND),
-            Lang::Js => function(JS_COMMAND),
+            Lang::Js => function(JS_COMMAND) && !regex_exec(s),
             Lang::Php => function(&["exec", "system", "shell_exec", "passthru"]) || s.contains('`'),
             Lang::Java => s.contains("Runtime.getRuntime") || s.contains("ProcessBuilder("),
             Lang::Cs => s.contains("Process.Start("),
@@ -601,6 +616,16 @@ fn sink_arguments(k: &str, s: &str, l: Lang) -> String {
         return balanced_args(s, i + "response.getWriter().".len() + 5);
     }
     if k == "xss" && l == Lang::Py {
+        return s.to_string();
+    }
+    // JS XSS sinks: `res.send(x)` / `res.write(x)` / `document.write(x)` carry
+    // the payload as an argument; `el.innerHTML = x` carries it on the line.
+    if k == "xss" && l == Lang::Js {
+        for call in ["res.send(", "res.write(", "document.write("] {
+            if let Some(i) = s.find(call) {
+                return balanced_args(s, i + call.len() - 1);
+            }
+        }
         return s.to_string();
     }
     let names = match k {
@@ -784,6 +809,32 @@ mod tests {
             .is_empty()
         );
     }
+    #[test]
+    fn javascript_xss_sinks_read_their_argument() {
+        let sink = "function h(req,res) {\nconst name=req.query.name;\nres.send(name);\n}\n";
+        assert!(ids("a.js", sink).contains(&"taint.js.xss".to_string()));
+        let inner = "function h(req,res) {\nconst name=req.query.name;\nel.innerHTML=name;\n}\n";
+        assert!(ids("a.js", inner).contains(&"taint.js.xss".to_string()));
+        let safe = "function h(req,res) {\nconst name=req.query.name;\nconst clean=escapeHtml(name);\nres.send(clean);\n}\n";
+        assert!(analyze("a.js", safe).is_empty(), "{:?}", ids("a.js", safe));
+    }
+
+    #[test]
+    fn destructured_child_process_calls_are_traced() {
+        let destructured = "const { exec } = require(\"child_process\");\nfunction h(req,res) {\nconst cmd=req.query.cmd;\nexec(cmd);\n}\n";
+        assert!(
+            ids("a.js", destructured).contains(&"taint.js.command-injection".to_string()),
+            "{:?}",
+            ids("a.js", destructured)
+        );
+        let namespaced = "const cp = require(\"child_process\");\nfunction h(req,res) {\nconst cmd=req.query.cmd;\ncp.exec(cmd);\n}\n";
+        assert!(
+            ids("a.js", namespaced).contains(&"taint.js.command-injection".to_string()),
+            "{:?}",
+            ids("a.js", namespaced)
+        );
+    }
+
     #[test]
     fn formatting_is_not_parameterization() {
         for s in [
