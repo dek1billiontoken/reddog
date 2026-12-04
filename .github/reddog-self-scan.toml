@@ -7,6 +7,18 @@ location = "bench/fixtures/secrets-app/.env"
 reason = "Synthetic credentials verified by reddog bench."
 
 [[suppress]]
+location = "bench/corpus/"
+reason = "Deliberately vulnerable detection-quality corpus measured by reddog bench."
+
+[[suppress]]
+fingerprint = "5ff0dc33d6aefd25034c1fb0492c7fcc"
+reason = "gitleaks: synthetic ARG token in the Dockerfile rule unit test (iac.rs)."
+
+[[suppress]]
+fingerprint = "247525f61789815b88eae75d7da1ec0d"
+reason = "gitleaks: synthetic JWT_SECRET in the dotenv rule unit test (secrets.rs)."
+
+[[suppress]]
 fingerprint = "e9565294f02ac16f46db2e18572f4e34"
 reason = "Synthetic PEM header in the secret scanner unit test."
 

@@ -1,0 +1,302 @@
+# Detection-quality corpus for `reddog bench --manifest bench/corpus.toml`.
+#
+# One vulnerable and one safe fixture per language. Each vulnerable file lets
+# request data reach one dangerous sink; the safe twin does the same job with a
+# correct mitigation. Labels follow the intent of each case and were written
+# before scanning; a miss or a false positive is a scanner result to fix, not a
+# label to change. This suite measures; it is not a CI gate.
+
+[[fixture]]
+name = "js-vulnerable"
+path = "corpus/js/vulnerable"
+scanners = ["sast"]
+note = "JavaScript (Express): request data reaches a dangerous sink."
+
+[[fixture.expect]]
+rule_id = "taint.js.sqli"
+path = "sqli.js"
+
+[[fixture.expect]]
+rule_id = "taint.js.command-injection"
+path = "command.js"
+
+[[fixture.expect]]
+rule_id = "taint.js.path-traversal"
+path = "path.js"
+
+[[fixture.expect]]
+rule_id = "taint.js.ssrf"
+path = "ssrf.js"
+
+[[fixture.expect]]
+rule_id = "taint.js.xss"
+path = "xss.js"
+
+[[fixture.expect]]
+rule_id = "taint.js.code-injection"
+path = "eval.js"
+
+[[fixture.expect]]
+rule_id = "taint.js.open-redirect"
+path = "redirect.js"
+
+[[fixture]]
+name = "js-safe"
+path = "corpus/js/safe"
+scanners = ["sast"]
+note = "JavaScript (Express): the same handlers with a correct mitigation."
+expect = []
+
+[[fixture]]
+name = "py-vulnerable"
+path = "corpus/py/vulnerable"
+scanners = ["sast"]
+note = "Python (Flask): request data reaches a dangerous sink."
+
+[[fixture.expect]]
+rule_id = "taint.py.sqli"
+path = "sqli.py"
+
+[[fixture.expect]]
+rule_id = "taint.py.command-injection"
+path = "command.py"
+
+[[fixture.expect]]
+rule_id = "taint.py.path-traversal"
+path = "path.py"
+
+[[fixture.expect]]
+rule_id = "taint.py.ssrf"
+path = "ssrf.py"
+
+[[fixture.expect]]
+rule_id = "taint.py.xss"
+path = "xss.py"
+
+[[fixture.expect]]
+rule_id = "taint.py.code-injection"
+path = "eval.py"
+
+[[fixture.expect]]
+rule_id = "taint.py.open-redirect"
+path = "redirect.py"
+
+[[fixture.expect]]
+rule_id = "taint.py.unsafe-deserialization"
+path = "deserialize.py"
+
+[[fixture]]
+name = "py-safe"
+path = "corpus/py/safe"
+scanners = ["sast"]
+note = "Python (Flask): the same handlers with a correct mitigation."
+expect = []
+
+[[fixture]]
+name = "java-vulnerable"
+path = "corpus/java/vulnerable"
+scanners = ["sast"]
+note = "Java (Servlet): request data reaches a dangerous sink."
+
+[[fixture.expect]]
+rule_id = "taint.java.sqli"
+path = "sqli.java"
+
+[[fixture.expect]]
+rule_id = "taint.java.command-injection"
+path = "command.java"
+
+[[fixture.expect]]
+rule_id = "taint.java.path-traversal"
+path = "path.java"
+
+[[fixture.expect]]
+rule_id = "taint.java.ssrf"
+path = "ssrf.java"
+
+[[fixture.expect]]
+rule_id = "taint.java.xss"
+path = "xss.java"
+
+[[fixture.expect]]
+rule_id = "taint.java.open-redirect"
+path = "redirect.java"
+
+[[fixture.expect]]
+rule_id = "taint.java.unsafe-deserialization"
+path = "deserialize.java"
+
+[[fixture]]
+name = "java-safe"
+path = "corpus/java/safe"
+scanners = ["sast"]
+note = "Java (Servlet): the same handlers with a correct mitigation."
+expect = []
+
+[[fixture]]
+name = "go-vulnerable"
+path = "corpus/go/vulnerable"
+scanners = ["sast"]
+note = "Go (net/http): request data reaches a dangerous sink."
+
+[[fixture.expect]]
+rule_id = "taint.go.sqli"
+path = "sqli.go"
+
+[[fixture.expect]]
+rule_id = "taint.go.command-injection"
+path = "command.go"
+
+[[fixture.expect]]
+rule_id = "taint.go.path-traversal"
+path = "path.go"
+
+[[fixture.expect]]
+rule_id = "taint.go.ssrf"
+path = "ssrf.go"
+
+[[fixture.expect]]
+rule_id = "taint.go.xss"
+path = "xss.go"
+
+[[fixture.expect]]
+rule_id = "taint.go.open-redirect"
+path = "redirect.go"
+
+[[fixture]]
+name = "go-safe"
+path = "corpus/go/safe"
+scanners = ["sast"]
+note = "Go (net/http): the same handlers with a correct mitigation."
+expect = []
+
+[[fixture]]
+name = "php-vulnerable"
+path = "corpus/php/vulnerable"
+scanners = ["sast"]
+note = "PHP: request data reaches a dangerous sink."
+
+[[fixture.expect]]
+rule_id = "taint.php.sqli"
+path = "sqli.php"
+
+[[fixture.expect]]
+rule_id = "taint.php.command-injection"
+path = "command.php"
+
+[[fixture.expect]]
+rule_id = "taint.php.path-traversal"
+path = "path.php"
+
+[[fixture.expect]]
+rule_id = "taint.php.ssrf"
+path = "ssrf.php"
+
+[[fixture.expect]]
+rule_id = "taint.php.xss"
+path = "xss.php"
+
+[[fixture.expect]]
+rule_id = "taint.php.code-injection"
+path = "eval.php"
+
+[[fixture.expect]]
+rule_id = "taint.php.open-redirect"
+path = "redirect.php"
+
+[[fixture.expect]]
+rule_id = "taint.php.unsafe-deserialization"
+path = "deserialize.php"
+
+[[fixture]]
+name = "php-safe"
+path = "corpus/php/safe"
+scanners = ["sast"]
+note = "PHP: the same handlers with a correct mitigation."
+expect = []
+
+[[fixture]]
+name = "cs-vulnerable"
+path = "corpus/cs/vulnerable"
+scanners = ["sast"]
+note = "C# (ASP.NET): request data reaches a dangerous sink."
+
+[[fixture.expect]]
+rule_id = "taint.cs.sqli"
+path = "sqli.cs"
+
+[[fixture.expect]]
+rule_id = "taint.cs.command-injection"
+path = "command.cs"
+
+[[fixture.expect]]
+rule_id = "taint.cs.path-traversal"
+path = "path.cs"
+
+[[fixture.expect]]
+rule_id = "taint.cs.ssrf"
+path = "ssrf.cs"
+
+[[fixture.expect]]
+rule_id = "taint.cs.xss"
+path = "xss.cs"
+
+[[fixture.expect]]
+rule_id = "taint.cs.open-redirect"
+path = "redirect.cs"
+
+[[fixture.expect]]
+rule_id = "taint.cs.unsafe-deserialization"
+path = "deserialize.cs"
+
+[[fixture]]
+name = "cs-safe"
+path = "corpus/cs/safe"
+scanners = ["sast"]
+note = "C# (ASP.NET): the same handlers with a correct mitigation."
+expect = []
+
+[[fixture]]
+name = "secrets-vulnerable"
+path = "corpus/secrets/vulnerable"
+scanners = ["secrets"]
+note = "Synthetic credentials in source, config and key files."
+
+[[fixture.expect]]
+rule_id = "github-token"
+path = "deploy.js"
+
+[[fixture.expect]]
+rule_id = "gitlab-token"
+path = "ci.yml"
+
+[[fixture.expect]]
+rule_id = "slack-token"
+path = "notify.py"
+
+[[fixture.expect]]
+rule_id = "google-api-key"
+path = "maps.json"
+
+[[fixture.expect]]
+rule_id = "stripe-live-key"
+path = "billing.rb"
+
+[[fixture.expect]]
+rule_id = "private-key"
+path = "deploy_key.pem"
+
+[[fixture.expect]]
+rule_id = "generic-credential-assignment"
+path = "settings.py"
+
+[[fixture.expect]]
+rule_id = "dotenv-credential"
+path = "production.env"
+
+[[fixture]]
+name = "secrets-safe"
+path = "corpus/secrets/safe"
+scanners = ["secrets"]
+note = "Environment references, placeholders and documentation examples."
+expect = []

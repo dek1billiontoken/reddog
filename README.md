@@ -279,6 +279,22 @@ scanner ทุกตัวที่ fixture ระบุต้องรันห
 
 คะแนนบอกเพียงว่า scanner ยังทำงานตรงกับชุดตัวอย่างนี้ ไม่ใช่อัตรา false positive ของทั้งโปรแกรม ไม่ใช่ความแม่นยำบนโค้ดจริงหรือชุดมาตรฐานสาธารณะ และไม่ใช่การรับรองระดับองค์กร ไม่ครอบคลุม dependency, host หรือ network scanner
 
+### ชุดวัดคุณภาพการตรวจจับ (corpus)
+
+[bench/corpus.toml](bench/corpus.toml) วัด `sast` และ `secrets` แยกตามภาษาและชนิดช่องโหว่ ภาษาละสองชุด คือ `<lang>-vulnerable` ซึ่งมีช่องโหว่ที่ระบุ label ไว้ และ `<lang>-safe` ซึ่งเป็นโค้ดทำงานเดียวกันที่เขียนอย่างปลอดภัย (`expect = []`) ครอบคลุม JS, Python, Java, Go, PHP และ C# ในกลุ่ม SQLi, command injection, path traversal, SSRF, XSS, eval, open redirect และ deserialization เท่าที่ภาษานั้นมี ส่วน secrets มีทั้ง token รูปแบบเฉพาะของผู้ให้บริการและตัวอย่างที่ต้องไม่แจ้ง (อ้าง env, placeholder, ไฟล์ example)
+
+```bash
+cargo run --locked -- bench --manifest bench/corpus.toml
+```
+
+ตารางแสดงผลรายชุดและผลแยกตาม `rule_id` (JSON อยู่ที่ `classes`) เพื่อไม่ให้กลุ่มที่ทำได้ดีบังกลุ่มที่อ่อน ผลบน commit นี้คือ TP 51 / FP 0 / FN 0 (ก่อนปรับ scanner: recall 80.4%, precision 48.2%) ชุดนี้ไม่ใช่ CI gate เพราะโค้ดสังเคราะห์สั้นและตรงไปตรงมากว่าโค้ดจริง คะแนนเต็มบนชุดนี้ไม่ได้แปลว่าจะได้ผลเท่ากันบนโค้ดจริง
+
+ข้อจำกัดที่รู้แล้วของ taint analyzer ซึ่งเป็นการวิเคราะห์ทีละบรรทัดแบบ heuristic:
+
+- ไม่ติดตามข้ามฟังก์ชันหรือข้ามไฟล์
+- การตรวจ path แบบ `if (!p.startsWith(root)) return` ต้องอยู่บรรทัดเดียวกัน และ analyzer ไม่ตรวจว่า path ถูก normalize ก่อนหรือไม่
+- ค่าที่ได้จากการ lookup ในตารางหรือผลลัพธ์ของ sink ถือว่าไม่ปนเปื้อนแล้ว
+
 ## เทียบกับ Black Duck
 
 ### ตรวจ SCA และ SBOM แบบออฟไลน์
