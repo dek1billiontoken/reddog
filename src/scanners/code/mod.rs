@@ -7,6 +7,7 @@ pub mod image;
 pub mod inventory;
 pub mod license;
 mod manifest;
+pub mod obligations;
 pub mod sast;
 pub mod sbom;
 pub mod secrets;
@@ -270,12 +271,31 @@ pub async fn run_license(ctx: &ScanContext) -> ScanResult {
     let roots = ctx.paths.clone();
     let include_ignored = ctx.include_ignored;
     let policy = ctx.license.clone();
+    let packages = inv.packages.clone();
     let findings = tokio::task::spawn_blocking(move || {
-        license::scan(&roots, include_ignored, &inv.packages, &policy)
+        license::scan(&roots, include_ignored, &packages, &policy)
     })
     .await
     .map_err(|e| ScanError::Fail(e.into()))??;
-    Ok(Outcome::new("builtin", findings))
+    let mut outcome = Outcome::new("builtin", findings);
+    if !inv.packages.is_empty() {
+        let report = obligations::build(&inv.packages);
+        let project = ctx
+            .paths
+            .first()
+            .and_then(|p| p.canonicalize().ok())
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "source".into());
+        std::fs::create_dir_all(&ctx.artifact_dir).map_err(anyhow::Error::from)?;
+        let json = ctx.artifact_dir.join("license-obligations.json");
+        let bytes = serde_json::to_vec_pretty(&report).map_err(anyhow::Error::from)?;
+        std::fs::write(&json, bytes).map_err(anyhow::Error::from)?;
+        let notices = ctx.artifact_dir.join("THIRD-PARTY-NOTICES.md");
+        std::fs::write(&notices, obligations::notices_markdown(&report, &project))
+            .map_err(anyhow::Error::from)?;
+        outcome.artifacts.extend([json, notices]);
+    }
+    Ok(outcome)
 }
 
 pub async fn run_semgrep(ctx: &ScanContext) -> ScanResult {

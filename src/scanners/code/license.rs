@@ -268,7 +268,6 @@ fn risk_of(expr: &Expr) -> LicenseRisk {
 
 /// Risk of an SPDX identifier or expression: `OR` takes the least restrictive
 /// operand, `AND` and `WITH` the most restrictive.
-#[allow(dead_code)] // public query; reporting works on parsed operands
 pub fn classify(spdx_expr: &str) -> LicenseRisk {
     risk_of(&parse(spdx_expr))
 }
