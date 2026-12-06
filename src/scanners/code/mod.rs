@@ -6,6 +6,7 @@ pub mod iac;
 pub mod image;
 pub mod inventory;
 pub mod license;
+mod manifest;
 pub mod sast;
 pub mod sbom;
 pub mod secrets;
