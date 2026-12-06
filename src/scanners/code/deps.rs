@@ -124,6 +124,7 @@ pub fn build_findings(
                 )
                 .description(desc)
                 .remediation(remediation)
+                .fixed_versions(fixed)
                 .cves(cves_of(v))
                 .references(
                     std::iter::once(format!("https://osv.dev/vulnerability/{}", v.id))

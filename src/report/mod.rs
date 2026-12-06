@@ -1,6 +1,7 @@
 pub mod html;
 pub mod sarif;
 pub mod sbom_compare;
+pub mod upgrade;
 
 use std::path::{Path, PathBuf};
 

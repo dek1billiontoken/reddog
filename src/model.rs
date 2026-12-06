@@ -170,6 +170,10 @@ pub struct Finding {
     pub references: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+    /// Versions that fix a package advisory, as published by the advisory
+    /// database. Feeds the per-component upgrade plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_versions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<FindingStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +235,7 @@ impl Finding {
             cve: Vec::new(),
             references: Vec::new(),
             remediation: None,
+            fixed_versions: Vec::new(),
             status: None,
             exploit: None,
             triage: None,
@@ -248,6 +253,11 @@ impl Finding {
         if !r.trim().is_empty() {
             self.remediation = Some(r);
         }
+        self
+    }
+
+    pub fn fixed_versions(mut self, versions: Vec<String>) -> Self {
+        self.fixed_versions = versions;
         self
     }
 
@@ -355,6 +365,9 @@ pub struct Report {
     pub findings: Vec<Finding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<Gate>,
+    /// Per-component upgrade plan derived from package advisories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upgrades: Vec<crate::report::upgrade::UpgradeAdvice>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
