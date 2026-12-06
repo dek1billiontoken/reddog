@@ -143,6 +143,10 @@ reddog diff --base old/reddog-report.json --head new/reddog-report.json    # new
 ทุกรายการมี **triage** ในตัวรายงาน: `priority` (`now` / `soon` / `track`), `reasons` (CISA KEV, EPSS, secret หลุด)
 และ `duplicate_of` เมื่อ CVE เดียวกันถูกพบจากหลาย scanner (เช่น `deps` กับ `image`) — รายการซ้ำยังถูกเก็บไว้
 เพื่อให้ fingerprint/baseline/suppression คงที่ แต่ไม่ถูกนับในหน้ารายการหลักและ top issues
+
+รายงานยังมี `upgrades` (และตาราง "Upgrade plan" ในหน้า HTML): หนึ่งรายการต่อ component ที่มีช่องโหว่ บอกเวอร์ชัน
+ต่ำสุดที่แก้ advisory ทุกตัวที่มี fix (`recommended`), advisory ที่แก้ได้ (`resolves`) และที่ยังไม่มี fix (`unresolved`)
+โฟลเดอร์รายงานมี `license-obligations.json`, `THIRD-PARTY-NOTICES.md` (จาก `license`) และ `component-risk.json` (จาก `component-risk`)
 `findings` ซ่อนรายการซ้ำเป็นค่าเริ่มต้น ใช้ `--include-duplicates` เมื่อต้องการเห็นทั้งหมด
 
 ### Exit codes
@@ -401,7 +405,13 @@ STM32CubeC0 มี commit ของ submodule ใน Git แต่ยังไ�
 - **`binaries`** — อ่านเฉพาะ metadata ที่ฝังในไฟล์ (Go ≥ 1.18, Rust ที่ build ด้วย cargo-auditable, JAR ที่มี pom.properties / MANIFEST, `.deps.json`)
   และข้ามไฟล์ที่ `.gitignore` ไว้ (เช่น `target/`, `dist/`) เว้นแต่ใช้ `--include-ignored`
 - **`deps`** — ส่งเฉพาะ ecosystem ที่ OSV รองรับเมื่อออนไลน์ ใช้ inventory ทั้งหมดเมื่อใช้ฐาน OSV ในเครื่อง และต้องมีเวอร์ชันแน่นอน
-- **`license`** — ใช้ LICENSE, SPDX header และข้อมูล license จาก inventory ในเครื่อง
+- **`license`** — ใช้ LICENSE, SPDX header และข้อมูล license จาก inventory ในเครื่อง; ข้อผูกพันใน `license-obligations.json`
+  สรุปตามตระกูล license (OR เลือกตัวที่ผูกพันน้อยที่สุด) เป็น checklist ไม่ใช่คำปรึกษากฎหมาย และ `THIRD-PARTY-NOTICES.md` ไม่รวมตัวบท license เต็ม
+- **manifest (`pom.xml`, Gradle)** — อ่านเฉพาะ dependency ตรงที่ระบุเวอร์ชันแน่นอน ไม่รัน Maven/Gradle จึงไม่ได้ transitive dependency,
+  เวอร์ชันจาก parent POM / BOM / version catalog (`libs.*`) และ Gradle plugin
+- **upgrade plan** — เลือก fix ที่ใกล้ที่สุดของแต่ละ advisory จากข้อมูล OSV แล้วเอาตัวสูงสุด ไม่ได้ตรวจว่าเวอร์ชันแนะนำมี advisory อื่นหรือ breaking change
+- **`component-risk`** — ต้องออนไลน์ (deps.dev) ครอบคลุม npm, PyPI, Go, Maven, crates.io, NuGet; วัดจากวันที่ release เท่านั้น
+  ไม่ได้ดู commit activity หรือจำนวนผู้ดูแล และข้ามเมื่อใช้ `--offline`
 - **legacy TLS probe** — ส่ง ClientHello ดิบแล้วอ่าน ServerHello แรก ยืนยันว่าเซิร์ฟเวอร์ "ยอม" protocol/cipher แต่ไม่ได้ handshake จนจบ
 - **`udp`** — probe เฉพาะบริการที่รู้จัก (53, 123, 161, 1900, 11211) รายงานเฉพาะบริการที่ตอบกลับ ไม่ใช่ port scan ทั่วไป
   (filtered กับ closed แยกไม่ออก); `nmap` ใช้ TCP connect `-sT`
