@@ -14,9 +14,9 @@ Progress goes to stderr; `--json` prints a compact summary on stdout. Never inte
 reddog doctor --json
 ```
 
-Default scanners are all built-in (secrets, git-history, sast with taint data-flow, iac, deps, license, image, binaries, sbom, ports, udp, web, tls, ssh-audit) and need nothing installed.
+Default scanners are all built-in (secrets, git-history, sast with taint data-flow, iac, deps, license, image, binaries, component-risk, sbom, ports, udp, web, tls, ssh-audit) and need nothing installed.
 Third-party engines (semgrep, trivy-fs, trivy-image, gitleaks, nmap, nuclei) are **opt-in** (`--with-external`) because running external scanner code is itself a supply-chain risk. Only add `--with-external` when the user asks for it, or for RPM-based images (RHEL/Fedora/Amazon Linux), which the built-in `image` scanner does not cover.
-`deps` and KEV/EPSS enrichment fetch advisory data from OSV/CISA/FIRST over HTTPS; use `--offline` on air-gapped machines or when the user forbids outbound traffic.
+`deps` and KEV/EPSS enrichment fetch advisory data from OSV/CISA/FIRST, and `component-risk` fetches release metadata from deps.dev, over HTTPS; use `--offline` on air-gapped machines or when the user forbids outbound traffic.
 
 ## 2. Pick the mode
 
@@ -46,6 +46,9 @@ Dig in without re-scanning:
 reddog findings --report <json> --min-severity high --json
 reddog findings --report <json> --scanner deps --grep CVE-2024 --json
 ```
+
+For dependency CVEs, recommend the report's `upgrades` entries (one target version per component that clears every fixable advisory) instead of listing per-CVE fixes; name `unresolved` advisories separately.
+The report directory also holds `license-obligations.json`, `THIRD-PARTY-NOTICES.md` (from `license`) and `component-risk.json` (inactive/outdated components).
 
 Report skipped/failed scanners explicitly — a clean result from a scanner that did not run is not clean.
 Secrets are masked in reports; never try to recover or print the full value.
