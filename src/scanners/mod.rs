@@ -30,6 +30,7 @@ pub enum ScannerId {
     License,
     Image,
     Binaries,
+    ComponentRisk,
     Semgrep,
     TrivyFs,
     Gitleaks,
@@ -88,7 +89,7 @@ pub enum Domain {
 }
 
 impl ScannerId {
-    pub const ALL: [ScannerId; 21] = [
+    pub const ALL: [ScannerId; 22] = [
         ScannerId::Secrets,
         ScannerId::GitHistory,
         ScannerId::Sast,
@@ -97,6 +98,7 @@ impl ScannerId {
         ScannerId::License,
         ScannerId::Image,
         ScannerId::Binaries,
+        ScannerId::ComponentRisk,
         ScannerId::Semgrep,
         ScannerId::TrivyFs,
         ScannerId::Gitleaks,
@@ -122,6 +124,7 @@ impl ScannerId {
             ScannerId::License => "license",
             ScannerId::Image => "image",
             ScannerId::Binaries => "binaries",
+            ScannerId::ComponentRisk => "component-risk",
             ScannerId::Semgrep => "semgrep",
             ScannerId::TrivyFs => "trivy-fs",
             ScannerId::Gitleaks => "gitleaks",
@@ -148,6 +151,7 @@ impl ScannerId {
             | ScannerId::License
             | ScannerId::Image
             | ScannerId::Binaries
+            | ScannerId::ComponentRisk
             | ScannerId::Semgrep
             | ScannerId::TrivyFs
             | ScannerId::Gitleaks
@@ -175,6 +179,9 @@ impl ScannerId {
             }
             ScannerId::Binaries => {
                 "Built-in binary SCA: Go buildinfo, cargo-auditable, JAR/WAR, .NET deps.json"
+            }
+            ScannerId::ComponentRisk => {
+                "Built-in operational risk: inactive or outdated components (deps.dev release data)"
             }
             ScannerId::Semgrep => "SAST rules (Semgrep)",
             ScannerId::TrivyFs => {
@@ -435,6 +442,13 @@ pub async fn run_all(ctx: &ScanContext, quiet: bool) -> (Vec<ScannerRun>, Vec<Fi
                 ScannerId::Binaries,
                 quiet,
                 code::run_binaries(ctx),
+            )));
+        }
+        if on(ScannerId::ComponentRisk) {
+            jobs.push(Box::pin(timed(
+                ScannerId::ComponentRisk,
+                quiet,
+                code::run_component_risk(ctx),
             )));
         }
         if on(ScannerId::Semgrep) {

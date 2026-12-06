@@ -59,10 +59,11 @@ reddog scan
 | `sast` | code | rule pack (JS/TS, Python, Go, Java, PHP, C#, Rust) + taint data-flow ภายในไฟล์ (JS/TS, Python, Java, Go, PHP, C#) | ✅ |
 | `iac` | code | Dockerfile, docker-compose, Kubernetes | ✅ |
 | `deps` | code | inventory จาก lockfile และซอร์ส → OSV | ✅ (ออนไลน์ หรือฐาน OSV ในเครื่อง) |
-| `license` | code | LICENSE/COPYING, SPDX header, license ใน lockfile เทียบกับ policy | ✅ |
+| `license` | code | LICENSE/COPYING, SPDX header, license ใน lockfile เทียบกับ policy เขียน `license-obligations.json` (ข้อผูกพันต่อ component) และ `THIRD-PARTY-NOTICES.md` | ✅ |
 | `sbom` | code | CycloneDX 1.6 / SPDX 2.3 พร้อม purl | ✅ |
 | `image` | code | ดึง image แบบ anonymous (ตรวจ sha256 ทุก layer) หรืออ่าน `docker save` / OCI archive → dpkg / apk + lockfile ใน image → OSV | ✅ เมื่อให้ `--image` / `--image-archive` |
 | `binaries` | code | Go buildinfo, cargo-auditable, JAR/WAR/EAR (pom.properties, JAR ซ้อน), .NET `*.deps.json` → OSV | ✅ |
+| `component-risk` | code | operational risk: component ที่ไม่มี release ใหม่เกิน 2 ปี หรือเวอร์ชันที่ใช้เก่าเกิน 3 ปีและตามหลังรุ่นล่าสุด (ข้อมูล release จาก deps.dev) เขียน `component-risk.json` | ✅ (ออนไลน์เท่านั้น ข้ามเมื่อ `--offline`) |
 | `ports` | host | TCP port + บริการเสี่ยง + probe บริการไม่มี auth | ✅ |
 | `udp` | host | DNS open resolver/version, NTP monlist/mode 6, SNMP `public`, SSDP, memcached | ✅ |
 | `tls` | host | certificate + protocol/cipher เก่า | ✅ |
@@ -77,7 +78,9 @@ reddog scan
 
 **Lockfile ที่รองรับ:** `Cargo.lock`, `package-lock.json` / `npm-shrinkwrap.json` (v1–v3), `yarn.lock` (v1 / berry), `pnpm-lock.yaml`,
 `requirements*.txt` (`==`), `poetry.lock`, `Pipfile.lock`, `uv.lock`, `go.mod`, `composer.lock`, `Gemfile.lock`,
-`gradle.lockfile`, `packages.lock.json` (NuGet) — manifest ที่มีแต่ช่วงเวอร์ชัน (`package.json`, `pom.xml` ที่ไม่มี lock) จะไม่เดาเวอร์ชัน
+`gradle.lockfile`, `packages.lock.json` (NuGet) — manifest ที่มีแต่ช่วงเวอร์ชัน (`package.json`) จะไม่เดาเวอร์ชัน
+
+**Manifest ที่ไม่มี lockfile:** `pom.xml`, `build.gradle`, `build.gradle.kts` จะถูกอ่านเฉพาะเมื่อโฟลเดอร์เดียวกันไม่มี lockfile และเอาเฉพาะเวอร์ชันที่ระบุแน่นอน (รวม `${property}` / `$var` ที่ resolve เป็นค่าคงที่ได้) ช่วงเวอร์ชัน, `1.+`, `-SNAPSHOT` และเวอร์ชันที่สืบทอดจาก parent/BOM จะถูกข้าม ไม่รวม transitive dependency เพราะต้องให้ build tool resolve
 
 นอกจาก lockfile ยังอ่านหลักฐานใน `vendor/` และ `dist/` (FreeRTOS, mbed TLS, lwIP, cJSON, littlefs, ThreadX/FileX/LevelX/USBX,
 TraceRecorder, MQTT-C, jQuery, CMSIS-Pack `*.pdsc`), Git submodule และเวอร์ชันที่ระบุแน่นอนใน `vcpkg.json` / `conanfile.txt`
@@ -335,8 +338,11 @@ powershell -NoProfile -File ./scripts/compare-public-advisories.ps1 -Reddog ./ta
 |---|---|---|---|
 | CVE ของ dependency | ✅ `deps` + OSV | ✅ | Black Duck มีฐาน BDSA ของตัวเอง; OSV รวม GHSA / PyPA / RustSec / Go / NVD alias |
 | จัดลำดับตามการโจมตีจริง | ✅ KEV + EPSS, `--fail-on-kev` | ✅ | |
+| แนะนำเวอร์ชันที่ควรอัปเกรด | ✅ `upgrades` ในรายงาน: เวอร์ชันต่ำสุดที่แก้ advisory ทุกตัวที่มี fix ต่อ component | ✅ short/long-term fix | เลือก fix ที่ใกล้ที่สุดของแต่ละ advisory จากข้อมูล OSV ไม่ได้ตรวจว่ารุ่นนั้นมี advisory ใหม่หรือไม่ |
+| Operational risk | ⚠️ `component-risk`: ไม่มี release ใหม่ / เวอร์ชันเก่าและตามหลัง | ✅ | ใช้ข้อมูล release จาก deps.dev ไม่มีข้อมูล commit activity |
+| Dependency จาก manifest | ⚠️ `pom.xml` / Gradle ที่ระบุเวอร์ชันแน่นอน (direct เท่านั้น) | ✅ resolve ผ่าน build tool | ไม่รัน Maven/Gradle จึงไม่ได้ transitive dependency |
 | Container image | ✅ `image` (Debian / Ubuntu / Alpine + lockfile ใน image) | ✅ | RPM distro ยังไม่รองรับ — ใช้ `trivy-image` (third-party) |
-| License compliance + policy | ✅ `license` + `[license]` | ✅ | Black Duck มี legal report และ obligation tracking ละเอียดกว่า |
+| License compliance + policy | ✅ `license` + `[license]`, `license-obligations.json`, `THIRD-PARTY-NOTICES.md` | ✅ | ข้อผูกพันสรุปตามตระกูล license เป็น checklist ให้ตรวจ ไม่ใช่คำปรึกษากฎหมาย Black Duck มี obligation tracking บน UI |
 | SBOM CycloneDX / SPDX | ✅ ส่งออกและอ่านได้ทั้งสองแบบ | ✅ | `compare-sbom` ใช้ SBOM ที่ Black Duck export เป็นฝั่งอ้างอิงได้ |
 | Policy, ข้อยกเว้นมีวันหมดอายุ, baseline | ✅ `reddog.toml`, `--baseline` | ✅ | Black Duck มี approval workflow บน UI |
 | CI gate | ✅ exit code, SARIF และ gate ที่บันทึกในรายงาน | ✅ | หน้าเว็บแสดงขอบเขตที่ไม่ผ่าน gate พร้อมเกณฑ์ที่ใช้ |

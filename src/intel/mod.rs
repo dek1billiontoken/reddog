@@ -1,10 +1,11 @@
 //! Vulnerability intelligence fetched as data (never code): OSV advisories,
-//! CISA KEV and FIRST EPSS, over certificate-validated HTTPS, or loaded from
+//! CISA KEV, FIRST EPSS and deps.dev release metadata, over certificate-validated HTTPS, or loaded from
 //! a local offline bundle directory.
 
 use std::path::{Path, PathBuf};
 
 pub mod cvss;
+pub mod depsdev;
 pub mod exploit;
 pub mod http;
 pub mod offline_osv;

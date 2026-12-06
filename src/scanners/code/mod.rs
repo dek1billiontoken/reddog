@@ -1,4 +1,5 @@
 pub mod binaries;
+pub mod component_risk;
 pub mod deps;
 pub mod external;
 pub mod git_history;
@@ -295,6 +296,68 @@ pub async fn run_license(ctx: &ScanContext) -> ScanResult {
             .map_err(anyhow::Error::from)?;
         outcome.artifacts.extend([json, notices]);
     }
+    Ok(outcome)
+}
+
+pub async fn run_component_risk(ctx: &ScanContext) -> ScanResult {
+    require_paths(ctx)?;
+    if ctx.offline {
+        return Err(ScanError::Skip(
+            "offline: release metadata needs deps.dev".into(),
+        ));
+    }
+    let inv = collect_inventory(ctx.paths.clone(), ctx.include_ignored).await?;
+    let packages: Vec<inventory::Package> = inv
+        .packages
+        .into_iter()
+        .filter(|p| crate::intel::depsdev::system(p.ecosystem).is_some())
+        .collect();
+    if packages.is_empty() {
+        return Err(ScanError::Skip(
+            "no dependencies in ecosystems covered by deps.dev".into(),
+        ));
+    }
+    let http = HttpClient::new(Duration::from_secs(30))?;
+    let keys: Vec<(&'static str, String, String)> = packages
+        .iter()
+        .map(|p| (p.ecosystem, p.name.clone(), p.version.clone()))
+        .collect();
+    let results =
+        crate::intel::depsdev::fetch_all(&http, crate::intel::depsdev::DEFAULT_BASE, &keys).await;
+    let mut errors = Vec::new();
+    let mut known = Vec::new();
+    for (p, r) in packages.iter().zip(&results) {
+        match r {
+            Ok(info) => known.push((p, info)),
+            Err(e) => errors.push(format!("{}: {e:#}", p.name)),
+        }
+    }
+    if known.is_empty() {
+        return Err(ScanError::Fail(anyhow::anyhow!(
+            "deps.dev returned no release data ({})",
+            errors.first().cloned().unwrap_or_default()
+        )));
+    }
+    let findings = component_risk::findings(&known, chrono::Utc::now());
+    let mut outcome = Outcome::new(
+        format!("builtin+deps.dev ({} packages)", known.len()),
+        findings,
+    );
+    std::fs::create_dir_all(&ctx.artifact_dir).map_err(anyhow::Error::from)?;
+    let rows: Vec<component_risk::ComponentRisk> = known
+        .iter()
+        .map(|(p, r)| component_risk::ComponentRisk {
+            ecosystem: p.ecosystem,
+            name: &p.name,
+            source: &p.source,
+            release: r,
+        })
+        .collect();
+    let path = ctx.artifact_dir.join("component-risk.json");
+    let bytes = serde_json::to_vec_pretty(&rows).map_err(anyhow::Error::from)?;
+    std::fs::write(&path, bytes).map_err(anyhow::Error::from)?;
+    outcome.artifacts.push(path);
+    outcome.errors = errors;
     Ok(outcome)
 }
 
