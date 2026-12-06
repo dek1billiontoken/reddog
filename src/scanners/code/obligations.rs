@@ -5,12 +5,12 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::inventory::Package;
 use super::license::{LicenseRisk, classify};
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ComponentObligations {
     pub component: String,
     pub version: String,
@@ -18,16 +18,16 @@ pub struct ComponentObligations {
     pub purl: String,
     /// Declared license expression, or None when no license was found.
     pub license: Option<String>,
-    pub risk: &'static str,
-    pub obligations: Vec<&'static str>,
+    pub risk: String,
+    pub obligations: Vec<String>,
     pub sources: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ObligationsReport {
     pub components: Vec<ComponentObligations>,
     /// Component count per risk class.
-    pub by_risk: BTreeMap<&'static str, usize>,
+    pub by_risk: BTreeMap<String, usize>,
 }
 
 const ATTRIBUTION: &str =
@@ -92,16 +92,16 @@ pub fn build(packages: &[Package]) -> ObligationsReport {
                 ecosystem: p.ecosystem.to_string(),
                 purl: p.purl(),
                 license: p.license.clone(),
-                risk: risk.as_str(),
-                obligations,
+                risk: risk.as_str().to_string(),
+                obligations: obligations.into_iter().map(String::from).collect(),
                 sources: Vec::new(),
             }
         });
         if entry.license.is_none() && p.license.is_some() {
             let (risk, obligations) = obligations_for(p.license.as_deref());
             entry.license = p.license.clone();
-            entry.risk = risk.as_str();
-            entry.obligations = obligations;
+            entry.risk = risk.as_str().to_string();
+            entry.obligations = obligations.into_iter().map(String::from).collect();
         }
         if !entry.sources.contains(&p.source) {
             entry.sources.push(p.source.clone());
@@ -110,7 +110,7 @@ pub fn build(packages: &[Package]) -> ObligationsReport {
     let components: Vec<_> = merged.into_values().collect();
     let mut by_risk = BTreeMap::new();
     for c in &components {
-        *by_risk.entry(c.risk).or_insert(0) += 1;
+        *by_risk.entry(c.risk.clone()).or_insert(0) += 1;
     }
     ObligationsReport {
         components,

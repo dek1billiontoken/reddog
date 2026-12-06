@@ -368,6 +368,9 @@ pub struct Report {
     /// Per-component upgrade plan derived from package advisories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upgrades: Vec<crate::report::upgrade::UpgradeAdvice>,
+    /// License obligations per component, from the `license` scanner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_obligations: Option<crate::scanners::code::obligations::ObligationsReport>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -5,7 +5,10 @@ const priorities = ["now", "soon", "track"];
 const get = (id) => document.getElementById(id);
 const filters = ["search", "severity", "status", "priority"].map(get);
 let findings = [];
+let currentReport = null;
 let loadId = 0;
+const quietRisks = ["notice", "unencumbered"];
+const riskOrder = ["forbidden", "restricted", "reciprocal", "unknown", "notice", "unencumbered"];
 const latestReports = new Map();
 const number = new Intl.NumberFormat("th-TH");
 
@@ -32,6 +35,92 @@ function locationText(location) {
     return [location.target, [location.name, location.version].filter(Boolean).join("@")].filter(Boolean).join(" · ");
   }
   return "";
+}
+
+const text = (value) => typeof value === "string" ? value : "";
+const strings = (value) => Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+
+// Report data is untrusted: keep only well-formed entries.
+function upgradesOf(report) {
+  if (!Array.isArray(report?.upgrades)) return [];
+  return report.upgrades.filter((u) => typeof u?.package === "string" && typeof u?.current === "string")
+    .map((u) => ({
+      package: u.package,
+      current: u.current,
+      recommended: text(u.recommended),
+      resolves: strings(u.resolves),
+      unresolved: strings(u.unresolved),
+      severity: levels.includes(u.max_severity) ? u.max_severity : "info",
+      kev: u.kev === true,
+      source: text(u.source),
+    }));
+}
+
+function obligationsOf(report) {
+  const raw = report?.license_obligations;
+  if (!raw || !Array.isArray(raw.components)) return [];
+  return raw.components.filter((c) => typeof c?.component === "string")
+    .map((c) => ({
+      component: c.component,
+      version: text(c.version),
+      license: text(c.license),
+      risk: riskOrder.includes(c.risk) ? c.risk : "unknown",
+      obligations: strings(c.obligations),
+    }))
+    .sort((a, b) => riskOrder.indexOf(a.risk) - riskOrder.indexOf(b.risk) || a.component.localeCompare(b.component));
+}
+
+function cell(content) {
+  const td = element("td", "");
+  if (content instanceof Node) td.append(content);
+  else td.textContent = content;
+  return td;
+}
+
+function renderUpgrades(report) {
+  const items = upgradesOf(report);
+  get("upgrades-panel").hidden = items.length === 0;
+  get("upgrades").replaceChildren(...items.map((u) => {
+    const row = element("tr", "");
+    const severity = element("span", "");
+    severity.append(badge(u.severity));
+    if (u.kev) severity.append(document.createTextNode(" CISA KEV"));
+    const current = cell(u.current);
+    current.className = "nowrap";
+    const target = cell(element("strong", u.recommended || "ยังไม่มีเวอร์ชันที่แก้"));
+    if (u.recommended) target.className = "nowrap";
+    row.append(cell(u.package), current, target,
+      cell(u.resolves.join(", ")), cell(u.unresolved.join(", ")), cell(severity), cell(u.source));
+    return row;
+  }));
+}
+
+function renderObligations() {
+  const items = obligationsOf(currentReport);
+  get("obligations-panel").hidden = items.length === 0;
+  if (!items.length) return;
+  const counts = new Map();
+  for (const item of items) counts.set(item.risk, (counts.get(item.risk) || 0) + 1);
+  get("obligations-summary").textContent = `${number.format(items.length)} component · ` +
+    riskOrder.filter((risk) => counts.has(risk)).map((risk) => `${risk} ${number.format(counts.get(risk))}`).join(" · ");
+  const showAll = get("obligations-all").checked;
+  const shown = items.filter((item) => showAll || !quietRisks.includes(item.risk));
+  get("obligations").replaceChildren(...(shown.length ? shown.map((item) => {
+    const row = element("tr", "");
+    const list = element("ul", "");
+    list.append(...item.obligations.map((o) => element("li", o)));
+    const version = cell(item.version);
+    version.className = "nowrap";
+    row.append(cell(item.component), version, cell(item.license || "ไม่ระบุ"),
+      cell(badge(item.risk)), cell(list));
+    return row;
+  }) : [(() => {
+    const row = element("tr", "");
+    const td = cell("ทุก component เป็น notice หรือ unencumbered: เก็บ copyright และตัวบทไลเซนส์ไว้กับซอฟต์แวร์ที่แจกจ่าย");
+    td.colSpan = 5;
+    row.append(td);
+    return row;
+  })()]));
 }
 
 function renderFindings() {
@@ -80,6 +169,10 @@ function validateReport(report) {
 }
 
 function loadReport(report) {
+  currentReport = report;
+  renderUpgrades(report);
+  get("obligations-all").checked = false;
+  renderObligations();
   findings = report.findings.map((raw) => {
     const level = raw.severity;
     const location = locationText(raw.location);
@@ -186,6 +279,8 @@ function renderPortfolio() {
   const counts = Object.fromEntries(levels.map((level) => [level, 0]));
   const packages = new Map();
   const licenses = new Map();
+  const upgrades = new Map();
+  const obligationRisks = new Map();
   let urgentScopes = 0;
   let incomplete = 0;
   const failedGates = [];
@@ -217,6 +312,21 @@ function renderPortfolio() {
       if (levels.indexOf(finding.severity) < levels.indexOf(item.severity)) item.severity = finding.severity;
       packages.set(key, item);
     }
+    for (const u of upgradesOf(entry.report)) {
+      const key = JSON.stringify([u.package, u.current]);
+      const item = upgrades.get(key) || { ...u, entries: new Set() };
+      item.entries.add(entry);
+      item.kev = item.kev || u.kev;
+      if (levels.indexOf(u.severity) < levels.indexOf(item.severity)) item.severity = u.severity;
+      upgrades.set(key, item);
+    }
+    for (const c of obligationsOf(entry.report)) {
+      if (quietRisks.includes(c.risk)) continue;
+      const key = JSON.stringify([c.component, c.version]);
+      const item = obligationRisks.get(key) || { ...c, entries: new Set() };
+      item.entries.add(entry);
+      obligationRisks.set(key, item);
+    }
     return { entry, severity, state, total: unique.length };
   });
 
@@ -226,6 +336,9 @@ function renderPortfolio() {
     [incomplete, "ขอบเขตที่ตรวจไม่ครบ"],
     [failedGates.length, "ขอบเขตที่ไม่ผ่าน CI gate"],
     [packages.size, "แพ็กเกจและเวอร์ชันที่พบช่องโหว่"],
+    [upgrades.size, "component ที่ควรอัปเกรด"],
+    [[...upgrades.values()].filter((u) => u.kev).length, "component ที่มีช่องโหว่ใน CISA KEV"],
+    [obligationRisks.size, "component ที่มีข้อผูกพันไลเซนส์ต้องตรวจ"],
   ].map(([value, label]) => {
     const item = listItem("");
     item.append(element("strong", number.format(value)), label);
@@ -269,6 +382,45 @@ function renderPortfolio() {
     });
   get("portfolio-packages").replaceChildren(...(packageRows.length ? packageRows : [listItem("ไม่มีรายการช่องโหว่ที่ระบุชื่อและเวอร์ชันแพ็กเกจ")]));
 
+  const upgradeRows = [...upgrades.values()]
+    .sort((a, b) => Number(b.kev) - Number(a.kev) || levels.indexOf(a.severity) - levels.indexOf(b.severity) ||
+      b.entries.size - a.entries.size)
+    .slice(0, 10).map((u) => {
+      const row = listItem("");
+      const target = u.recommended ? `${u.current} → ${u.recommended}` : `${u.current} (ยังไม่มีเวอร์ชันที่แก้)`;
+      row.append(element("strong", `${u.package} ${target}`));
+      const facts = [`${number.format(u.entries.size)} ขอบเขต`, u.severity, `แก้ได้ ${u.resolves.length}`];
+      if (u.unresolved.length) facts.push(`ยังไม่มี fix ${u.unresolved.length}`);
+      if (u.kev) facts.push("CISA KEV");
+      row.append(element("p", facts.join(" · "), "muted"));
+      for (const entry of u.entries) {
+        const line = element("div", "");
+        line.append(entryButton(entry.name, entry, `${u.package}@${u.current}`));
+        row.append(line);
+      }
+      return row;
+    });
+  get("portfolio-upgrades").replaceChildren(...(upgradeRows.length ? upgradeRows : [listItem("ไม่มี component ที่ต้องอัปเกรดจากรายงานชุดนี้")]));
+
+  const obligationRows = [...obligationRisks.values()]
+    .sort((a, b) => riskOrder.indexOf(a.risk) - riskOrder.indexOf(b.risk) || b.entries.size - a.entries.size)
+    .slice(0, 10).map((c) => {
+      const row = listItem("");
+      const head = element("strong", `${c.component} @ ${c.version} `);
+      head.append(badge(c.risk));
+      row.append(head, element("p", `${c.license || "ไม่ระบุไลเซนส์"} · ${number.format(c.entries.size)} ขอบเขต`, "muted"));
+      for (const entry of c.entries) {
+        const line = element("div", "");
+        line.append(entryButton(entry.name, entry));
+        row.append(line);
+      }
+      return row;
+    });
+  const hasObligations = entries.some(({ report }) => obligationsOf(report).length > 0);
+  get("portfolio-obligations").replaceChildren(...(obligationRows.length ? obligationRows : [listItem(hasObligations
+    ? "ทุก component เป็น notice หรือ unencumbered"
+    : "รายงานชุดนี้ไม่มีข้อมูลข้อผูกพันไลเซนส์ (ต้องใช้รายงานจาก reddog รุ่นที่มี license_obligations)")]));
+
   const licenseRows = [...licenses.values()].sort((a, b) => b.entries.size - a.entries.size)
     .slice(0, 10).map((item) => {
       const row = listItem("");
@@ -300,6 +452,7 @@ for (const level of levels) {
   get("severity").append(option);
 }
 filters.forEach((input) => input.addEventListener("input", renderFindings));
+get("obligations-all").addEventListener("change", renderObligations);
 
 get("file").addEventListener("change", async (event) => {
   const files = [...event.target.files];
@@ -337,6 +490,7 @@ get("clear-portfolio").addEventListener("click", () => {
   ++loadId;
   latestReports.clear();
   findings = [];
+  currentReport = null;
   get("report").hidden = true;
   get("file").value = "";
   get("message").dataset.error = "false";

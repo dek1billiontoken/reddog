@@ -388,6 +388,13 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         scanner_failures,
     };
     let upgrades = report::upgrade::plan(&findings);
+    let license_obligations = runs
+        .iter()
+        .filter(|r| r.scanner == "license")
+        .flat_map(|r| &r.artifacts)
+        .find(|a| a.ends_with("license-obligations.json"))
+        .and_then(|a| std::fs::read(a).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok());
     let report = Report {
         tool: "reddog".into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -401,6 +408,7 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         findings,
         gate: Some(gate.clone()),
         upgrades,
+        license_obligations,
     };
 
     let written = report::write_all(&report, &out_dir, &req.formats)?;
