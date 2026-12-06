@@ -123,6 +123,26 @@ pub fn render(r: &Report) -> String {
     }
     h.push_str("</tbody></table></div>");
 
+    if !r.upgrades.is_empty() {
+        h.push_str("<h2>Upgrade plan</h2><div class=\"wrap\"><table><thead><tr><th>Component</th><th>Current</th><th>Upgrade to</th><th>Resolves</th><th>No fix yet</th><th>Severity</th><th>Source</th></tr></thead><tbody>");
+        for u in &r.upgrades {
+            let target = u.recommended.as_deref().unwrap_or("—");
+            let kev = if u.kev { " (KEV)" } else { "" };
+            h.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}{}</td><td class=\"loc\">{}</td></tr>",
+                esc(&u.package),
+                esc(&u.current),
+                esc(target),
+                esc(&u.resolves.join(", ")),
+                esc(&u.unresolved.join(", ")),
+                esc(u.max_severity.as_str()),
+                kev,
+                esc(&u.source)
+            ));
+        }
+        h.push_str("</tbody></table></div>");
+    }
+
     h.push_str("<h2>Findings</h2><div class=\"controls\">");
     h.push_str("<input id=\"q\" type=\"search\" placeholder=\"Filter text, CVE, host, file…\" aria-label=\"Filter\">");
     h.push_str("<select id=\"sev\" aria-label=\"Minimum severity\"><option value=\"info\">All severities</option><option value=\"low\">Low+</option><option value=\"medium\" selected>Medium+</option><option value=\"high\">High+</option><option value=\"critical\">Critical</option></select>");
@@ -241,6 +261,7 @@ mod tests {
             summary: Summary::from_findings(&findings),
             findings,
             gate: None,
+            upgrades: Vec::new(),
         };
         let html = render(&report);
         assert!(!html.contains("<script>alert(1)</script>"));

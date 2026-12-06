@@ -387,6 +387,7 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         failed,
         scanner_failures,
     };
+    let upgrades = report::upgrade::plan(&findings);
     let report = Report {
         tool: "reddog".into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -399,6 +400,7 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         runs,
         findings,
         gate: Some(gate.clone()),
+        upgrades,
     };
 
     let written = report::write_all(&report, &out_dir, &req.formats)?;

@@ -1,14 +1,15 @@
 //! Native dependency inventory from lockfiles. Lockfiles pin exact resolved
-//! versions, which is what vulnerability matching and SBOMs need; manifests
-//! with ranges (package.json, pom.xml without a lock) are intentionally
-//! ignored rather than guessed.
+//! versions, which is what vulnerability matching and SBOMs need. A Maven or
+//! Gradle manifest is read only when its directory has no lockfile, and only
+//! for exactly pinned versions (see `manifest`); version ranges
+//! (package.json, pom.xml ranges) are ignored rather than guessed.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{vendored, walk};
+use super::{manifest, vendored, walk};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Package {
@@ -405,13 +406,20 @@ pub struct Inventory {
 pub fn collect(roots: &[PathBuf], include_ignored: bool) -> Inventory {
     let mut set = BTreeSet::new();
     let mut lockfiles = Vec::new();
+    let mut lock_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut manifests: Vec<(PathBuf, String, manifest::ManifestParser)> = Vec::new();
     for root in roots {
         for path in walk::inventory_files(root, include_ignored) {
             let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
+            let lower = name.to_ascii_lowercase();
+            if let Some(parse) = manifest::manifest_kind(&lower) {
+                manifests.push((path.clone(), walk::display(root, &path), parse));
+                continue;
+            }
             let source_kind = vendored::supports(&path, &name);
-            let lockfile = lockfile_kind(&name.to_ascii_lowercase());
+            let lockfile = lockfile_kind(&lower);
             if !source_kind && lockfile.is_none() {
                 continue;
             }
@@ -425,10 +433,26 @@ pub fn collect(roots: &[PathBuf], include_ignored: bool) -> Inventory {
                         .into_iter()
                         .filter(|p| !p.version.is_empty()),
                 );
+                lock_dirs.insert(path.parent().map(Path::to_path_buf).unwrap_or_default());
                 lockfiles.push(rel);
             } else {
                 set.extend(vendored::parse_file(&path, &name, &rel, &text));
             }
+        }
+    }
+    // A lockfile in the same directory is authoritative over the manifest.
+    for (path, rel, parse) in manifests {
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        if lock_dirs.contains(&dir) {
+            continue;
+        }
+        let Some(text) = walk::read_text(&path) else {
+            continue;
+        };
+        let found = parse(&text, &rel);
+        if !found.is_empty() {
+            set.extend(found);
+            lockfiles.push(rel);
         }
     }
     Inventory {
@@ -563,6 +587,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(
             names(&parse_lockfile("packages.lock.json", "x", nuget).unwrap()),
             vec!["Newtonsoft.Json@12.0.1"]
+        );
+    }
+
+    #[test]
+    fn manifest_used_only_without_sibling_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let pom = r#"<project><dependencies><dependency><groupId>org.yaml</groupId><artifactId>snakeyaml</artifactId><version>1.33</version></dependency></dependencies></project>"#;
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("b")).unwrap();
+        std::fs::write(dir.path().join("a/pom.xml"), pom).unwrap();
+        std::fs::write(dir.path().join("b/pom.xml"), pom).unwrap();
+        std::fs::write(
+            dir.path().join("b/gradle.lockfile"),
+            "org.yaml:snakeyaml:2.2=runtimeClasspath\n",
+        )
+        .unwrap();
+        let inv = collect(&[dir.path().to_path_buf()], false);
+        let got: Vec<(String, String)> = inv
+            .packages
+            .iter()
+            .map(|p| (p.version.clone(), p.source.replace('\\', "/")))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("1.33".to_string(), "a/pom.xml".to_string()),
+                ("2.2".to_string(), "b/gradle.lockfile".to_string()),
+            ]
         );
     }
 
