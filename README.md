@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="#use-it-from-your-ai-agent">Use it from your AI agent</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#what-it-scans">What it scans</a> ·
   <a href="#usage-by-task">Usage</a> ·
@@ -18,6 +19,40 @@
 </p>
 
 ---
+
+## Use it from your AI agent
+
+**Send your agent one message, get back a triaged security report.** reddog ships as an agent skill for Claude Code, Codex, Cursor and other agents that read `SKILL.md`.
+
+**Step 1: install the skill** (needs Node.js; the installer asks which agent and scope):
+
+```sh
+npx skills add dek1billiontoken/reddog --skill reddog
+```
+
+Or send this to your agent: *"Install the reddog skill from https://github.com/dek1billiontoken/reddog (`npx skills add dek1billiontoken/reddog --skill reddog`), then tell me you're ready."*
+
+**Step 2: ask in plain words.**
+
+| You say | The agent runs |
+| --- | --- |
+| "Scan this repo for vulnerabilities" | `reddog scan -m code -p .`, then lists what to fix first with file:line and the fix |
+| "Is `nginx:1.25` safe to deploy?" | `reddog scan -m code --image nginx:1.25` and the upgrade plan |
+| "Check my server 10.0.0.5, I own it" | `reddog scan -m host -t 10.0.0.5 --authorized` (only after you confirm authorization) |
+| "Fix the dependency CVEs" | `reddog fix --dry-run` first; edits files only when you say so |
+| "Which of these are false positives? No API please" | `reddog ai-review --provider local` with a model on your machine |
+
+On first use the skill installs reddog for you: a prebuilt release binary when one exists for your platform (checksum verified), otherwise `cargo install --git`. It asks before installing a Rust toolchain, never widens a host scan beyond what you named, and never sends code anywhere unless you ask for `ai-review`.
+
+<details>
+<summary>FAQ</summary>
+
+- **Do I need an API key?** No. Scanning is local. Only `ai-review` uses a model, and `--provider local` keeps that on your machine too.
+- **Which agents work?** Any agent that loads `SKILL.md` skills. `npx skills add` links it into the agent you pick; you can also copy `.claude/skills/reddog/` by hand.
+- **Air-gapped?** Install with `./install.sh --prebuilt ./reddog`, sync an Offline Intel Bundle elsewhere, and scan with `--offline --intel-dir`.
+- **Without an agent?** Everything below works from a plain terminal.
+
+</details>
 
 ## Video walkthrough
 

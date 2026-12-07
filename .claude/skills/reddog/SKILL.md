@@ -5,8 +5,26 @@ description: Run an enterprise vulnerability assessment with the reddog CLI agai
 
 # reddog — VA scanning from the shell
 
-`reddog` is a Rust CLI on PATH (`cargo install --path D:/PROMPT/PROJECT/reddog`).
-Progress goes to stderr; `--json` prints a compact summary on stdout. Never interactive when `--json` is set.
+`reddog` is a single Rust binary. Progress goes to stderr; `--json` prints a compact summary on stdout. Never interactive when `--json` is set.
+
+## One message, whole job
+
+When the user asks for a scan in one line ("scan this repo", "check my server 10.0.0.5", "is this image safe?"), run the whole loop without asking for each step:
+
+1. **Make reddog available** (section 0). Ask only before installing a Rust toolchain.
+2. **Pick the mode** from what they named (section 2). Ask only for host scans whose authorization is unclear.
+3. **Scan, then triage** (sections 1–3): report what to fix first (`now` → `soon`), with file:line or host:port, why, and the fix or upgrade target.
+4. **Offer, don't do**: `reddog fix --dry-run` edits, `ai-review`, suppressions. Change files, push or send code anywhere only when the user says so.
+5. End with the report paths (HTML for people, JSON/SARIF for tools) and any scanner that did not run.
+
+## 0. Make reddog available
+
+```bash
+reddog --version || sh <skill-dir>/install-reddog.sh          # Linux / macOS
+# Windows: reddog --version; if it fails: powershell -ExecutionPolicy Bypass -File <skill-dir>\install-reddog.ps1
+```
+
+`<skill-dir>` is the folder holding this SKILL.md. The script uses an installed `reddog`, else the latest GitHub release binary for the platform (SHA-256 checked), else `cargo install --git https://github.com/dek1billiontoken/reddog --locked reddog`. Exit code 3 means no binary and no cargo: ask the user before installing Rust from https://rustup.rs. Inside a reddog checkout, `cargo install --path . --locked` also works.
 
 ## 1. Check what can run
 
@@ -36,7 +54,7 @@ Rules:
 - Prefer `--ports top` (default). Use `all` only when asked; it is slow and noisy.
 - Add `--fail-on high` when the result gates a decision; exit code 2 means the threshold was hit (not a tool error).
 - Add `--fail-on-kev` to block any finding whose CVE is in CISA KEV (actively exploited).
-- For DOPA/DOEB/AMR/TPA servers, scans from this workstation reach only what the network allows; report unreachable hosts instead of guessing.
+- Scans reach only what the network allows from this machine; report unreachable hosts instead of guessing.
 
 ## 3. Triage
 
@@ -54,7 +72,10 @@ The report directory also holds `license-obligations.json`, `THIRD-PARTY-NOTICES
 
 Model files and Hugging Face references are in `ai-models.json`; a `ai-model.pickle-dangerous-import` finding means loading that file runs code — tell the user not to load it.
 
-`reddog ai-review --report <json> --path <dir>` asks Claude whether sast/secrets/iac findings are false positives. It sends masked source snippets to the Claude API, so run it only when the user asks; show `--dry-run` output first if they want to see what is sent. Present `ai_review` verdicts as advice, not as proof.
+`reddog ai-review --report <json> --path <dir>` asks a model whether sast/secrets/iac findings are false positives. Run it only when the user asks; show `--dry-run` output first if they want to see what is sent.
+- `--provider local`: a model server on this machine (Ollama `qwen2.5-coder:7b` by default, or `--local-endpoint http://127.0.0.1:8080/v1` for llama.cpp). No key, nothing leaves the machine; prefer it when the user wants no API.
+- `--provider claude` (default, `ANTHROPIC_API_KEY`), `hf` (`HF_TOKEN`, or any OpenAI-compatible gateway via `--hf-endpoint`), `both` (Claude + HF consensus). These send masked snippets to that service.
+Present `ai_review` verdicts as advice, not as proof. A local or HF model alone never lowers priority.
 
 Report skipped/failed scanners explicitly — a clean result from a scanner that did not run is not clean.
 Secrets are masked in reports; never try to recover or print the full value.
@@ -73,7 +94,7 @@ reddog diff --base <old json> --head <new json>
 
 `fixed` = resolved, `new` = regressions.
 
-## 5. Accept risk
+## 6. Accept risk
 
 Add a `[[suppress]]` entry with `reason` and `expires` to `reddog.toml` (see `reddog.example.toml`) only when the user decides to accept a finding. Use `--baseline <old json>` to gate only on new findings.
 
