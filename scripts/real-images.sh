@@ -50,7 +50,7 @@ redhat/ubi8-minimal@sha256:33931dce809712888d1a8061bfa676963f517daca993984afed32
 rockylinux/rockylinux@sha256:984ef1ce766960f62ee3caebf316ff96a5c8190d1095258f670ee5da1afdf47e var/lib/rpm/rpmdb.sqlite 100 openssl-libs
 ubuntu@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb var/lib/dpkg/status 1 openssl
 alpine@sha256:51b67269f354137895d43f3b3d810bfacd3945438e94dc5ac55fdac340352f48 lib/apk/db/installed 15 busybox
-debian@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 var/lib/dpkg/status 100 openssl
+debian@sha256:9bd077d2f77c754f4f7f5ee9e6ded9ff1dff92c6dce877754da21b917c122c77 var/lib/dpkg/status 100 glibc
 EOF
 
 # Reachability on tests/fixtures/reachability: the Go app calls html.Parse
