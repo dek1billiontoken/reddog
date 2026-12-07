@@ -66,7 +66,7 @@ pub struct AiReviewArgs {
     pub out: Option<PathBuf>,
     /// Who reviews: Claude, a Hugging Face model (HF Inference Providers or a
     /// local OpenAI-compatible server), or both with a consensus verdict.
-    #[arg(long, value_enum, default_value_t = Provider::Claude)]
+    #[arg(long, value_enum, default_value_t = Provider::Local)]
     pub provider: Provider,
     /// Claude model.
     #[arg(long, default_value = DEFAULT_MODEL)]

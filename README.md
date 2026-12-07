@@ -5,6 +5,10 @@
 <h1 align="center">reddog</h1>
 
 <p align="center">
+  <b>English</b> · <a href="README.th.md">ภาษาไทย</a>
+</p>
+
+<p align="center">
   Enterprise vulnerability assessment in one Rust binary.<br>
   Scan <b>hosts and networks</b> and <b>source code / supply chain</b> — on air-gapped machines, in CI, or from an AI agent.
 </p>
@@ -56,7 +60,9 @@ On first use the skill installs reddog for you: a prebuilt release binary when o
 
 ## Video walkthrough
 
-[![reddog tutorial video (2:33, Thai narration and captions)](docs/media/reddog-tutorial.png)](docs/media/reddog-tutorial.mp4)
+[![reddog tutorial video (2:33, Thai narration and captions). Click to watch the full video](docs/media/reddog-tutorial.gif)](docs/media/reddog-tutorial.mp4)
+
+Click the preview to open the full video.
 
 A 2.5-minute tour covering the three modes, the scan flow (engine → scanners → intel → triage → reports → gate), the HTML report, `ai-models`, `ai-review` with Claude / Hugging Face / both, `fix`, and CI and offline use. Narration is Thai (synthesized with `facebook/mms-tts-tha`) with Thai captions; the commands shown on screen are real.
 
@@ -64,7 +70,7 @@ A 2.5-minute tour covering the three modes, the scan flow (engine → scanners �
 
 - **One tool, both sides.** Hosts: ports, TLS, web, UDP, SSH audit. Code: secrets (including git history), SAST with taint tracking, IaC, dependency CVEs, licenses, SBOM, container images, binaries.
 - **Built-in Rust scanners first.** They work out of the box. Third-party engines (Semgrep, Trivy, Gitleaks, nmap, Nuclei) run alongside by default when a binary or pinned Docker image is available; turn them off with `--no-external`.
-- **Tells you what to fix first, and how.** Every CVE gets KEV/EPSS, a `now` / `soon` / `track` priority and duplicate merging across scanners. Go and Rust findings get source reachability. The upgrade plan is re-verified against OSV, and `reddog fix` edits manifests for you.
+- **Tells you what to fix first, and how.** Every CVE gets KEV/EPSS, a `now` / `soon` / `track` priority and duplicate merging across scanners. Dependency findings in every supported ecosystem (Go, Rust, Python, JavaScript/TypeScript, Java/Kotlin, PHP, Ruby, .NET) get source reachability. The upgrade plan is re-verified against OSV, and `reddog fix` edits manifests for you.
 - **Really works offline.** `--offline` makes zero outbound requests and reads from an Offline Intel Bundle.
 - **Built for CI and agents.** `--json` on stdout, stable exit codes, SARIF 2.1.0, and guardrails enforced in code rather than in prompts.
 
@@ -199,8 +205,12 @@ Beyond the findings list, `reddog-report.json` contains:
   (`recommended`), what it resolves (`resolves`) and what has no fix yet (`unresolved`). The recommendation is re-checked against OSV (the local
   database with `--offline`); if it is still affected it moves to the next fix, up to 3 rounds. See `verified` and `recommended_advisories`.
 - **`license_obligations`**: license obligations per component.
-- **`reachability`** (Go and Rust): the advisory's vulnerable functions (`vulnerable_symbols`, from Go `imports[].symbols` / RustSec
-  `affects.functions`) are searched for in your source.
+- **`reachability`** (Go, Rust, Python, npm, Maven, Packagist, RubyGems, NuGet): the advisory's vulnerable functions (`vulnerable_symbols`, from Go `imports[].symbols` / RustSec
+  `affects.functions`) are searched for in your source. Python (PyPI) and JavaScript/TypeScript (npm) are checked by import, and
+  by function when the advisory lists any. Java/Kotlin (Maven) only reports `imported` (an import under the group id), never
+  `not_imported`, because Java packages don't map reliably to Maven coordinates; PHP (`use` namespace ~ vendor/package), Ruby
+  (`require`) and .NET (`using` namespace ~ package id) work the same way. For Python, `not_imported` is only claimed when
+  the import name is known (e.g. `PyYAML` → `yaml`).
   - `referenced`: a call was found (with `file:line`); priority rises to at least `soon`.
   - `imported`: the package is used but the function was not found.
   - `not_imported`: a direct dependency your code never imports; lowered to `track` unless critical or in KEV.
@@ -213,8 +223,8 @@ Other files in the report folder: `license-obligations.json`, `THIRD-PARTY-NOTIC
 ```bash
 R=reddog-reports/<id>/reddog-report.json
 reddog ai-review --report $R --path . --dry-run                       # see exactly what would be sent
-reddog ai-review --report $R --path .                                 # Claude (default)
-reddog ai-review --report $R --path . --provider local                # model on this machine (Ollama): no API key, no code leaves it
+reddog ai-review --report $R --path .                                 # local model (default, Ollama): no API key, no code leaves the machine
+reddog ai-review --report $R --path . --provider claude               # Claude API
 reddog ai-review --report $R --path . --provider local \
   --local-endpoint http://127.0.0.1:8080/v1                           # llama.cpp server instead of Ollama
 reddog ai-review --report $R --path . --provider hf                   # open model via Hugging Face Inference Providers
@@ -239,12 +249,12 @@ A model reads each `sast` / `semgrep` / `secrets` / `iac` finding with the 20 li
 
   | `--provider` | who answers | when to use it |
   |---|---|---|
-  | `claude` (default) | Claude API, `--model claude-opus-5-5` | best judgement on unfamiliar code |
+  | `claude` | Claude API, `--model claude-opus-5-5` | best judgement on unfamiliar code |
   | `hf` | any OpenAI-compatible Chat Completions endpoint: the [Hugging Face router](https://huggingface.co/docs/inference-providers) (`HF_TOKEN`, default `--hf-model Qwen/Qwen3-Coder-30B-A3B-Instruct`) or a local server (llama.cpp, vLLM, TGI, Ollama) | open models; air-gapped review with a local server (plain `http://` is accepted for loopback only) |
-  | `local` | a model server on this machine: [Ollama](https://ollama.com) by default (`http://127.0.0.1:11434/v1`, `--local-model qwen2.5-coder:7b`), or llama.cpp / vLLM via `--local-endpoint` | no API key, no account, no cost; works air-gapped. The endpoint must be `http://` on 127.0.0.1, ::1 or localhost, so source never leaves the machine. Like `hf`, its confidence is capped at medium |
+  | `local` (default) | a model server on this machine: [Ollama](https://ollama.com) by default (`http://127.0.0.1:11434/v1`, `--local-model qwen2.5-coder:7b`), or llama.cpp / vLLM via `--local-endpoint` | no API key, no account, no cost; works air-gapped. The endpoint must be `http://` on 127.0.0.1, ::1 or localhost, so source never leaves the machine. Like `hf`, its confidence is capped at medium |
   | `both` | Claude and the HF model in parallel | fewer wrong demotions: the verdict stands only when both agree (at the lower confidence); disagreement is `uncertain`, and if one fails the other is capped at medium. Each model's answer is kept in `ai_review.opinions` |
 
-- Defaults: `--model claude-opus-5-5`, `--max 25` findings (highest severity first), `--concurrency 4`. Requests use structured output
+- Defaults: `--provider local`, `--model claude-opus-5-5` (for `claude`), `--max 25` findings (highest severity first), `--concurrency 4`. Requests use structured output
   and the API's server-side fallback, so a safety decline on security code is retried on another model.
 
 ### Fixing dependencies (`reddog fix`)
@@ -406,7 +416,7 @@ cargo build --release                                   # target/release/reddog(
 |---|---|
 | `src/engine.rs` | single scan entry point: validation, guardrails, enrichment, gate |
 | `src/scanners/{code,host}/` | one module per scanner; parsers/rules are pure functions with tests |
-| `src/reachability.rs` | Go/Rust vulnerable-symbol search |
+| `src/reachability.rs` | Vulnerable package/symbol search (Go, Rust, Python, npm, Maven, Packagist, RubyGems, NuGet) |
 | `src/intel/` | HTTPS client, OSV, deps.dev, registry, CVSS v3, KEV/EPSS (data only) |
 | `src/report/` | JSON / SARIF / HTML and the upgrade plan (`upgrade.rs`) |
 | `src/fix.rs` | `reddog fix` |
