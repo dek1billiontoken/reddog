@@ -64,7 +64,7 @@ A 2.5-minute tour covering the three modes, the scan flow (engine → scanners �
 
 - **One tool, both sides.** Hosts: ports, TLS, web, UDP, SSH audit. Code: secrets (including git history), SAST with taint tracking, IaC, dependency CVEs, licenses, SBOM, container images, binaries.
 - **Built-in Rust scanners first.** They work out of the box. Third-party engines (Semgrep, Trivy, Gitleaks, nmap, Nuclei) run alongside by default when a binary or pinned Docker image is available; turn them off with `--no-external`.
-- **Tells you what to fix first, and how.** Every CVE gets KEV/EPSS, a `now` / `soon` / `track` priority and duplicate merging across scanners. Go and Rust findings get source reachability. The upgrade plan is re-verified against OSV, and `reddog fix` edits manifests for you.
+- **Tells you what to fix first, and how.** Every CVE gets KEV/EPSS, a `now` / `soon` / `track` priority and duplicate merging across scanners. Go, Rust, Python, JavaScript/TypeScript and Java findings get source reachability. The upgrade plan is re-verified against OSV, and `reddog fix` edits manifests for you.
 - **Really works offline.** `--offline` makes zero outbound requests and reads from an Offline Intel Bundle.
 - **Built for CI and agents.** `--json` on stdout, stable exit codes, SARIF 2.1.0, and guardrails enforced in code rather than in prompts.
 
@@ -199,8 +199,11 @@ Beyond the findings list, `reddog-report.json` contains:
   (`recommended`), what it resolves (`resolves`) and what has no fix yet (`unresolved`). The recommendation is re-checked against OSV (the local
   database with `--offline`); if it is still affected it moves to the next fix, up to 3 rounds. See `verified` and `recommended_advisories`.
 - **`license_obligations`**: license obligations per component.
-- **`reachability`** (Go and Rust): the advisory's vulnerable functions (`vulnerable_symbols`, from Go `imports[].symbols` / RustSec
-  `affects.functions`) are searched for in your source.
+- **`reachability`** (Go, Rust, Python, npm, Maven): the advisory's vulnerable functions (`vulnerable_symbols`, from Go `imports[].symbols` / RustSec
+  `affects.functions`) are searched for in your source. Python (PyPI) and JavaScript/TypeScript (npm) are checked by import, and
+  by function when the advisory lists any. Java/Kotlin (Maven) only reports `imported` (an import under the group id), never
+  `not_imported`, because Java packages don't map reliably to Maven coordinates. For Python, `not_imported` is only claimed when
+  the import name is known (e.g. `PyYAML` → `yaml`).
   - `referenced`: a call was found (with `file:line`); priority rises to at least `soon`.
   - `imported`: the package is used but the function was not found.
   - `not_imported`: a direct dependency your code never imports; lowered to `track` unless critical or in KEV.
@@ -406,7 +409,7 @@ cargo build --release                                   # target/release/reddog(
 |---|---|
 | `src/engine.rs` | single scan entry point: validation, guardrails, enrichment, gate |
 | `src/scanners/{code,host}/` | one module per scanner; parsers/rules are pure functions with tests |
-| `src/reachability.rs` | Go/Rust vulnerable-symbol search |
+| `src/reachability.rs` | Vulnerable package/symbol search (Go, Rust, Python, npm, Maven) |
 | `src/intel/` | HTTPS client, OSV, deps.dev, registry, CVSS v3, KEV/EPSS (data only) |
 | `src/report/` | JSON / SARIF / HTML and the upgrade plan (`upgrade.rs`) |
 | `src/fix.rs` | `reddog fix` |
