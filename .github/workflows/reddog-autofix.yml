@@ -1,0 +1,90 @@
+name: reddog-autofix
+# Nightly: scan dependencies, apply the verified upgrade plan with
+# `reddog fix`, and open a pull request for review. It never merges.
+#
+# Repository settings needed: Settings > Actions > General > Workflow
+# permissions > "Allow GitHub Actions to create and approve pull requests".
+# Pull requests opened with the default GITHUB_TOKEN do not trigger other
+# workflows (CI); add a fine-grained token with contents and pull-requests
+# write access as the REDDOG_AUTOFIX_TOKEN secret to have CI run on them.
+
+on:
+  schedule:
+    - cron: "17 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: reddog-autofix
+  cancel-in-progress: false
+
+jobs:
+  autofix:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.REDDOG_AUTOFIX_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.REDDOG_AUTOFIX_TOKEN || github.token }}
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Skip when an autofix pull request is already open
+        id: open
+        run: |
+          count=$(gh pr list --state open --search "head:reddog/autofix-" --json number --jq length)
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+
+      - name: Build reddog
+        if: steps.open.outputs.count == '0'
+        run: cargo build --release --locked
+
+      - name: Scan dependencies
+        if: steps.open.outputs.count == '0'
+        run: |
+          # Suppressions in the repository's scan config keep synthetic test
+          # fixtures out of the upgrade plan.
+          config=()
+          if [ -f .github/reddog-self-scan.toml ]; then config=(--config .github/reddog-self-scan.toml); fi
+          ./target/release/reddog scan -m code -p . --only deps,binaries "${config[@]}" -o "$RUNNER_TEMP/scan" -q --json > "$RUNNER_TEMP/summary.json"
+          report=$(ls "$RUNNER_TEMP"/scan/*/reddog-report.json | head -n 1)
+          echo "REDDOG_REPORT=$report" >> "$GITHUB_ENV"
+
+      - name: Apply upgrade plan
+        if: steps.open.outputs.count == '0'
+        run: |
+          ./target/release/reddog fix --report "$REDDOG_REPORT" --path . --only-verified --json > "$RUNNER_TEMP/fix.json"
+          jq -r '.[] | "- `\(.package)` \(.from) → \(.to) (\(.file)): \(.action)\(if .command then " — `" + .command + "`" else "" end)"' \
+            "$RUNNER_TEMP/fix.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open pull request
+        if: steps.open.outputs.count == '0'
+        run: |
+          if git diff --quiet; then
+            echo "No manifest edits; see the job summary for lockfile commands."
+            exit 0
+          fi
+          branch="reddog/autofix-$(date -u +%Y%m%d)"
+          {
+            echo "Automated dependency upgrades from \`reddog fix\` (verified upgrade plan)."
+            echo
+            echo "## Edited"
+            jq -r '.[] | select(.action == "edited") | "- `\(.package)` \(.from) → **\(.to)** in `\(.file)` — fixes \(.resolves | join(", "))"' "$RUNNER_TEMP/fix.json"
+            if jq -e 'any(.[]; .action == "command")' "$RUNNER_TEMP/fix.json" > /dev/null; then
+              echo
+              echo "## Run manually (lockfiles)"
+              jq -r '.[] | select(.action == "command") | "- in `\(.file)`: `\(.command)`"' "$RUNNER_TEMP/fix.json"
+            fi
+            echo
+            echo "Review for breaking changes before merging. This workflow never merges."
+          } > "$RUNNER_TEMP/body.md"
+          git config user.name "reddog-autofix"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "Upgrade vulnerable dependencies (reddog fix)"
+          git push -u origin "$branch"
+          gh pr create --title "Upgrade vulnerable dependencies (reddog autofix)" \
+            --body-file "$RUNNER_TEMP/body.md" --head "$branch"

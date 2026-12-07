@@ -240,6 +240,28 @@ Guardrail ที่บังคับในโค้ด ไม่ได้พึ
   with: { sarif_file: out }
 ```
 
+### แก้ dependency อัตโนมัติ (`reddog fix`)
+
+```bash
+reddog fix --report reddog-reports/<id>/reddog-report.json --path . --dry-run   # ดูก่อน
+reddog fix --report reddog-reports/<id>/reddog-report.json --path . --only-verified
+```
+
+`fix` ใช้ `upgrades` ในรายงาน:
+
+- **แก้ไฟล์ให้เลย:** `requirements*.txt` (`name==ver` รวม extras/marker), `pom.xml` (`<version>` หรือ property ที่อ้างถึง),
+  `build.gradle(.kts)` (`"g:a:ver"` หรือตัวแปร `$var`)
+- **บอกคำสั่งให้รัน:** ecosystem ที่ต้องให้ package manager สร้าง lockfile ใหม่ เช่น `npm install x@v`, `cargo update -p x --precise v`,
+  `go get x@vX`, `poetry add`, `composer require` โดย reddog ไม่รันคำสั่งเหล่านี้เอง
+- `--only-verified` ข้ามเวอร์ชันที่เช็กแล้วยังโดน advisory, `--json` ได้ผลเป็น JSON
+- path ในรายงานต้องเป็น path สัมพัทธ์ภายใน `--path` เท่านั้น และชื่อแพ็กเกจในคำสั่งที่แนะนำต้องเป็นตัวอักษรที่ปลอดภัยต่อ shell
+
+Workflow `.github/workflows/reddog-autofix.yml` รันทุกคืน (และกดรันเองได้): สแกน `deps`/`binaries` → `reddog fix --only-verified`
+→ ถ้ามีไฟล์เปลี่ยน จะเปิด PR `reddog/autofix-<วันที่>` พร้อมรายการ advisory ที่แก้และคำสั่ง lockfile ที่ต้องรันเอง
+**ไม่ merge เอง** และไม่เปิดซ้ำถ้ายังมี PR autofix ค้างอยู่ ต้องเปิด Settings → Actions → General →
+"Allow GitHub Actions to create and approve pull requests" และ PR ที่เปิดด้วย `GITHUB_TOKEN` จะไม่ trigger CI;
+ใส่ fine-grained token (contents + pull-requests write) เป็น secret `REDDOG_AUTOFIX_TOKEN` ถ้าต้องการให้ CI รันบน PR เหล่านั้น
+
 ## วัดความแม่นยำของ scanner
 
 `reddog bench` เป็น regression gate ของ `sast` และ `secrets` บนชุดตัวอย่างสังเคราะห์ที่ระบุคำตอบไว้ใน [bench/example.toml](bench/example.toml)
