@@ -27,13 +27,29 @@ pub struct Url {
     pub host: String,
     pub port: u16,
     pub path: String,
+    /// Plain HTTP, allowed only to a loopback host (a model server on this
+    /// machine); everything else must be HTTPS.
+    pub plain: bool,
+}
+
+fn is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl Url {
     pub fn parse(raw: &str) -> Result<Url> {
-        let rest = raw
-            .strip_prefix("https://")
-            .ok_or_else(|| anyhow!("only https:// URLs are allowed for feeds: {raw}"))?;
+        let (rest, plain) = match raw.strip_prefix("https://") {
+            Some(r) => (r, false),
+            None => (
+                raw.strip_prefix("http://")
+                    .ok_or_else(|| anyhow!("only https:// URLs are allowed for feeds: {raw}"))?,
+                true,
+            ),
+        };
         let (authority, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
@@ -47,10 +63,20 @@ impl Url {
             }
             _ => (authority.to_string(), 443),
         };
+        let host = host.trim_matches(['[', ']']).to_string();
+        if plain && !is_loopback(&host) {
+            bail!("plain http:// is only allowed to a loopback host: {raw}");
+        }
+        let port = if plain && !authority.contains(':') {
+            80
+        } else {
+            port
+        };
         Ok(Url {
-            host: host.trim_matches(['[', ']']).to_string(),
+            host,
             port,
             path: path.to_string(),
+            plain,
         })
     }
 
@@ -277,6 +303,13 @@ impl HttpClient {
     ) -> Result<Response> {
         let u = Url::parse(url)?;
         let work = async {
+            if u.plain {
+                // Loopback only (enforced in Url::parse): never proxied.
+                let tcp = TcpStream::connect((u.host.as_str(), u.port))
+                    .await
+                    .with_context(|| format!("connecting to {}", u.authority()))?;
+                return exchange(tcp, method, &u, body.as_deref(), headers, max_body).await;
+            }
             let tcp = match &self.proxy {
                 Some((ph, pp)) if !self.bypass_proxy(&u.host) => {
                     let mut s = TcpStream::connect((ph.as_str(), *pp))
@@ -470,11 +503,16 @@ mod tests {
             Url {
                 host: "api.osv.dev".into(),
                 port: 443,
-                path: "/v1/querybatch".into()
+                path: "/v1/querybatch".into(),
+                plain: false,
             }
         );
         assert_eq!(Url::parse("https://mirror.corp:8443").unwrap().port, 8443);
         assert!(Url::parse("http://api.osv.dev/").is_err());
+        assert!(Url::parse("http://10.0.0.5:8080/").is_err());
+        let local = Url::parse("http://127.0.0.1:8080/v1/chat/completions").unwrap();
+        assert!(local.plain && local.port == 8080);
+        assert_eq!(Url::parse("http://localhost/v1").unwrap().port, 80);
         assert!(Url::parse("https://user:pw@host/").is_err());
     }
 

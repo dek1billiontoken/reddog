@@ -160,6 +160,9 @@ function renderFindings() {
       const verdict = { true_positive: "น่าจะเป็นช่องโหว่จริง", false_positive: "น่าจะเป็น false positive", uncertain: "ตัดสินไม่ได้จากโค้ดที่เห็น" }[ai.verdict] ?? ai.verdict;
       const confidence = { high: "มั่นใจสูง", medium: "มั่นใจปานกลาง", low: "มั่นใจต่ำ" }[ai.confidence] ?? String(ai.confidence ?? "");
       details.append(element("p", `AI review: ${verdict} (${confidence}) — ${String(ai.rationale ?? "")} [${String(ai.model ?? "")}]`, "muted"));
+      for (const op of Array.isArray(ai.opinions) ? ai.opinions : []) {
+        details.append(element("p", `  · ${String(op.model ?? "")}: ${String(op.verdict ?? "")} / ${String(op.confidence ?? "")} — ${String(op.rationale ?? "")}`, "muted"));
+      }
     }
     if (raw.duplicate_of) details.append(element("p", `ซ้ำกับรายการอื่น (fp ${raw.duplicate_of})`, "muted"));
     if (raw.description) details.append(element("p", raw.description, "detail-text"));

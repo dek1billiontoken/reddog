@@ -27,6 +27,16 @@ use crate::report::{self, Format};
 use crate::scanners::code::{secrets, walk};
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+/// A code model served by Hugging Face Inference Providers.
+pub const DEFAULT_HF_MODEL: &str = "Qwen/Qwen3-Coder-30B-A3B-Instruct";
+pub const DEFAULT_HF_ENDPOINT: &str = "https://router.huggingface.co/v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Provider {
+    Claude,
+    Hf,
+    Both,
+}
 const API_VERSION: &str = "2026-10-21";
 /// Server-side fallback when the model's safety classifiers decline (security
 /// code can look like attack code); the API retries on another model.
@@ -47,9 +57,22 @@ pub struct AiReviewArgs {
     /// Write the reviewed report here instead of over --report.
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Who reviews: Claude, a Hugging Face model (HF Inference Providers or a
+    /// local OpenAI-compatible server), or both with a consensus verdict.
+    #[arg(long, value_enum, default_value_t = Provider::Claude)]
+    pub provider: Provider,
     /// Claude model.
     #[arg(long, default_value = DEFAULT_MODEL)]
     pub model: String,
+    /// Hugging Face model id (as the endpoint names it).
+    #[arg(long, default_value = DEFAULT_HF_MODEL)]
+    pub hf_model: String,
+    /// OpenAI-compatible base URL: the HF router, or a model server on this
+    /// machine (llama.cpp, vLLM, TGI, Ollama), e.g. http://127.0.0.1:8080/v1.
+    /// Plain http is accepted for loopback only. Default: $REDDOG_HF_ENDPOINT
+    /// or https://router.huggingface.co/v1.
+    #[arg(long)]
+    pub hf_endpoint: Option<String>,
     /// Review at most this many findings (highest severity first).
     #[arg(long, default_value_t = 25)]
     pub max: usize,
@@ -270,7 +293,22 @@ pub fn parse_response(status: u16, body: &[u8], model: &str) -> Result<AiReview>
                 .and_then(|b| b["text"].as_str())
         })
         .ok_or_else(|| anyhow!("no text in response"))?;
-    let out: Value = serde_json::from_str(text).context("verdict is not JSON")?;
+    // The model that actually answered (a fallback may have served the turn).
+    let served = v["model"].as_str().unwrap_or(model);
+    verdict_from_text(text, served)
+}
+
+/// The first JSON object in a model's answer (open models sometimes wrap it
+/// in a code fence or add a sentence) as a review.
+pub fn verdict_from_text(text: &str, model: &str) -> Result<AiReview> {
+    let start = text
+        .find('{')
+        .ok_or_else(|| anyhow!("no JSON verdict in answer"))?;
+    let end = text
+        .rfind('}')
+        .ok_or_else(|| anyhow!("no JSON verdict in answer"))?;
+    let out: Value =
+        serde_json::from_str(text.get(start..=end).unwrap_or("")).context("verdict is not JSON")?;
     let verdict = match out["verdict"].as_str() {
         Some("true_positive") => AiVerdict::TruePositive,
         Some("false_positive") => AiVerdict::FalsePositive,
@@ -289,13 +327,12 @@ pub fn parse_response(status: u16, body: &[u8], model: &str) -> Result<AiReview>
         .chars()
         .take(1000)
         .collect();
-    // The model that actually answered (a fallback may have served the turn).
-    let served = v["model"].as_str().unwrap_or(model).to_string();
     Ok(AiReview {
         verdict,
         confidence,
         rationale,
-        model: served,
+        model: model.to_string(),
+        opinions: Vec::new(),
     })
 }
 
@@ -349,6 +386,196 @@ async fn review_one(
     }
     let resp = http.post_json_with(url, &body, &headers).await?;
     parse_response(resp.status, &resp.body, model)
+}
+
+// ------------------------------------------------------------ hugging face --
+
+/// OpenAI-compatible Chat Completions body (HF router, llama.cpp, vLLM, TGI).
+pub fn hf_request_body(model: &str, content: &str) -> Value {
+    json!({
+        "model": model,
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "system", "content": format!("{SYSTEM}\nAnswer with only a JSON object with the keys verdict, confidence and rationale.")},
+            {"role": "user", "content": content}
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "verdict", "strict": true, "schema": schema()}
+        }
+    })
+}
+
+pub fn parse_hf_response(status: u16, body: &[u8], model: &str) -> Result<AiReview> {
+    let v: Value = serde_json::from_slice(body)
+        .with_context(|| format!("HTTP {status}: response is not JSON"))?;
+    if status != 200 {
+        let msg = v["error"]["message"]
+            .as_str()
+            .or_else(|| v["error"].as_str())
+            .unwrap_or("unknown error");
+        bail!("HTTP {status}: {msg}");
+    }
+    let choice = &v["choices"][0];
+    if choice["finish_reason"] == "length" {
+        bail!("response was cut off (max_tokens)");
+    }
+    let text = choice["message"]["content"]
+        .as_str()
+        .ok_or_else(|| anyhow!("no message content in response"))?;
+    verdict_from_text(text, model)
+}
+
+fn hf_endpoint(flag: &Option<String>) -> String {
+    flag.clone()
+        .or_else(|| {
+            std::env::var("REDDOG_HF_ENDPOINT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.into())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+async fn review_hf(
+    http: &HttpClient,
+    endpoint: &str,
+    token: Option<&str>,
+    model: &str,
+    content: &str,
+) -> Result<AiReview> {
+    let body = hf_request_body(model, content);
+    let bearer = token.map(|t| format!("Bearer {t}"));
+    let headers: Vec<(&str, &str)> = bearer
+        .as_deref()
+        .map(|b| vec![("Authorization", b)])
+        .unwrap_or_default();
+    let url = format!("{endpoint}/chat/completions");
+    let resp = http.post_json_with(&url, &body, &headers).await?;
+    // Some OpenAI-compatible servers (llama-cpp-python, older TGI) reject
+    // `json_schema`; retry once without it and rely on the prompt + tolerant parser.
+    if resp.status != 200 && rejects_response_format(&resp.body) {
+        let mut plain = body;
+        plain.as_object_mut().map(|o| o.remove("response_format"));
+        let resp = http.post_json_with(&url, &plain, &headers).await?;
+        return parse_hf_response(resp.status, &resp.body, model);
+    }
+    parse_hf_response(resp.status, &resp.body, model)
+}
+
+fn rejects_response_format(body: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(body);
+    s.contains("response_format") || s.contains("json_schema")
+}
+
+fn lower(a: AiConfidence, b: AiConfidence) -> AiConfidence {
+    let rank = |c| match c {
+        AiConfidence::High => 2,
+        AiConfidence::Medium => 1,
+        AiConfidence::Low => 0,
+    };
+    if rank(a) <= rank(b) { a } else { b }
+}
+
+/// Two models' verdicts as one: agreement keeps the verdict at the lower
+/// confidence, disagreement is uncertain. A lone answer (the other model
+/// failed) is kept but capped at medium, so it cannot lower priority alone.
+pub fn consensus(a: Result<AiReview>, b: Result<AiReview>) -> Result<AiReview> {
+    match (a, b) {
+        (Ok(a), Ok(b)) => {
+            let model = format!("{} + {}", a.model, b.model);
+            let (verdict, confidence, rationale) = if a.verdict == b.verdict {
+                (
+                    a.verdict,
+                    lower(a.confidence, b.confidence),
+                    a.rationale.clone(),
+                )
+            } else {
+                (
+                    AiVerdict::Uncertain,
+                    AiConfidence::Low,
+                    format!(
+                        "The models disagree. {}: {:?} ({}). {}: {:?} ({}).",
+                        a.model, a.verdict, a.rationale, b.model, b.verdict, b.rationale
+                    ),
+                )
+            };
+            Ok(AiReview {
+                verdict,
+                confidence,
+                rationale,
+                model,
+                opinions: vec![a, b],
+            })
+        }
+        (Ok(one), Err(e)) | (Err(e), Ok(one)) => Ok(AiReview {
+            confidence: lower(one.confidence, AiConfidence::Medium),
+            rationale: format!("Only {} answered ({e:#}). {}", one.model, one.rationale),
+            ..one
+        }),
+        (Err(a), Err(b)) => Err(anyhow!("{a:#}; {b:#}")),
+    }
+}
+
+struct Reviewers {
+    http: HttpClient,
+    provider: Provider,
+    claude: Option<(String, Auth, String)>,
+    hf: Option<(String, Option<String>, String)>,
+}
+
+impl Reviewers {
+    fn new(args: &AiReviewArgs) -> Result<Reviewers> {
+        let wants_claude = matches!(args.provider, Provider::Claude | Provider::Both);
+        let wants_hf = matches!(args.provider, Provider::Hf | Provider::Both);
+        let claude = if wants_claude {
+            Some((api_url(), auth_from_env()?, args.model.clone()))
+        } else {
+            None
+        };
+        let hf = if wants_hf {
+            let endpoint = hf_endpoint(&args.hf_endpoint);
+            let local = crate::intel::http::Url::parse(&endpoint)?.plain;
+            let token = std::env::var("HF_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty());
+            if token.is_none() && !local {
+                bail!(
+                    "no Hugging Face token: set HF_TOKEN (a token with Inference Providers \
+                     access), or point --hf-endpoint at a local model server"
+                );
+            }
+            Some((endpoint, token, args.hf_model.clone()))
+        } else {
+            None
+        };
+        Ok(Reviewers {
+            http: HttpClient::new(Duration::from_secs(300))?,
+            provider: args.provider,
+            claude,
+            hf,
+        })
+    }
+
+    async fn review(&self, content: &str) -> Result<AiReview> {
+        let claude = async {
+            let (url, auth, model) = self.claude.as_ref().expect("claude configured");
+            review_one(&self.http, url, auth, model, content).await
+        };
+        let hf = async {
+            let (endpoint, token, model) = self.hf.as_ref().expect("hf configured");
+            review_hf(&self.http, endpoint, token.as_deref(), model, content).await
+        };
+        match self.provider {
+            Provider::Claude => claude.await,
+            Provider::Hf => hf.await,
+            Provider::Both => {
+                let (a, b) = futures::join!(claude, hf);
+                consensus(a, b)
+            }
+        }
+    }
 }
 
 // -------------------------------------------------------------------- run --
@@ -423,14 +650,12 @@ pub async fn run(args: &AiReviewArgs) -> Result<Vec<ReviewResult>> {
         return Ok(results);
     }
 
-    let auth = auth_from_env()?;
-    let url = api_url();
-    let http = HttpClient::new(Duration::from_secs(300))?;
+    let reviewers = Reviewers::new(args)?;
     let reviewed: Vec<(usize, ReviewResult)> = futures::stream::iter(jobs)
         .map(|(i, base, content)| {
-            let (http, url, auth, model) = (&http, &url, &auth, &args.model);
+            let reviewers = &reviewers;
             async move {
-                let r = review_one(http, url, auth, model, &content).await;
+                let r = reviewers.review(&content).await;
                 let res = match r {
                     Ok(review) => ReviewResult {
                         review: Some(review),
@@ -515,6 +740,7 @@ mod tests {
             confidence: AiConfidence::Low,
             rationale: String::new(),
             model: "m".into(),
+            opinions: vec![],
         });
         assert_eq!(candidates(&fs, false, 10), vec![0]);
         assert_eq!(candidates(&fs, true, 10), vec![2, 0]);
@@ -600,6 +826,7 @@ mod tests {
             confidence: AiConfidence::High,
             rationale: "dummy key in a test".into(),
             model: "m".into(),
+            opinions: vec![],
         });
         let mut fs = vec![f];
         crate::triage::annotate(&mut fs);
@@ -613,6 +840,65 @@ mod tests {
         let toml_text = suppression_toml(&report);
         let parsed: toml::Value = toml::from_str(&toml_text).unwrap();
         assert_eq!(parsed["suppress"].as_array().unwrap().len(), 1);
+    }
+
+    fn review(v: AiVerdict, c: AiConfidence, m: &str) -> AiReview {
+        AiReview {
+            verdict: v,
+            confidence: c,
+            rationale: format!("{m} says"),
+            model: m.into(),
+            opinions: vec![],
+        }
+    }
+
+    #[test]
+    fn consensus_rules() {
+        use AiConfidence::*;
+        use AiVerdict::*;
+        let agree = consensus(
+            Ok(review(FalsePositive, High, "a")),
+            Ok(review(FalsePositive, Medium, "b")),
+        )
+        .unwrap();
+        assert_eq!((agree.verdict, agree.confidence), (FalsePositive, Medium));
+        assert_eq!(agree.model, "a + b");
+        assert_eq!(agree.opinions.len(), 2);
+        let split = consensus(
+            Ok(review(FalsePositive, High, "a")),
+            Ok(review(TruePositive, High, "b")),
+        )
+        .unwrap();
+        assert_eq!((split.verdict, split.confidence), (Uncertain, Low));
+        let lone = consensus(Ok(review(FalsePositive, High, "a")), Err(anyhow!("down"))).unwrap();
+        assert_eq!(lone.confidence, Medium);
+        assert!(lone.rationale.contains("Only a answered"));
+        assert!(consensus(Err(anyhow!("x")), Err(anyhow!("y"))).is_err());
+    }
+
+    #[test]
+    fn hf_request_and_response() {
+        let b = hf_request_body("Qwen/Qwen3-Coder-30B-A3B-Instruct", "c");
+        assert_eq!(b["messages"][0]["role"], "system");
+        assert_eq!(b["response_format"]["type"], "json_schema");
+        assert!(rejects_response_format(
+            b"{\"detail\":\"'response_format','type' Input should be 'text' or 'json_object'\"}"
+        ));
+        assert!(!rejects_response_format(b"{\"error\":\"rate limited\"}"));
+        let ok = json!({"choices": [{"finish_reason": "stop", "message": {"content":
+            "```json\n{\"verdict\":\"uncertain\",\"confidence\":\"low\",\"rationale\":\"r\"}\n```"}}]});
+        let r = parse_hf_response(200, ok.to_string().as_bytes(), "q").unwrap();
+        assert_eq!(r.verdict, AiVerdict::Uncertain);
+        assert_eq!(r.model, "q");
+        let cut = json!({"choices": [{"finish_reason": "length", "message": {"content": "{"}}]});
+        assert!(parse_hf_response(200, cut.to_string().as_bytes(), "q").is_err());
+        let err = json!({"error": "Model not supported"});
+        assert!(
+            parse_hf_response(400, err.to_string().as_bytes(), "q")
+                .unwrap_err()
+                .to_string()
+                .contains("Model not supported")
+        );
     }
 
     fn test_report() -> Report {
