@@ -285,7 +285,16 @@ fn direct_deps(roots: &[PathBuf], manifests: &[(&str, DirectParser)]) -> BTreeSe
 /// source under `roots`. Findings from images or binaries (no source) are
 /// left alone.
 pub fn annotate(findings: &mut [Finding], roots: &[PathBuf]) {
-    const ECOS: [&str; 5] = ["Go", "crates.io", "PyPI", "npm", "Maven"];
+    const ECOS: [&str; 8] = [
+        "Go",
+        "crates.io",
+        "PyPI",
+        "npm",
+        "Maven",
+        "Packagist",
+        "RubyGems",
+        "NuGet",
+    ];
     let wanted = findings
         .iter()
         .any(|f| f.scanner == "deps" && f.ecosystem.as_deref().is_some_and(|e| ECOS.contains(&e)));
@@ -322,6 +331,12 @@ pub fn annotate(findings: &mut [Finding], roots: &[PathBuf]) {
                 // Java packages do not map reliably to Maven coordinates, so
                 // Maven never claims absence (no direct-dependency list).
                 Some("Maven") => ("Maven", &["java", "kt", "scala", "groovy"], &[]),
+                // PHP namespaces, Ruby require paths (and Bundler.require) and
+                // .NET namespaces don't map reliably to package names either:
+                // these only ever report use.
+                Some("Packagist") => ("Packagist", &["php"], &[]),
+                Some("RubyGems") => ("RubyGems", &["rb", "rake", "gemspec"], &[]),
+                Some("NuGet") => ("NuGet", &["cs", "fs", "vb", "cshtml", "razor"], &[]),
                 _ => continue,
             };
         let (files, direct) = cache
@@ -332,6 +347,9 @@ pub fn annotate(findings: &mut [Finding], roots: &[PathBuf]) {
             "crates.io" => rust_reach(files, name, &f.vulnerable_symbols),
             "PyPI" => python_reach(files, name, &f.vulnerable_symbols),
             "npm" => npm_reach(files, name, &f.vulnerable_symbols),
+            "Packagist" => php_reach(files, name, &f.vulnerable_symbols),
+            "RubyGems" => ruby_reach(files, name, &f.vulnerable_symbols),
+            "NuGet" => nuget_reach(files, name, &f.vulnerable_symbols),
             _ => maven_reach(files, name, &f.vulnerable_symbols),
         };
         // Absence only means something for a direct dependency.
@@ -431,7 +449,7 @@ fn absence_trusted(eco: &str, name: &str) -> bool {
             let norm = pypi_normalize(name);
             !norm.contains('-') || pypi_import_names(name).1
         }
-        "Maven" => false,
+        "Maven" | "Packagist" | "RubyGems" | "NuGet" => false,
         _ => true,
     }
 }
@@ -557,6 +575,113 @@ fn maven_reach(files: &[Source], coord: &str, symbols: &[String]) -> Option<Reac
     } else {
         None
     }
+}
+
+/// Use-only result: `imported`/`referenced` when any file matches, else no claim.
+fn use_only(
+    files: &[Source],
+    symbols: &[String],
+    uses: impl Fn(&str) -> bool,
+) -> Option<Reachability> {
+    let mut imported = false;
+    let mut evidence = Vec::new();
+    for f in files {
+        if uses(&f.text) {
+            imported = true;
+            symbol_evidence(f, symbols, &mut evidence);
+        }
+    }
+    imported.then(|| status(true, evidence)).flatten()
+}
+
+/// Lower-cased letters and digits only (`guzzle-http` == `GuzzleHttp`).
+fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Packagist `vendor/package`: a `use` / fully-qualified name whose first
+/// namespace segment matches the vendor or package (case and dashes ignored).
+fn php_reach(files: &[Source], pkg: &str, symbols: &[String]) -> Option<Reachability> {
+    let (vendor, package) = pkg.split_once('/').unwrap_or((pkg, pkg));
+    let keys = [squash(vendor), squash(package)];
+    use_only(files, symbols, |text| {
+        text.lines().any(|l| {
+            let t = l.trim_start();
+            let Some(rest) = t.strip_prefix("use ") else {
+                return false;
+            };
+            let rest = rest
+                .trim_start_matches("function ")
+                .trim_start_matches("const ");
+            let first = rest
+                .trim_start_matches('\\')
+                .split('\\')
+                .next()
+                .unwrap_or("");
+            keys.iter().any(|k| !k.is_empty() && squash(first) == *k)
+        })
+    })
+}
+
+/// RubyGems: `require "gem"` or `require "gem/..."` (dashes may become
+/// slashes or underscores).
+fn ruby_reach(files: &[Source], gem: &str, symbols: &[String]) -> Option<Reachability> {
+    let paths = [
+        gem.to_string(),
+        gem.replace('-', "/"),
+        gem.replace('-', "_"),
+    ];
+    use_only(files, symbols, |text| {
+        text.lines().any(|l| {
+            let t = l.trim_start();
+            let Some(rest) = t
+                .strip_prefix("require ")
+                .or_else(|| t.strip_prefix("require("))
+                .or_else(|| t.strip_prefix("gem "))
+            else {
+                return false;
+            };
+            let rest = rest.trim_start();
+            let Some(q) = rest.chars().next().filter(|c| matches!(c, '\'' | '"')) else {
+                return false;
+            };
+            let Some(end) = rest[1..].find(q) else {
+                return false;
+            };
+            let req = &rest[1..1 + end];
+            paths
+                .iter()
+                .any(|p| req == p || req.starts_with(&format!("{p}/")))
+        })
+    })
+}
+
+/// NuGet: `using Id;` / `using Id.Sub;` (also `open` in F#, `Imports` in VB).
+fn nuget_reach(files: &[Source], id: &str, symbols: &[String]) -> Option<Reachability> {
+    let id_lower = id.to_ascii_lowercase();
+    use_only(files, symbols, |text| {
+        text.lines().any(|l| {
+            let t = l.trim_start();
+            let Some(rest) = t
+                .strip_prefix("using ")
+                .or_else(|| t.strip_prefix("global using "))
+                .or_else(|| t.strip_prefix("open "))
+                .or_else(|| t.strip_prefix("Imports "))
+            else {
+                return false;
+            };
+            let rest = rest.trim_start_matches("static ");
+            let ns = rest
+                .split(|c: char| c == ';' || c == '=' || c.is_whitespace())
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            ns == id_lower || ns.starts_with(&format!("{id_lower}."))
+        })
+    })
 }
 
 /// Direct requirements in a requirements.txt (normalized names).
@@ -876,5 +1001,43 @@ mod tests {
             d.into_iter().collect::<Vec<_>>(),
             vec!["django", "pyjwt", "ruamel-yaml"]
         );
+    }
+
+    #[test]
+    fn php_ruby_nuget_report_use_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::write(
+            p.join("a.php"),
+            "<?php\nuse GuzzleHttp\\Client;\n$c = new Client();\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("b.rb"),
+            "require 'net/http'\nrequire \"nokogiri\"\nNokogiri::HTML(x)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("C.cs"),
+            "using Newtonsoft.Json.Linq;\nvar o = JObject.Parse(s);\n",
+        )
+        .unwrap();
+        let mut cs = pkg("NuGet", "Newtonsoft.Json");
+        cs.vulnerable_symbols = vec!["JObject.Parse".into()];
+        let mut fs = vec![
+            pkg("Packagist", "guzzlehttp/guzzle"),
+            pkg("Packagist", "monolog/monolog"),
+            pkg("RubyGems", "nokogiri"),
+            pkg("RubyGems", "rack"),
+            cs,
+            pkg("NuGet", "Serilog"),
+        ];
+        annotate(&mut fs, &[p.to_path_buf()]);
+        assert_eq!(status_of(&fs[0]), Some(ReachabilityStatus::Imported));
+        assert_eq!(status_of(&fs[1]), None);
+        assert_eq!(status_of(&fs[2]), Some(ReachabilityStatus::Imported));
+        assert_eq!(status_of(&fs[3]), None);
+        assert_eq!(status_of(&fs[4]), Some(ReachabilityStatus::Referenced));
+        assert_eq!(status_of(&fs[5]), None);
     }
 }

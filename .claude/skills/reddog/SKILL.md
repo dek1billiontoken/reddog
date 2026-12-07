@@ -73,8 +73,8 @@ The report directory also holds `license-obligations.json`, `THIRD-PARTY-NOTICES
 Model files and Hugging Face references are in `ai-models.json`; a `ai-model.pickle-dangerous-import` finding means loading that file runs code — tell the user not to load it.
 
 `reddog ai-review --report <json> --path <dir>` asks a model whether sast/secrets/iac findings are false positives. Run it only when the user asks; show `--dry-run` output first if they want to see what is sent.
-- `--provider local`: a model server on this machine (Ollama `qwen2.5-coder:7b` by default, or `--local-endpoint http://127.0.0.1:8080/v1` for llama.cpp). No key, nothing leaves the machine; prefer it when the user wants no API.
-- `--provider claude` (default, `ANTHROPIC_API_KEY`), `hf` (`HF_TOKEN`, or any OpenAI-compatible gateway via `--hf-endpoint`), `both` (Claude + HF consensus). These send masked snippets to that service.
+- `--provider local` (default): a model server on this machine (Ollama `qwen2.5-coder:7b` by default, or `--local-endpoint http://127.0.0.1:8080/v1` for llama.cpp). No key, nothing leaves the machine; prefer it when the user wants no API.
+- `--provider claude` (`ANTHROPIC_API_KEY`), `hf` (`HF_TOKEN`, or any OpenAI-compatible gateway via `--hf-endpoint`), `both` (Claude + HF consensus). These send masked snippets to that service.
 Present `ai_review` verdicts as advice, not as proof. A local or HF model alone never lowers priority.
 
 Report skipped/failed scanners explicitly — a clean result from a scanner that did not run is not clean.
