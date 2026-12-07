@@ -30,12 +30,19 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// A code model served by Hugging Face Inference Providers.
 pub const DEFAULT_HF_MODEL: &str = "Qwen/Qwen3-Coder-30B-A3B-Instruct";
 pub const DEFAULT_HF_ENDPOINT: &str = "https://router.huggingface.co/v1";
+/// Ollama's OpenAI-compatible endpoint; llama.cpp's server defaults to :8080/v1.
+pub const DEFAULT_LOCAL_ENDPOINT: &str = "http://127.0.0.1:11434/v1";
+/// An Ollama model tag that runs on a laptop CPU/GPU.
+pub const DEFAULT_LOCAL_MODEL: &str = "qwen2.5-coder:7b";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Provider {
     Claude,
     Hf,
     Both,
+    /// A model server on this machine (Ollama, llama.cpp, vLLM): no API key,
+    /// and source never leaves the machine.
+    Local,
 }
 const API_VERSION: &str = "2026-10-21";
 /// Server-side fallback when the model's safety classifiers decline (security
@@ -73,6 +80,13 @@ pub struct AiReviewArgs {
     /// or https://router.huggingface.co/v1.
     #[arg(long)]
     pub hf_endpoint: Option<String>,
+    /// Model name for --provider local, as the local server names it.
+    #[arg(long, default_value = DEFAULT_LOCAL_MODEL)]
+    pub local_model: String,
+    /// Loopback base URL for --provider local. Default: $REDDOG_LOCAL_ENDPOINT
+    /// or http://127.0.0.1:11434/v1 (Ollama); llama.cpp: http://127.0.0.1:8080/v1.
+    #[arg(long)]
+    pub local_endpoint: Option<String>,
     /// Review at most this many findings (highest severity first).
     #[arg(long, default_value_t = 25)]
     pub max: usize,
@@ -426,6 +440,30 @@ pub fn parse_hf_response(status: u16, body: &[u8], model: &str) -> Result<AiRevi
     verdict_from_text(text, model)
 }
 
+/// The local endpoint, refused unless it is plain http on a loopback address,
+/// so `--provider local` can promise that no source leaves the machine.
+fn local_endpoint(flag: &Option<String>) -> Result<String> {
+    let endpoint = flag
+        .clone()
+        .or_else(|| {
+            std::env::var("REDDOG_LOCAL_ENDPOINT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_LOCAL_ENDPOINT.into())
+        .trim_end_matches('/')
+        .to_string();
+    let url = crate::intel::http::Url::parse(&endpoint)
+        .with_context(|| format!("--local-endpoint {endpoint}"))?;
+    if !url.plain {
+        bail!(
+            "--provider local needs an http:// endpoint on this machine \
+             (127.0.0.1, ::1 or localhost), got {endpoint}"
+        );
+    }
+    Ok(endpoint)
+}
+
 fn hf_endpoint(flag: &Option<String>) -> String {
     flag.clone()
         .or_else(|| {
@@ -557,7 +595,13 @@ impl Reviewers {
         } else {
             None
         };
-        let hf = if wants_hf {
+        let hf = if args.provider == Provider::Local {
+            Some((
+                local_endpoint(&args.local_endpoint)?,
+                None,
+                args.local_model.clone(),
+            ))
+        } else if wants_hf {
             let endpoint = hf_endpoint(&args.hf_endpoint);
             let local = crate::intel::http::Url::parse(&endpoint)?.plain;
             let token = std::env::var("HF_TOKEN")
@@ -593,6 +637,17 @@ impl Reviewers {
         match self.provider {
             Provider::Claude => claude.await,
             Provider::Hf => hf.await.map(hf_alone),
+            Provider::Local => hf.await.map(hf_alone).map_err(|e| {
+                if format!("{e:#}").contains("onnect") {
+                    anyhow!(
+                        "{e:#}\n  no local model server answered: start one, e.g. \
+                         `ollama serve` and `ollama pull {DEFAULT_LOCAL_MODEL}`, \
+                         or pass --local-endpoint http://127.0.0.1:8080/v1 for llama.cpp"
+                    )
+                } else {
+                    e
+                }
+            }),
             Provider::Both => {
                 let (a, b) = futures::join!(claude, hf);
                 consensus(a, b)
@@ -873,6 +928,18 @@ mod tests {
             model: m.into(),
             opinions: vec![],
         }
+    }
+
+    #[test]
+    fn local_endpoint_must_be_loopback() {
+        let ok = |s: &str| local_endpoint(&Some(s.into()));
+        assert_eq!(
+            ok("http://127.0.0.1:8080/v1/").unwrap(),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert!(ok("http://localhost:11434/v1").is_ok());
+        assert!(ok("https://router.huggingface.co/v1").is_err());
+        assert!(ok("http://10.0.0.5:11434/v1").is_err());
     }
 
     #[test]
