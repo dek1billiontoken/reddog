@@ -396,7 +396,7 @@ pub fn hf_request_body(model: &str, content: &str) -> Value {
         "model": model,
         "max_tokens": 1024,
         "messages": [
-            {"role": "system", "content": format!("{SYSTEM}\nAnswer with only a JSON object with the keys verdict, confidence and rationale.")},
+            {"role": "system", "content": format!("{SYSTEM}\nAnswer with only a JSON object with the keys verdict (\"true_positive\", \"false_positive\" or \"uncertain\"), confidence (\"high\", \"medium\" or \"low\") and rationale (one or two sentences).")},
             {"role": "user", "content": content}
         ],
         "response_format": {
@@ -456,9 +456,15 @@ async fn review_hf(
     // Some OpenAI-compatible servers (llama-cpp-python, older TGI) reject
     // `json_schema`; retry once without it and rely on the prompt + tolerant parser.
     if resp.status != 200 && rejects_response_format(&resp.body) {
-        let mut plain = body;
-        plain.as_object_mut().map(|o| o.remove("response_format"));
-        let resp = http.post_json_with(&url, &plain, &headers).await?;
+        // Next try plain JSON mode (llama.cpp, Ollama), then no constraint at all.
+        let mut body = body;
+        body["response_format"] = json!({"type": "json_object"});
+        let resp = http.post_json_with(&url, &body, &headers).await?;
+        if resp.status == 200 || !rejects_response_format(&resp.body) {
+            return parse_hf_response(resp.status, &resp.body, model);
+        }
+        body.as_object_mut().map(|o| o.remove("response_format"));
+        let resp = http.post_json_with(&url, &body, &headers).await?;
         return parse_hf_response(resp.status, &resp.body, model);
     }
     parse_hf_response(resp.status, &resp.body, model)
