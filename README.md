@@ -19,6 +19,12 @@
 
 ---
 
+## Video walkthrough
+
+[![reddog tutorial video (2:33, Thai narration and captions)](docs/media/reddog-tutorial.png)](docs/media/reddog-tutorial.mp4)
+
+A 2.5-minute tour covering the three modes, the scan flow (engine → scanners → intel → triage → reports → gate), the HTML report, `ai-models`, `ai-review` with Claude / Hugging Face / both, `fix`, and CI and offline use. Narration is Thai (synthesized with `facebook/mms-tts-tha`) with Thai captions; the commands shown on screen are real.
+
 ## Why reddog
 
 - **One tool, both sides.** Hosts: ports, TLS, web, UDP, SSH audit. Code: secrets (including git history), SAST with taint tracking, IaC, dependency CVEs, licenses, SBOM, container images, binaries.
