@@ -22,6 +22,8 @@ cargo build --release                                   # target/release/reddog(
 - `src/intel/bulk.rs` — `intel sync --osv-ecosystem`: whole-ecosystem OSV exports into `osv-bulk/`, filtered to the requested release.
 - `src/reachability.rs` — Go/Rust source search for the vulnerable symbols an advisory names; sets `Finding.reachability` before triage. Absence is only claimed for direct dependencies and only lowers priority.
 - `scripts/real-images.sh` — end-to-end check on digest-pinned real images and `tests/fixtures/reachability` (workflow `real-images`). Run it after changing image, intel or reachability code.
+- `src/scanners/code/ai_models.rs` — `ai-models`: model files (pickle opcodes walked, never executed) and Hugging Face references; offline.
+- `src/ai_review.rs` — `reddog ai-review`: the only code path that sends source to an outside service (Claude API). Keep it a separate command, mask snippets with `mask_secrets`, and keep verdicts advisory (`Finding.ai_review`; only a high-confidence false positive lowers priority, never deletes or suppresses).
 - `src/report/upgrade.rs` — per-component upgrade plan (`Report.upgrades`) from findings' `fixed_versions`.
 - `src/intel/` — strict HTTPS client (no reqwest), OSV client, deps.dev release metadata (`component-risk`), CVSS v3 calculator, KEV/EPSS enrichment (applied in `engine::execute` after `run_all`).
 - `src/runner.rs` — native-or-Docker execution with timeout; Docker images are pinned in `config::Images`.
@@ -36,6 +38,7 @@ cargo build --release                                   # target/release/reddog(
 - Verify crate/image versions before bumping (`cargo search`, Docker Hub tags API); never guess.
 - Supply chain: third-party engines (Semgrep, Trivy, Gitleaks, nmap, Nuclei) run by default — native binary when installed, otherwise the pinned Docker image; `--no-external` / `external = false` restricts a scan to built-in Rust scanners. A new third-party engine must return true from `ScannerId::is_external`. Intel fetching stays data-only (OSV API and export bucket, KEV, EPSS, deps.dev release metadata) over validated HTTPS. When the OSV API fails, scanners and upgrade verification fall back to a local bundle if one exists.
 - `--offline` must mean zero outbound requests.
+- Source code leaves the machine only through `reddog ai-review`, which the user runs explicitly.
 
 ## Adding a scanner
 

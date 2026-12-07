@@ -18,7 +18,7 @@ pub enum Format {
 }
 
 impl Format {
-    fn file_name(self) -> &'static str {
+    pub fn file_name(self) -> &'static str {
         match self {
             Format::Json => "reddog-report.json",
             Format::Sarif => "reddog-report.sarif",

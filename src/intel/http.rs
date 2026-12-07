@@ -141,6 +141,20 @@ fn proxy_from_env() -> Result<Option<(String, u16)>> {
     )))
 }
 
+/// Header names are tokens and values carry no control characters, so a
+/// header cannot inject CR/LF into the request.
+fn validate_headers(headers: &[(&str, &str)]) -> Result<()> {
+    for (k, v) in headers {
+        if k.is_empty()
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || v.bytes().any(|b| b.is_ascii_control())
+        {
+            bail!("invalid request header {k}");
+        }
+    }
+    Ok(())
+}
+
 impl HttpClient {
     pub fn new(timeout: Duration) -> Result<HttpClient> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -181,14 +195,7 @@ impl HttpClient {
         headers: &[(&str, &str)],
         max_body: usize,
     ) -> Result<Response> {
-        for (k, v) in headers {
-            if k.is_empty()
-                || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                || v.bytes().any(|b| b.is_ascii_control())
-            {
-                bail!("invalid request header {k}");
-            }
-        }
+        validate_headers(headers)?;
         let origin = Url::parse(url)?.host;
         let mut current = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
@@ -229,6 +236,25 @@ impl HttpClient {
             url,
             Some(serde_json::to_vec(body)?),
             &[],
+            self.max_body,
+        )
+        .await
+    }
+
+    /// POST JSON with extra request headers (API keys, version headers).
+    /// Redirects are not followed, so credentials stay with the vetted host.
+    pub async fn post_json_with(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        headers: &[(&str, &str)],
+    ) -> Result<Response> {
+        validate_headers(headers)?;
+        self.request(
+            "POST",
+            url,
+            Some(serde_json::to_vec(body)?),
+            headers,
             self.max_body,
         )
         .await
@@ -325,7 +351,7 @@ where
         u.authority(),
         env!("CARGO_PKG_VERSION")
     );
-    // Header names/values were validated in `get_with` (no CR/LF injection).
+    // Header names/values were validated by `validate_headers` (no CR/LF injection).
     for (k, v) in headers {
         if !k.eq_ignore_ascii_case("accept") {
             req.push_str(&format!("{k}: {v}\r\n"));

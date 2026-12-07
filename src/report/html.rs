@@ -204,6 +204,20 @@ pub fn render(r: &Report) -> String {
                 esc(&r.evidence.join(", "))
             ));
         }
+        if let Some(r) = &f.ai_review {
+            let word = |v: serde_json::Result<serde_json::Value>| {
+                v.ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default()
+            };
+            h.push_str(&format!(
+                "<p><b>AI review:</b> <span class=\"tag\">{} · {}</span> {} <span class=\"muted\">({})</span></p>",
+                esc(&word(serde_json::to_value(r.verdict))),
+                esc(&word(serde_json::to_value(r.confidence))),
+                esc(&r.rationale),
+                esc(&r.model)
+            ));
+        }
         if let Some(primary) = &f.duplicate_of {
             h.push_str(&format!(
                 "<p><b>Duplicate of:</b> <span class=\"tag\">fp {}</span></p>",

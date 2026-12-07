@@ -31,6 +31,7 @@ pub enum ScannerId {
     Image,
     Binaries,
     ComponentRisk,
+    AiModels,
     Semgrep,
     TrivyFs,
     Gitleaks,
@@ -89,7 +90,7 @@ pub enum Domain {
 }
 
 impl ScannerId {
-    pub const ALL: [ScannerId; 22] = [
+    pub const ALL: [ScannerId; 23] = [
         ScannerId::Secrets,
         ScannerId::GitHistory,
         ScannerId::Sast,
@@ -99,6 +100,7 @@ impl ScannerId {
         ScannerId::Image,
         ScannerId::Binaries,
         ScannerId::ComponentRisk,
+        ScannerId::AiModels,
         ScannerId::Semgrep,
         ScannerId::TrivyFs,
         ScannerId::Gitleaks,
@@ -125,6 +127,7 @@ impl ScannerId {
             ScannerId::Image => "image",
             ScannerId::Binaries => "binaries",
             ScannerId::ComponentRisk => "component-risk",
+            ScannerId::AiModels => "ai-models",
             ScannerId::Semgrep => "semgrep",
             ScannerId::TrivyFs => "trivy-fs",
             ScannerId::Gitleaks => "gitleaks",
@@ -152,6 +155,7 @@ impl ScannerId {
             | ScannerId::Image
             | ScannerId::Binaries
             | ScannerId::ComponentRisk
+            | ScannerId::AiModels
             | ScannerId::Semgrep
             | ScannerId::TrivyFs
             | ScannerId::Gitleaks
@@ -182,6 +186,9 @@ impl ScannerId {
             }
             ScannerId::ComponentRisk => {
                 "Built-in operational risk: inactive or outdated components (deps.dev release data)"
+            }
+            ScannerId::AiModels => {
+                "Built-in AI model supply chain: pickle model files, Hugging Face references"
             }
             ScannerId::Semgrep => "SAST rules (Semgrep)",
             ScannerId::TrivyFs => {
@@ -449,6 +456,13 @@ pub async fn run_all(ctx: &ScanContext, quiet: bool) -> (Vec<ScannerRun>, Vec<Fi
                 ScannerId::ComponentRisk,
                 quiet,
                 code::run_component_risk(ctx),
+            )));
+        }
+        if on(ScannerId::AiModels) {
+            jobs.push(Box::pin(timed(
+                ScannerId::AiModels,
+                quiet,
+                code::run_ai_models(ctx),
             )));
         }
         if on(ScannerId::Semgrep) {

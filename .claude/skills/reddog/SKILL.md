@@ -52,6 +52,10 @@ reddog findings --report <json> --scanner deps --grep CVE-2024 --json
 For dependency CVEs, recommend the report's `upgrades` entries (one target version per component that clears every fixable advisory) instead of listing per-CVE fixes; name `unresolved` advisories separately.
 The report directory also holds `license-obligations.json`, `THIRD-PARTY-NOTICES.md` (from `license`) and `component-risk.json` (inactive/outdated components).
 
+Model files and Hugging Face references are in `ai-models.json`; a `ai-model.pickle-dangerous-import` finding means loading that file runs code — tell the user not to load it.
+
+`reddog ai-review --report <json> --path <dir>` asks Claude whether sast/secrets/iac findings are false positives. It sends masked source snippets to the Claude API, so run it only when the user asks; show `--dry-run` output first if they want to see what is sent. Present `ai_review` verdicts as advice, not as proof.
+
 Report skipped/failed scanners explicitly — a clean result from a scanner that did not run is not clean.
 Secrets are masked in reports; never try to recover or print the full value.
 

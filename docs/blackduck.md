@@ -21,6 +21,8 @@
 | Secrets (รวม git history) | ✅ | ⚠️ จำกัด | |
 | IaC / Dockerfile / k8s | ✅ | ⚠️ จำกัด | |
 | สแกนเครื่อง / network / TLS / web | ✅ host mode + `network` (interface/route ของเครื่องที่รัน) | ❌ | นอกขอบเขต Black Duck |
+| AI ช่วยคัด false positive | ✅ `reddog ai-review` (Claude) ตัดสินจากโค้ดรอบ finding ของ `sast` / `secrets` / `iac` | ✅ Polaris AI False Positive Detection | ต้องสั่งเอง ส่ง snippet ที่ mask ค่า secret แล้วไป Claude API; ผลเป็นคำแนะนำ ลด priority ได้แต่ไม่ลบหรือ suppress เอง |
+| AI model ใน supply chain | ✅ `ai-models`: ไฟล์โมเดล (pickle ที่ import `os` / `subprocess` / `eval`), `from_pretrained` ที่ `trust_remote_code=True` หรือไม่ pin `revision`, CycloneDX `machine-learning-model` | ✅ Hugging Face models เป็น component | ทำงานออฟไลน์ ไม่ดึงข้อมูลไลเซนส์/การ์ดโมเดลจาก Hub |
 | AI agent (`--json` CLI) + guardrail | ✅ | ❌ | |
 | ไม่ต้องรันโค้ด scanner ของบุคคลที่สาม | ✅ ค่าเริ่มต้น | ❌ agent ของผู้ขาย | |
 | Snippet scanning | ❌ | ✅ | ต้องใช้ knowledge base ขนาดใหญ่ |

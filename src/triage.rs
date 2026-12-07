@@ -107,6 +107,16 @@ fn assess(finding: &Finding) -> Triage {
         _ => {}
     }
 
+    // A high-confidence false-positive verdict from `reddog ai-review` drops
+    // the finding to track, unless it is known to be exploited.
+    let ai_false_positive = finding.ai_review.as_ref().is_some_and(|r| {
+        r.verdict == crate::model::AiVerdict::FalsePositive
+            && r.confidence == crate::model::AiConfidence::High
+    });
+    if ai_false_positive {
+        reasons.push("AI review: likely false positive".to_string());
+    }
+
     let now = kev
         || ransomware
         || leaked_secret
@@ -119,6 +129,8 @@ fn assess(finding: &Finding) -> Triage {
     // to be exploited or critical (source search can miss indirect use).
     let soon = soon || reach == Some(R::Referenced);
     let demote = reach == Some(R::NotImported) && finding.severity < Severity::Critical;
+    let now = now && !(ai_false_positive && !kev && !ransomware);
+    let demote = demote || ai_false_positive;
     let priority = if now {
         Priority::Now
     } else if soon && !demote {

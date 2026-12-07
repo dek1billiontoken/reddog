@@ -1,3 +1,4 @@
+pub mod ai_models;
 pub mod binaries;
 pub mod component_risk;
 pub mod deps;
@@ -392,6 +393,27 @@ pub async fn run_component_risk(ctx: &ScanContext) -> ScanResult {
     Ok(outcome)
 }
 
+pub async fn run_ai_models(ctx: &ScanContext) -> ScanResult {
+    require_paths(ctx)?;
+    let roots = ctx.paths.clone();
+    let include_ignored = ctx.include_ignored;
+    let scan = tokio::task::spawn_blocking(move || ai_models::scan_roots(&roots, include_ignored))
+        .await
+        .map_err(|e| ScanError::Fail(e.into()))?;
+    let mut outcome = Outcome::new(
+        format!("builtin ({} models)", scan.models.len()),
+        scan.findings,
+    );
+    if !scan.models.is_empty() {
+        std::fs::create_dir_all(&ctx.artifact_dir).map_err(anyhow::Error::from)?;
+        let path = ctx.artifact_dir.join("ai-models.json");
+        let bytes = serde_json::to_vec_pretty(&scan.models).map_err(anyhow::Error::from)?;
+        std::fs::write(&path, bytes).map_err(anyhow::Error::from)?;
+        outcome.artifacts.push(path);
+    }
+    Ok(outcome)
+}
+
 pub async fn run_semgrep(ctx: &ScanContext) -> ScanResult {
     require_paths(ctx)?;
     let configs = resolve_semgrep_configs(&ctx.semgrep_config, ctx.offline)?;
@@ -600,7 +622,17 @@ pub async fn run_sbom(ctx: &ScanContext) -> ScanResult {
             .unwrap_or_else(|| "source".into());
         let version = env!("CARGO_PKG_VERSION");
         let doc = match ctx.sbom_format {
-            SbomFormat::Cyclonedx => sbom::cyclonedx(&inv.packages, &dir_name, version),
+            SbomFormat::Cyclonedx => {
+                let mut doc = sbom::cyclonedx(&inv.packages, &dir_name, version);
+                let (r, ii) = (root.clone(), ctx.include_ignored);
+                let models = tokio::task::spawn_blocking(move || {
+                    ai_models::scan_roots(std::slice::from_ref(&r), ii).models
+                })
+                .await
+                .map_err(|e| ScanError::Fail(e.into()))?;
+                sbom::add_ml_models(&mut doc, &models);
+                doc
+            }
             SbomFormat::SpdxJson => sbom::spdx(&inv.packages, &dir_name, version),
         };
         let path = ctx
