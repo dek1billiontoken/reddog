@@ -179,9 +179,13 @@ Other files in the report folder: `license-obligations.json`, `THIRD-PARTY-NOTIC
 R=reddog-reports/<id>/reddog-report.json
 reddog ai-review --report $R --path . --dry-run                       # see exactly what would be sent
 reddog ai-review --report $R --path .                                 # Claude (default)
+reddog ai-review --report $R --path . --provider local                # model on this machine (Ollama): no API key, no code leaves it
+reddog ai-review --report $R --path . --provider local \
+  --local-endpoint http://127.0.0.1:8080/v1                           # llama.cpp server instead of Ollama
 reddog ai-review --report $R --path . --provider hf                   # open model via Hugging Face Inference Providers
-reddog ai-review --report $R --path . --provider hf \
-  --hf-endpoint http://127.0.0.1:8080/v1 --hf-model local             # model running on this machine: no code leaves it
+# Any OpenAI-compatible gateway works the same way (token in HF_TOKEN), e.g. Kilo's free models:
+#   HF_TOKEN=<kilo key> reddog ai-review ... --provider hf \
+#     --hf-endpoint https://api.kilo.ai/api/gateway --hf-model nvidia/nemotron-3-ultra-550b-a55b:free
 reddog ai-review --report $R --path . --provider both --suppressions ai-suppress.toml
 ```
 
@@ -189,9 +193,11 @@ A model reads each `sast` / `semgrep` / `secrets` / `iac` finding with the 20 li
 `true_positive`, `false_positive` or `uncertain` with a confidence and a short rationale, stored in `ai_review`.
 
 - **Advisory only:** a high-confidence false positive drops to `track` (unless in CISA KEV); nothing is deleted or suppressed.
+- **A Hugging Face / local model alone never lowers priority:** with `--provider hf` or `local` its confidence is capped at medium (its own answer is kept in `opinions`). Lowering priority takes Claude, or Claude and the HF model agreeing under `--provider both`.
   `--suppressions` writes candidate `[[suppress]]` entries, with the rationale as the reason, for a person to review.
 - **What leaves the machine:** only this command sends code, and only the snippets shown by `--dry-run`. Long high-entropy tokens
   are masked (`AKIA…[20 chars]`) first. `scan` and `--offline` never call it.
+- **Local setup (no API):** install [Ollama](https://ollama.com), then `ollama pull qwen2.5-coder:7b` (about 4.7 GB; runs on a laptop CPU, faster with a GPU). Or run any GGUF with llama.cpp: `llama-server -m qwen2.5-coder-7b-instruct-q4_k_m.gguf --port 8080` and pass `--local-endpoint http://127.0.0.1:8080/v1`. Models below ~7B answer inconsistently; use 7B or larger.
 - **Credentials (Claude):** `ant auth login` then `export ANTHROPIC_AUTH_TOKEN=$(ant auth print-credentials --access-token)`, or set `ANTHROPIC_API_KEY`.
   `ANTHROPIC_BASE_URL` points at a gateway; `REDDOG_CA_BUNDLE` / `HTTPS_PROXY` apply as for other feeds.
 - **Providers:**
@@ -200,6 +206,7 @@ A model reads each `sast` / `semgrep` / `secrets` / `iac` finding with the 20 li
   |---|---|---|
   | `claude` (default) | Claude API, `--model claude-opus-5-5` | best judgement on unfamiliar code |
   | `hf` | any OpenAI-compatible Chat Completions endpoint: the [Hugging Face router](https://huggingface.co/docs/inference-providers) (`HF_TOKEN`, default `--hf-model Qwen/Qwen3-Coder-30B-A3B-Instruct`) or a local server (llama.cpp, vLLM, TGI, Ollama) | open models; air-gapped review with a local server (plain `http://` is accepted for loopback only) |
+  | `local` | a model server on this machine: [Ollama](https://ollama.com) by default (`http://127.0.0.1:11434/v1`, `--local-model qwen2.5-coder:7b`), or llama.cpp / vLLM via `--local-endpoint` | no API key, no account, no cost; works air-gapped. The endpoint must be `http://` on 127.0.0.1, ::1 or localhost, so source never leaves the machine. Like `hf`, its confidence is capped at medium |
   | `both` | Claude and the HF model in parallel | fewer wrong demotions: the verdict stands only when both agree (at the lower confidence); disagreement is `uncertain`, and if one fails the other is capped at medium. Each model's answer is kept in `ai_review.opinions` |
 
 - Defaults: `--model claude-opus-5-5`, `--max 25` findings (highest severity first), `--concurrency 4`. Requests use structured output
@@ -335,7 +342,7 @@ How to run it, how it scores and what the numbers do and don't say: [docs/benchm
   Debian/Ubuntu advisories in OSV include issues the distro hasn't fixed yet, so expect many findings. The Ubuntu OSV export is about 1 GB; name the release in `--osv-ecosystem`.
 - **reachability**: text search over source, not a call graph. It doesn't follow calls through interfaces/traits, reflection or other dependencies' code.
   `referenced` is stronger evidence than absence. Go and Rust only.
-- **`ai-review`**: verdicts come from a language model reading 41 lines of context, so they can be wrong in both directions. Hosted providers bill per request; small local models are noticeably weaker judges than Claude, so prefer `--provider both` before letting them lower priorities.
+- **`ai-review`**: verdicts come from a language model reading 41 lines of context, so they can be wrong in both directions. Hosted providers bill per request; small local models are noticeably weaker judges than Claude, so on their own they are capped at medium confidence and cannot lower priorities; use `--provider both` for that.
 - **`ai-models`**: detects models by file extension and by `from_pretrained` / `pipeline` / `hf_hub_download` / `SentenceTransformer` calls with a literal `org/name`; model licenses and cards are not fetched. The pickle walk reads imports, not behaviour, so an unusual module it doesn't list is not flagged.
 - **`binaries`**: embedded metadata only (Go ≥ 1.18, Rust built with cargo-auditable, JARs with pom.properties / MANIFEST, `.deps.json`).
   Files ignored by `.gitignore` (e.g. `target/`, `dist/`) are skipped unless `--include-ignored`.

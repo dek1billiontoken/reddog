@@ -30,12 +30,19 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// A code model served by Hugging Face Inference Providers.
 pub const DEFAULT_HF_MODEL: &str = "Qwen/Qwen3-Coder-30B-A3B-Instruct";
 pub const DEFAULT_HF_ENDPOINT: &str = "https://router.huggingface.co/v1";
+/// Ollama's OpenAI-compatible endpoint; llama.cpp's server defaults to :8080/v1.
+pub const DEFAULT_LOCAL_ENDPOINT: &str = "http://127.0.0.1:11434/v1";
+/// An Ollama model tag that runs on a laptop CPU/GPU.
+pub const DEFAULT_LOCAL_MODEL: &str = "qwen2.5-coder:7b";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Provider {
     Claude,
     Hf,
     Both,
+    /// A model server on this machine (Ollama, llama.cpp, vLLM): no API key,
+    /// and source never leaves the machine.
+    Local,
 }
 const API_VERSION: &str = "2026-10-21";
 /// Server-side fallback when the model's safety classifiers decline (security
@@ -73,6 +80,13 @@ pub struct AiReviewArgs {
     /// or https://router.huggingface.co/v1.
     #[arg(long)]
     pub hf_endpoint: Option<String>,
+    /// Model name for --provider local, as the local server names it.
+    #[arg(long, default_value = DEFAULT_LOCAL_MODEL)]
+    pub local_model: String,
+    /// Loopback base URL for --provider local. Default: $REDDOG_LOCAL_ENDPOINT
+    /// or http://127.0.0.1:11434/v1 (Ollama); llama.cpp: http://127.0.0.1:8080/v1.
+    #[arg(long)]
+    pub local_endpoint: Option<String>,
     /// Review at most this many findings (highest severity first).
     #[arg(long, default_value_t = 25)]
     pub max: usize,
@@ -396,7 +410,7 @@ pub fn hf_request_body(model: &str, content: &str) -> Value {
         "model": model,
         "max_tokens": 1024,
         "messages": [
-            {"role": "system", "content": format!("{SYSTEM}\nAnswer with only a JSON object with the keys verdict, confidence and rationale.")},
+            {"role": "system", "content": format!("{SYSTEM}\nAnswer with only a JSON object with the keys verdict (\"true_positive\", \"false_positive\" or \"uncertain\"), confidence (\"high\", \"medium\" or \"low\") and rationale (one or two sentences).")},
             {"role": "user", "content": content}
         ],
         "response_format": {
@@ -424,6 +438,30 @@ pub fn parse_hf_response(status: u16, body: &[u8], model: &str) -> Result<AiRevi
         .as_str()
         .ok_or_else(|| anyhow!("no message content in response"))?;
     verdict_from_text(text, model)
+}
+
+/// The local endpoint, refused unless it is plain http on a loopback address,
+/// so `--provider local` can promise that no source leaves the machine.
+fn local_endpoint(flag: &Option<String>) -> Result<String> {
+    let endpoint = flag
+        .clone()
+        .or_else(|| {
+            std::env::var("REDDOG_LOCAL_ENDPOINT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_LOCAL_ENDPOINT.into())
+        .trim_end_matches('/')
+        .to_string();
+    let url = crate::intel::http::Url::parse(&endpoint)
+        .with_context(|| format!("--local-endpoint {endpoint}"))?;
+    if !url.plain {
+        bail!(
+            "--provider local needs an http:// endpoint on this machine \
+             (127.0.0.1, ::1 or localhost), got {endpoint}"
+        );
+    }
+    Ok(endpoint)
 }
 
 fn hf_endpoint(flag: &Option<String>) -> String {
@@ -456,9 +494,15 @@ async fn review_hf(
     // Some OpenAI-compatible servers (llama-cpp-python, older TGI) reject
     // `json_schema`; retry once without it and rely on the prompt + tolerant parser.
     if resp.status != 200 && rejects_response_format(&resp.body) {
-        let mut plain = body;
-        plain.as_object_mut().map(|o| o.remove("response_format"));
-        let resp = http.post_json_with(&url, &plain, &headers).await?;
+        // Next try plain JSON mode (llama.cpp, Ollama), then no constraint at all.
+        let mut body = body;
+        body["response_format"] = json!({"type": "json_object"});
+        let resp = http.post_json_with(&url, &body, &headers).await?;
+        if resp.status == 200 || !rejects_response_format(&resp.body) {
+            return parse_hf_response(resp.status, &resp.body, model);
+        }
+        body.as_object_mut().map(|o| o.remove("response_format"));
+        let resp = http.post_json_with(&url, &body, &headers).await?;
         return parse_hf_response(resp.status, &resp.body, model);
     }
     parse_hf_response(resp.status, &resp.body, model)
@@ -467,6 +511,23 @@ async fn review_hf(
 fn rejects_response_format(body: &[u8]) -> bool {
     let s = String::from_utf8_lossy(body);
     s.contains("response_format") || s.contains("json_schema")
+}
+
+/// A Hugging Face / local model answering alone never reaches High confidence,
+/// so on its own it cannot lower a finding's priority or propose a suppression;
+/// that takes Claude, or `--provider both` agreeing. The model's own answer is
+/// kept in `opinions`.
+fn hf_alone(r: AiReview) -> AiReview {
+    if r.confidence != AiConfidence::High {
+        return r;
+    }
+    AiReview {
+        verdict: r.verdict,
+        confidence: AiConfidence::Medium,
+        rationale: r.rationale.clone(),
+        model: r.model.clone(),
+        opinions: vec![r],
+    }
 }
 
 fn lower(a: AiConfidence, b: AiConfidence) -> AiConfidence {
@@ -534,7 +595,13 @@ impl Reviewers {
         } else {
             None
         };
-        let hf = if wants_hf {
+        let hf = if args.provider == Provider::Local {
+            Some((
+                local_endpoint(&args.local_endpoint)?,
+                None,
+                args.local_model.clone(),
+            ))
+        } else if wants_hf {
             let endpoint = hf_endpoint(&args.hf_endpoint);
             let local = crate::intel::http::Url::parse(&endpoint)?.plain;
             let token = std::env::var("HF_TOKEN")
@@ -569,7 +636,18 @@ impl Reviewers {
         };
         match self.provider {
             Provider::Claude => claude.await,
-            Provider::Hf => hf.await,
+            Provider::Hf => hf.await.map(hf_alone),
+            Provider::Local => hf.await.map(hf_alone).map_err(|e| {
+                if format!("{e:#}").contains("onnect") {
+                    anyhow!(
+                        "{e:#}\n  no local model server answered: start one, e.g. \
+                         `ollama serve` and `ollama pull {DEFAULT_LOCAL_MODEL}`, \
+                         or pass --local-endpoint http://127.0.0.1:8080/v1 for llama.cpp"
+                    )
+                } else {
+                    e
+                }
+            }),
             Provider::Both => {
                 let (a, b) = futures::join!(claude, hf);
                 consensus(a, b)
@@ -850,6 +928,29 @@ mod tests {
             model: m.into(),
             opinions: vec![],
         }
+    }
+
+    #[test]
+    fn local_endpoint_must_be_loopback() {
+        let ok = |s: &str| local_endpoint(&Some(s.into()));
+        assert_eq!(
+            ok("http://127.0.0.1:8080/v1/").unwrap(),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert!(ok("http://localhost:11434/v1").is_ok());
+        assert!(ok("https://router.huggingface.co/v1").is_err());
+        assert!(ok("http://10.0.0.5:11434/v1").is_err());
+    }
+
+    #[test]
+    fn hf_alone_cannot_demote() {
+        use AiConfidence::*;
+        let r = hf_alone(review(AiVerdict::FalsePositive, High, "q"));
+        assert_eq!(r.confidence, Medium);
+        assert_eq!(r.opinions[0].confidence, High);
+        let r = hf_alone(review(AiVerdict::TruePositive, Low, "q"));
+        assert_eq!(r.confidence, Low);
+        assert!(r.opinions.is_empty());
     }
 
     #[test]
