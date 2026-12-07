@@ -182,6 +182,9 @@ reddog ai-review --report $R --path .                                 # Claude (
 reddog ai-review --report $R --path . --provider hf                   # open model via Hugging Face Inference Providers
 reddog ai-review --report $R --path . --provider hf \
   --hf-endpoint http://127.0.0.1:8080/v1 --hf-model local             # model running on this machine: no code leaves it
+# Any OpenAI-compatible gateway works the same way (token in HF_TOKEN), e.g. Kilo's free models:
+#   HF_TOKEN=<kilo key> reddog ai-review ... --provider hf \
+#     --hf-endpoint https://api.kilo.ai/api/gateway --hf-model nvidia/nemotron-3-ultra-550b-a55b:free
 reddog ai-review --report $R --path . --provider both --suppressions ai-suppress.toml
 ```
 

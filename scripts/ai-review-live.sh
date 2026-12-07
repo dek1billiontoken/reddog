@@ -4,7 +4,8 @@
 # one likely false positive (a dummy key in a test file), scans it, and asks
 # each configured provider for verdicts.
 #
-#   HF_TOKEN=...           enables --provider hf (Hugging Face router)
+#   HF_TOKEN=...           enables --provider hf (Hugging Face router, or any
+#                          OpenAI-compatible gateway via REDDOG_HF_ENDPOINT / REDDOG_HF_MODEL)
 #   ANTHROPIC_API_KEY=...  enables --provider claude and --provider both
 #   REDDOG_CA_BUNDLE       set when HTTPS goes through an intercepting proxy
 set -eu
@@ -31,7 +32,7 @@ REPORT=$(ls "$W"/out/*/reddog-report.json)
 review() {
   cp "$REPORT" "$W/r.json"
   echo "== --provider $1"
-  if "$BIN" ai-review --report "$W/r.json" --path "$W/app" --provider "$1" >"$W/log" 2>&1; then :; fi
+  if "$BIN" ai-review --report "$W/r.json" --path "$W/app" --provider "$1" ${REDDOG_HF_MODEL:+--hf-model "$REDDOG_HF_MODEL"} >"$W/log" 2>&1; then :; fi
   cat "$W/log"
   python3 - "$W/r.json" <<'PY'
 import json, sys
