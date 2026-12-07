@@ -5,6 +5,10 @@
 <h1 align="center">reddog</h1>
 
 <p align="center">
+  <b>English</b> · <a href="README.th.md">ภาษาไทย</a>
+</p>
+
+<p align="center">
   Enterprise vulnerability assessment in one Rust binary.<br>
   Scan <b>hosts and networks</b> and <b>source code / supply chain</b> — on air-gapped machines, in CI, or from an AI agent.
 </p>
@@ -56,7 +60,9 @@ On first use the skill installs reddog for you: a prebuilt release binary when o
 
 ## Video walkthrough
 
-[![reddog tutorial video (2:33, Thai narration and captions)](docs/media/reddog-tutorial.png)](docs/media/reddog-tutorial.mp4)
+[![reddog tutorial video (2:33, Thai narration and captions). Click to watch the full video](docs/media/reddog-tutorial.gif)](docs/media/reddog-tutorial.mp4)
+
+Click the preview to open the full video.
 
 A 2.5-minute tour covering the three modes, the scan flow (engine → scanners → intel → triage → reports → gate), the HTML report, `ai-models`, `ai-review` with Claude / Hugging Face / both, `fix`, and CI and offline use. Narration is Thai (synthesized with `facebook/mms-tts-tha`) with Thai captions; the commands shown on screen are real.
 
