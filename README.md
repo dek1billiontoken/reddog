@@ -189,6 +189,7 @@ A model reads each `sast` / `semgrep` / `secrets` / `iac` finding with the 20 li
 `true_positive`, `false_positive` or `uncertain` with a confidence and a short rationale, stored in `ai_review`.
 
 - **Advisory only:** a high-confidence false positive drops to `track` (unless in CISA KEV); nothing is deleted or suppressed.
+- **A Hugging Face / local model alone never lowers priority:** with `--provider hf` its confidence is capped at medium (its own answer is kept in `opinions`). Lowering priority takes Claude, or Claude and the HF model agreeing under `--provider both`.
   `--suppressions` writes candidate `[[suppress]]` entries, with the rationale as the reason, for a person to review.
 - **What leaves the machine:** only this command sends code, and only the snippets shown by `--dry-run`. Long high-entropy tokens
   are masked (`AKIA…[20 chars]`) first. `scan` and `--offline` never call it.
@@ -335,7 +336,7 @@ How to run it, how it scores and what the numbers do and don't say: [docs/benchm
   Debian/Ubuntu advisories in OSV include issues the distro hasn't fixed yet, so expect many findings. The Ubuntu OSV export is about 1 GB; name the release in `--osv-ecosystem`.
 - **reachability**: text search over source, not a call graph. It doesn't follow calls through interfaces/traits, reflection or other dependencies' code.
   `referenced` is stronger evidence than absence. Go and Rust only.
-- **`ai-review`**: verdicts come from a language model reading 41 lines of context, so they can be wrong in both directions. Hosted providers bill per request; small local models are noticeably weaker judges than Claude, so prefer `--provider both` before letting them lower priorities.
+- **`ai-review`**: verdicts come from a language model reading 41 lines of context, so they can be wrong in both directions. Hosted providers bill per request; small local models are noticeably weaker judges than Claude, so on their own they are capped at medium confidence and cannot lower priorities; use `--provider both` for that.
 - **`ai-models`**: detects models by file extension and by `from_pretrained` / `pipeline` / `hf_hub_download` / `SentenceTransformer` calls with a literal `org/name`; model licenses and cards are not fetched. The pickle walk reads imports, not behaviour, so an unusual module it doesn't list is not flagged.
 - **`binaries`**: embedded metadata only (Go ≥ 1.18, Rust built with cargo-auditable, JARs with pom.properties / MANIFEST, `.deps.json`).
   Files ignored by `.gitignore` (e.g. `target/`, `dist/`) are skipped unless `--include-ignored`.

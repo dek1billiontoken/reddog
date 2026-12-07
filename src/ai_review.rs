@@ -469,6 +469,23 @@ fn rejects_response_format(body: &[u8]) -> bool {
     s.contains("response_format") || s.contains("json_schema")
 }
 
+/// A Hugging Face / local model answering alone never reaches High confidence,
+/// so on its own it cannot lower a finding's priority or propose a suppression;
+/// that takes Claude, or `--provider both` agreeing. The model's own answer is
+/// kept in `opinions`.
+fn hf_alone(r: AiReview) -> AiReview {
+    if r.confidence != AiConfidence::High {
+        return r;
+    }
+    AiReview {
+        verdict: r.verdict,
+        confidence: AiConfidence::Medium,
+        rationale: r.rationale.clone(),
+        model: r.model.clone(),
+        opinions: vec![r],
+    }
+}
+
 fn lower(a: AiConfidence, b: AiConfidence) -> AiConfidence {
     let rank = |c| match c {
         AiConfidence::High => 2,
@@ -569,7 +586,7 @@ impl Reviewers {
         };
         match self.provider {
             Provider::Claude => claude.await,
-            Provider::Hf => hf.await,
+            Provider::Hf => hf.await.map(hf_alone),
             Provider::Both => {
                 let (a, b) = futures::join!(claude, hf);
                 consensus(a, b)
@@ -850,6 +867,17 @@ mod tests {
             model: m.into(),
             opinions: vec![],
         }
+    }
+
+    #[test]
+    fn hf_alone_cannot_demote() {
+        use AiConfidence::*;
+        let r = hf_alone(review(AiVerdict::FalsePositive, High, "q"));
+        assert_eq!(r.confidence, Medium);
+        assert_eq!(r.opinions[0].confidence, High);
+        let r = hf_alone(review(AiVerdict::TruePositive, Low, "q"));
+        assert_eq!(r.confidence, Low);
+        assert!(r.opinions.is_empty());
     }
 
     #[test]
