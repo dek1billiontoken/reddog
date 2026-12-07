@@ -1,16 +1,56 @@
 name: release
-# Push a tag like v0.1.0 to build prebuilt binaries and attach them to a GitHub
-# release. The agent skill's install-reddog.sh / .ps1 download these (with the
-# .sha256 next to each) so a machine without Rust can run reddog.
+# Builds prebuilt binaries and attaches them to a GitHub release. The agent
+# skill's install-reddog.sh / .ps1 download these (with the .sha256 next to
+# each) so a machine without Rust can run reddog.
+#
+# Releases are automatic: on every push to main, if the version in Cargo.toml
+# has no `v<version>` tag yet, this workflow creates the tag and the release.
+# To release, bump the version in Cargo.toml through a PR and merge it.
+# Pushing a `v*` tag by hand still works.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: v
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          [ -n "$ver" ] || { echo "no version in Cargo.toml"; exit 1; }
+          tag="v$ver"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "$tag already exists; nothing to release"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          else
+            echo "releasing $tag from $GITHUB_SHA"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
     strategy:
       fail-fast: false
       matrix:
@@ -52,13 +92,16 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes || true
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          # Matrix jobs race to create the release; whoever loses just uploads.
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes || true
+          for i in 1 2 3 4 5; do gh release upload "$TAG" dist/* --clobber && exit 0; sleep $((i * 5)); done
+          exit 1
 
   # Install the just-published binaries the way an agent would, on each OS.
   verify-install:
-    needs: build
+    needs: [prepare, build]
     strategy:
       fail-fast: false
       matrix:
@@ -70,7 +113,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         env:
-          REDDOG_RELEASE_BASE: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
+          REDDOG_RELEASE_BASE: https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}
           REDDOG_BIN_DIR: ${{ runner.temp }}/bin
         run: |
           sh .claude/skills/reddog/install-reddog.sh
@@ -80,7 +123,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          REDDOG_RELEASE_BASE: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
+          REDDOG_RELEASE_BASE: https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}
           REDDOG_BIN_DIR: ${{ runner.temp }}\bin
         run: |
           ./.claude/skills/reddog/install-reddog.ps1
