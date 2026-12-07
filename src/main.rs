@@ -2,6 +2,7 @@ mod bench;
 mod config;
 mod console;
 mod engine;
+mod fix;
 mod intel;
 mod model;
 mod report;
@@ -56,6 +57,8 @@ enum Command {
     },
     /// Query findings in a saved JSON report.
     Findings(FindingsArgs),
+    /// Apply a report's upgrade plan: edit pinned manifests, print lockfile commands.
+    Fix(fix::FixArgs),
     /// Compare two JSON reports: new and fixed findings.
     Diff {
         #[arg(long)]
@@ -357,6 +360,29 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         f.title,
                         f.location
                     );
+                }
+            }
+            Ok(ExitCode::Ok)
+        }
+        Command::Fix(args) => {
+            let results = fix::run(&args)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else {
+                for r in &results {
+                    let action = match r.action {
+                        fix::Action::Edited => "edited",
+                        fix::Action::Command => "run",
+                        fix::Action::Skipped => "skipped",
+                    };
+                    let extra = r.command.as_deref().unwrap_or(&r.detail);
+                    eprintln!(
+                        "{action:8} {} {} -> {} ({}): {extra}",
+                        r.package, r.from, r.to, r.file
+                    );
+                }
+                if results.is_empty() {
+                    eprintln!("no upgrades with a recommended version in the report");
                 }
             }
             Ok(ExitCode::Ok)

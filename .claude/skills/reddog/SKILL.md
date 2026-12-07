@@ -53,7 +53,11 @@ The report directory also holds `license-obligations.json`, `THIRD-PARTY-NOTICES
 Report skipped/failed scanners explicitly — a clean result from a scanner that did not run is not clean.
 Secrets are masked in reports; never try to recover or print the full value.
 
-## 4. Verify a fix
+## 4. Apply upgrades
+
+`reddog fix --report <json> --path <dir> --dry-run` shows the edits for the report's `upgrades`; drop `--dry-run` (add `--only-verified`) only when the user asked for the change. It edits requirements*.txt, pom.xml and Gradle pins, and prints package-manager commands for lockfile ecosystems; run those only with the user's go-ahead. Never merge or push the result on your own.
+
+## 5. Verify a fix
 
 Re-run the same scan, then:
 
