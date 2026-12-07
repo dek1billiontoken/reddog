@@ -96,6 +96,25 @@ fn command_for(file_name: &str, name: &str, to: &str) -> Option<String> {
     })
 }
 
+/// Dockerfile `RUN` line for an image's OS package, keyed by the package
+/// database the finding came from. Debian/Ubuntu advisories name the
+/// *source* package, which apt cannot install by name, so those upgrade all.
+fn os_package_command(source: &str, name: &str) -> Option<String> {
+    if !shell_safe(name) {
+        return None;
+    }
+    let db = source.rsplit(':').next().unwrap_or(source);
+    Some(if db.ends_with("rpm/rpmdb.sqlite") {
+        format!("RUN dnf upgrade -y {name} || microdnf upgrade -y {name}")
+    } else if db.ends_with("lib/apk/db/installed") {
+        format!("RUN apk add --no-cache --upgrade {name}")
+    } else if db.ends_with("var/lib/dpkg/status") || db.contains("var/lib/dpkg/status.d/") {
+        format!("RUN apt-get update && apt-get upgrade -y  # source package {name}")
+    } else {
+        return None;
+    })
+}
+
 fn pep503(name: &str) -> String {
     name.to_ascii_lowercase().replace(['_', '.'], "-")
 }
@@ -231,6 +250,16 @@ fn apply_one(root: &Path, u: &UpgradeAdvice, dry_run: bool) -> FixResult {
         detail: String::new(),
         resolves: u.resolves.clone(),
     };
+    // OS packages inside a container image are fixed in the image build,
+    // not in the scanned tree.
+    if let Some(cmd) = os_package_command(&u.source, &u.package) {
+        result.action = Action::Command;
+        result.detail = "OS package in a container image: add this to the Dockerfile and \
+                         rebuild, or move to a newer base image"
+            .into();
+        result.command = Some(cmd);
+        return result;
+    }
     let Some(path) = safe_join(root, &u.source) else {
         result.detail = "evidence path is not a plain relative path".into();
         return result;
@@ -300,6 +329,30 @@ pub fn run(args: &FixArgs) -> Result<Vec<FixResult>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_package_commands_for_images() {
+        assert_eq!(
+            os_package_command("redhat/ubi9:9.2:var/lib/rpm/rpmdb.sqlite", "openssl-libs")
+                .as_deref(),
+            Some("RUN dnf upgrade -y openssl-libs || microdnf upgrade -y openssl-libs")
+        );
+        assert!(
+            os_package_command("alpine:3.19:lib/apk/db/installed", "busybox")
+                .unwrap()
+                .contains("apk add --no-cache --upgrade busybox")
+        );
+        assert!(
+            os_package_command("debian:12:var/lib/dpkg/status", "glibc")
+                .unwrap()
+                .contains("apt-get upgrade")
+        );
+        assert_eq!(os_package_command("app/package-lock.json", "x"), None);
+        assert_eq!(
+            os_package_command("x:var/lib/rpm/rpmdb.sqlite", "a;rm"),
+            None
+        );
+    }
 
     #[test]
     fn requirements_keeps_extras_markers_and_comments() {

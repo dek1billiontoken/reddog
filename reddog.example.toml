@@ -43,6 +43,7 @@ offline = false
 
 # Internal HTTPS mirrors if direct outbound access is restricted.
 # osv_url = "https://osv-mirror.corp.local"
+# osv_bulk_url = "https://osv-export-mirror.corp.local"   # for `intel sync --osv-ecosystem`
 # kev_url = "https://intel.corp.local/cisa/known_exploited_vulnerabilities.json"
 # epss_url = "https://intel.corp.local/first/epss"
 

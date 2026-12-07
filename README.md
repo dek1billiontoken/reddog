@@ -81,7 +81,7 @@ reddog scan                                              # ไม่ใส่ --
 | `deps` | code | inventory จาก lockfile และซอร์ส → OSV | ✅ (ออนไลน์ หรือฐาน OSV ในเครื่อง) |
 | `license` | code | LICENSE/COPYING, SPDX header, license ใน lockfile เทียบกับ policy เขียน `license-obligations.json` และ `THIRD-PARTY-NOTICES.md` | ✅ |
 | `sbom` | code | CycloneDX 1.6 / SPDX 2.3 พร้อม purl | ✅ |
-| `image` | code | ดึง image แบบ anonymous (ตรวจ sha256 ทุก layer) หรืออ่าน `docker save` / OCI archive → dpkg / apk + lockfile ใน image → OSV | ✅ เมื่อให้ `--image` / `--image-archive` |
+| `image` | code | ดึง image แบบ anonymous (ตรวจ sha256 ทุก layer) หรืออ่าน `docker save` / OCI archive → dpkg / apk / rpm (`rpmdb.sqlite`) + lockfile ใน image → OSV | ✅ เมื่อให้ `--image` / `--image-archive` |
 | `binaries` | code | Go buildinfo, cargo-auditable, JAR/WAR/EAR (pom.properties, JAR ซ้อน), .NET `*.deps.json` → OSV | ✅ |
 | `component-risk` | code | component ที่ไม่มี release ใหม่เกิน 2 ปี หรือเวอร์ชันที่ใช้เก่าเกิน 3 ปีและตามหลังรุ่นล่าสุด (ข้อมูลจาก deps.dev) เขียน `component-risk.json` | ✅ (ออนไลน์เท่านั้น ข้ามเมื่อ `--offline`) |
 | `ports` | host | TCP port + บริการเสี่ยง + probe บริการไม่มี auth | ✅ |
@@ -129,6 +129,9 @@ docker save team/api:1.4.2 -o api.tar
 reddog scan -m code --image-archive api.tar --offline --intel-dir ./offline-intel
 ```
 
+รองรับ Debian, Ubuntu, Alpine, Wolfi/Chainguard และ RHEL/UBI, Rocky, AlmaLinux (RHEL 9+ ที่ใช้ `rpmdb.sqlite`) เทียบเวอร์ชันตามกฎของ
+dpkg / rpm / apk จริง (epoch, `~`, `-r`) ชื่อ release ไม่ได้เขียนตายตัว distro รุ่นใหม่จึงใช้ได้ทันที
+
 ### เครื่องและเครือข่าย
 
 ```bash
@@ -169,6 +172,8 @@ reddog fix --report reddog-reports/<id>/reddog-report.json --path . --only-verif
 - **แก้ไฟล์ให้เลย:** `requirements*.txt` (`name==ver` รวม extras/marker), `pom.xml` (`<version>` หรือ property ที่อ้างถึง), `build.gradle(.kts)` (`"g:a:ver"` หรือตัวแปร `$var`)
 - **บอกคำสั่งให้รัน:** ecosystem ที่ต้องให้ package manager สร้าง lockfile ใหม่ เช่น `npm install x@v`, `cargo update -p x --precise v`,
   `go get x@vX`, `poetry add`, `composer require` — reddog ไม่รันคำสั่งเหล่านี้เอง
+- **OS package ใน container image:** ให้บรรทัด `RUN` สำหรับ Dockerfile (`dnf`/`microdnf`, `apk add --upgrade`, หรือ `apt-get upgrade`
+  เพราะ advisory ของ Debian/Ubuntu อ้างชื่อ source package) แล้ว rebuild image หรือเปลี่ยน base image ที่ใหม่กว่า
 - `--only-verified` ข้ามเวอร์ชันที่เช็กแล้วยังโดน advisory, `--json` ได้ผลเป็น JSON
 - path ในรายงานต้องเป็น path สัมพัทธ์ภายใน `--path` เท่านั้น และชื่อแพ็กเกจในคำสั่งที่แนะนำต้องเป็นตัวอักษรที่ปลอดภัยต่อ shell
 
@@ -202,7 +207,9 @@ reddog fix --report reddog-reports/<id>/reddog-report.json --path . --only-verif
 | EPSS (JSON) | FIRST | โอกาสถูกโจมตีใน 30 วัน ใช้จัดลำดับ |
 | release metadata | deps.dev | `component-risk` |
 
-- HTTPS ตรวจ certificate เต็ม (webpki roots + `REDDOG_CA_BUNDLE` สำหรับ CA องค์กร), รองรับ `HTTPS_PROXY` / `NO_PROXY` และชี้ mirror ภายในได้ด้วย `osv_url`, `kev_url`, `epss_url`
+- HTTPS ตรวจ certificate เต็ม (webpki roots + `REDDOG_CA_BUNDLE` สำหรับ CA องค์กร), รองรับ `HTTPS_PROXY` / `NO_PROXY` และชี้ mirror ภายในได้ด้วย `osv_url`, `osv_bulk_url`, `kev_url`, `epss_url`
+- ถ้าเรียก OSV API ไม่ได้ (เช่น proxy องค์กรบล็อก) แต่มี bundle ใน intel dir `deps`/`image`/`binaries` และการเช็กแผนอัปเกรดจะใช้ bundle แทน
+  พร้อมบอกใน `errors` ของ scanner แทนการล้มทั้งตัว feed ที่ดึงไม่ได้ตอน `intel sync` เป็นแค่คำเตือน แหล่งอื่นยัง sync ต่อ
 - `--offline` / `offline = true` ไม่ออกเน็ตเลย:
   - อ่านฐานข้อมูลจาก `--intel-dir` / `intel_dir` / `REDDOG_INTEL_DIR` (`kev.json`, `epss.json` / `epss.csv`, `osv/`) ถ้าไม่มีฐาน OSV ในเครื่อง `deps` จะ skip
   - engine ภายนอกถูกบังคับโหมดออฟไลน์ (`trivy --offline-scan --skip-db-update --skip-java-db-update`, `nuclei -no-interactsh`, `nmap` ตัด `vulners`,
@@ -215,6 +222,9 @@ reddog fix --report reddog-reports/<id>/reddog-report.json --path . --only-verif
 ```bash
 reddog intel sync --path . --out ./offline-intel
 reddog intel sync --sbom reddog-reports/<id>/sbom-src-app.cdx.json --out ./offline-intel
+# ทั้ง ecosystem จาก OSV export bucket — ใช้ได้แม้ api.osv.dev ถูกบล็อก และครอบคลุม image ที่ยังไม่เคยสแกน
+reddog intel sync --out ./offline-intel --osv-ecosystem "Debian:12" --osv-ecosystem "Ubuntu:24.04:LTS" \
+  --osv-ecosystem "Alpine:v3.21" --osv-ecosystem "Red Hat:enterprise_linux:9"
 reddog intel status --intel-dir ./offline-intel
 reddog scan -m code -p . --offline --intel-dir ./offline-intel
 ```
@@ -283,9 +293,10 @@ reddog ออกแบบให้ agent เรียกผ่าน shell ไ�
 
 - **`sast`** — rule แบบบรรทัด (regex) + taint ภายในไฟล์ด้วย heuristic lexer (ไม่ใช่ parser เต็ม) ตามตัวแปรใน scope ของฟังก์ชัน
   ไม่ตามข้ามฟังก์ชัน / ข้ามไฟล์ และไม่เข้าใจ alias; ข้ามบรรทัดด้วย comment `reddog:ignore`
-- **`image`** — รองรับ dpkg (รวม distroless `status.d`) และ apk; layer แบบ gzip และ zstd; ยังไม่รองรับ RPM และ image ที่ต้อง login
-  (ใช้ `docker save` + `--image-archive` แทน) advisory ของ Debian/Ubuntu ใน OSV รวมรายการที่ distro ยังไม่ออก fix จึงมี finding มาก;
-  `--offline` เทียบเวอร์ชัน dpkg/apk ด้วยตัวเปรียบเทียบทั่วไป อาจคลาดเคลื่อนกับ epoch / `~`
+- **`image`** — รองรับ dpkg (รวม distroless `status.d`), apk และ rpm แบบ `rpmdb.sqlite`; layer แบบ gzip และ zstd;
+  ยังไม่รองรับ rpmdb แบบ Berkeley DB / NDB (RHEL 7–8, SUSE, Amazon Linux 2 — ใช้ `trivy-image`), Fedora / Amazon Linux (ไม่มีใน OSV)
+  และ image ที่ต้อง login (ใช้ `docker save` + `--image-archive` แทน) advisory ของ Debian/Ubuntu ใน OSV รวมรายการที่ distro ยังไม่ออก fix จึงมี finding มาก; OSV export ของ Ubuntu ใหญ่ราว 1 GB ควรระบุ release ใน `--osv-ecosystem`
+
 - **`binaries`** — อ่านเฉพาะ metadata ที่ฝังในไฟล์ (Go ≥ 1.18, Rust ที่ build ด้วย cargo-auditable, JAR ที่มี pom.properties / MANIFEST, `.deps.json`)
   และข้ามไฟล์ที่ `.gitignore` ไว้ (เช่น `target/`, `dist/`) เว้นแต่ใช้ `--include-ignored`
 - **`deps`** — ส่งเฉพาะ ecosystem ที่ OSV รองรับเมื่อออนไลน์ ใช้ inventory ทั้งหมดเมื่อใช้ฐาน OSV ในเครื่อง และต้องมีเวอร์ชันแน่นอน

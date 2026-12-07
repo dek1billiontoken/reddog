@@ -35,15 +35,25 @@ impl Package {
     /// `(purl type, namespace, distro qualifier)` for OS packages from
     /// container images, whose OSV ecosystem is `<Distro>:<release>`.
     fn os_distro(&self) -> Option<(&'static str, &'static str, String)> {
-        let (distro, release) = self.ecosystem.split_once(':')?;
+        let (distro, release) = self
+            .ecosystem
+            .split_once(':')
+            .unwrap_or((self.ecosystem, ""));
+        // Release number without OSV suffixes (`24.04:LTS`, `enterprise_linux:9`).
+        let num = release
+            .split(':')
+            .find(|p| p.starts_with(|c: char| c.is_ascii_digit() || c == 'v'))
+            .unwrap_or("")
+            .trim_start_matches('v');
         match distro {
-            "Debian" => Some(("deb", "debian", format!("debian-{release}"))),
-            "Ubuntu" => Some(("deb", "ubuntu", format!("ubuntu-{release}"))),
-            "Alpine" => Some((
-                "apk",
-                "alpine",
-                format!("alpine-{}", release.trim_start_matches('v')),
-            )),
+            "Debian" => Some(("deb", "debian", format!("debian-{num}"))),
+            "Ubuntu" => Some(("deb", "ubuntu", format!("ubuntu-{num}"))),
+            "Alpine" => Some(("apk", "alpine", format!("alpine-{num}"))),
+            "Wolfi" => Some(("apk", "wolfi", "wolfi".into())),
+            "Chainguard" => Some(("apk", "chainguard", "chainguard".into())),
+            "Red Hat" => Some(("rpm", "redhat", format!("rhel-{num}"))),
+            "Rocky Linux" => Some(("rpm", "rocky-linux", format!("rocky-linux-{num}"))),
+            "AlmaLinux" => Some(("rpm", "almalinux", format!("almalinux-{num}"))),
             _ => None,
         }
     }
@@ -51,10 +61,22 @@ impl Package {
     /// Package URL (https://github.com/package-url/purl-spec).
     pub fn purl(&self) -> String {
         if let Some((kind, ns, distro)) = self.os_distro() {
-            return format!(
-                "pkg:{kind}/{ns}/{}@{}?distro={distro}",
-                self.name, self.version
-            );
+            // purl-spec puts an rpm epoch in a qualifier, not the version.
+            let (epoch, version) = match self.version.split_once(':') {
+                Some((e, v)) if kind == "rpm" && e.chars().all(|c| c.is_ascii_digit()) => {
+                    (Some(e), v)
+                }
+                _ => (None, self.version.as_str()),
+            };
+            let mut q = Vec::new();
+            if let Some(extra) = &self.purl_qualifiers {
+                q.push(extra.clone());
+            }
+            if let Some(e) = epoch {
+                q.push(format!("epoch={e}"));
+            }
+            q.push(format!("distro={distro}"));
+            return format!("pkg:{kind}/{ns}/{}@{version}?{}", self.name, q.join("&"));
         }
         let (kind, ns_name) = match self.ecosystem {
             "crates.io" => ("cargo", self.name.clone()),

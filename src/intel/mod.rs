@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod bulk;
 pub mod cvss;
 pub mod depsdev;
 pub mod exploit;
@@ -12,6 +13,7 @@ pub mod offline_osv;
 pub mod osv;
 pub mod registry;
 pub mod sync;
+pub mod version;
 
 pub const DEFAULT_OSV_URL: &str = "https://api.osv.dev";
 pub const DEFAULT_KEV_URL: &str =

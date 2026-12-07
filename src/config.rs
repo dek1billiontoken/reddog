@@ -48,6 +48,8 @@ pub struct Config {
     pub offline: bool,
     /// OSV API base URL, e.g. an internal mirror. HTTPS only.
     pub osv_url: Option<String>,
+    /// OSV export bucket for `intel sync --osv-ecosystem`. HTTPS only.
+    pub osv_bulk_url: Option<String>,
     /// CISA KEV feed URL, e.g. an internal mirror. HTTPS only.
     pub kev_url: Option<String>,
     /// FIRST EPSS API URL, e.g. an internal mirror. HTTPS only.

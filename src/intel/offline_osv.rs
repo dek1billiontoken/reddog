@@ -65,11 +65,21 @@ impl OfflineOsvDb {
     /// Loads local OSV advisories from `intel_dir`. Returns `Ok(None)` when no
     /// OSV files exist under `intel_dir/osv/` (or `intel_dir/osv-advisories.jsonl`).
     pub fn load(intel_dir: &Path) -> Result<Option<(Self, Vec<String>)>> {
+        Self::load_with(intel_dir, true)
+    }
+
+    /// `include_bulk: false` skips whole-ecosystem exports (`osv-bulk/`),
+    /// which `intel sync` keeps apart from the per-package advisories.
+    pub fn load_with(intel_dir: &Path, include_bulk: bool) -> Result<Option<(Self, Vec<String>)>> {
         let osv_dir = intel_dir.join("osv");
         let root_jsonl = intel_dir.join("osv-advisories.jsonl");
         let mut files = Vec::new();
         if osv_dir.is_dir() {
             collect_files(&osv_dir, &mut files)?;
+        }
+        let bulk_dir = intel_dir.join(super::bulk::BULK_DIR);
+        if include_bulk && bulk_dir.is_dir() {
+            collect_files(&bulk_dir, &mut files)?;
         }
         if root_jsonl.is_file() {
             files.push(root_jsonl);
@@ -125,7 +135,7 @@ impl OfflineOsvDb {
                 && !pkg.name.is_empty()
             {
                 let key = (
-                    pkg.ecosystem.to_ascii_lowercase(),
+                    super::version::eco_key(&pkg.ecosystem),
                     normalize_name(&pkg.ecosystem, &pkg.name),
                 );
                 let list = self.by_package.entry(key).or_default();
@@ -168,7 +178,7 @@ impl OfflineOsvDb {
                     }
                 }
                 let pkey = (
-                    pkg.ecosystem.to_ascii_lowercase(),
+                    super::version::eco_key(pkg.ecosystem),
                     normalize_name(pkg.ecosystem, &pkg.name),
                 );
                 if let Some(candidates) = self.by_package.get(&pkey) {
@@ -259,22 +269,22 @@ fn load_json(path: &Path, db: &mut OfflineOsvDb, warnings: &mut Vec<String>) {
 }
 
 fn vuln_affects(v: &Vuln, pkg: &Package) -> bool {
-    let target_eco = pkg.ecosystem.to_ascii_lowercase();
+    let target_eco = super::version::eco_key(pkg.ecosystem);
     let target_name = normalize_name(pkg.ecosystem, &pkg.name);
     v.affected.iter().any(|aff| {
         let Some(p) = &aff.package else {
             return false;
         };
-        if p.ecosystem.to_ascii_lowercase() != target_eco
+        if super::version::eco_key(&p.ecosystem) != target_eco
             || normalize_name(&p.ecosystem, &p.name) != target_name
         {
             return false;
         }
-        affected_matches_version(aff, &pkg.version)
+        affected_matches_version(aff, pkg.ecosystem, &pkg.version)
     })
 }
 
-fn affected_matches_version(aff: &Affected, version: &str) -> bool {
+fn affected_matches_version(aff: &Affected, eco: &str, version: &str) -> bool {
     if aff
         .versions
         .iter()
@@ -282,10 +292,11 @@ fn affected_matches_version(aff: &Affected, version: &str) -> bool {
     {
         return true;
     }
-    aff.ranges.iter().any(|r| range_matches(r, version))
+    aff.ranges.iter().any(|r| range_matches(r, eco, version))
 }
 
-fn range_matches(range: &Range, version: &str) -> bool {
+fn range_matches(range: &Range, eco: &str, version: &str) -> bool {
+    let cmp_version = |a: &str, b: &str| super::version::compare(eco, a, b);
     let mut affected = false;
     for ev in &range.events {
         if let Some(intro) = ev.get("introduced").and_then(|v| v.as_str()) {
@@ -373,6 +384,41 @@ mod tests {
             license: None,
             purl_qualifiers: None,
         }
+    }
+
+    #[test]
+    fn os_packages_match_with_distro_rules() {
+        let mut db = OfflineOsvDb {
+            vulns: HashMap::new(),
+            by_package: HashMap::new(),
+            query_index: HashMap::new(),
+        };
+        db.insert_vuln(serde_json::from_str(r#"{"id":"RHSA-1","affected":[{"package":{"name":"openssl-libs","ecosystem":"Red Hat:enterprise_linux:9::baseos"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"1:3.0.7-27.el9"}]}]}]}"#).unwrap());
+        db.insert_vuln(serde_json::from_str(r#"{"id":"DSA-1","affected":[{"package":{"name":"openssl","ecosystem":"Debian:12"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"3.0.11-1~deb12u2"}]}]}]}"#).unwrap());
+        let rh = "Red Hat:enterprise_linux:9";
+        // Installed package knows only the major release; stream collapses.
+        assert_eq!(
+            db.match_one(rh, "openssl-libs", "1:3.0.7-24.el9"),
+            vec!["RHSA-1"]
+        );
+        assert!(
+            db.match_one(rh, "openssl-libs", "1:3.0.7-27.el9")
+                .is_empty()
+        );
+        // Epoch 1 beats any epoch-0 version, which a SemVer compare misses.
+        assert!(
+            db.match_one(rh, "openssl-libs", "1:3.0.7-28.el9")
+                .is_empty()
+        );
+        // `~deb12u1` sorts before the fixed `~deb12u2` and after `3.0.11-1~`.
+        assert_eq!(
+            db.match_one("Debian:12", "openssl", "3.0.11-1~deb12u1"),
+            vec!["DSA-1"]
+        );
+        assert!(
+            db.match_one("Debian:12", "openssl", "3.0.11-1~deb12u2")
+                .is_empty()
+        );
     }
 
     #[test]

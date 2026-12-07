@@ -17,6 +17,9 @@ cargo build --release                                   # target/release/reddog(
 - `src/scanners/{code,host}/` — one module per scanner. Built-in rules and external tool parsers are pure functions with tests; keep it that way when adding a scanner.
 - `src/scanners/network.rs` — `network` mode: reads local interfaces and routes through OS utilities and writes `network-inventory.json`. Read-only, never contacts another host.
 - `src/scanners/code/inventory.rs` — lockfile parsers shared by `deps`, `license` and `sbom`; `manifest.rs` adds pinned versions from `pom.xml` / Gradle when a directory has no lockfile.
+- `src/scanners/code/rpmdb.rs` — installed RPMs from `rpmdb.sqlite` via a minimal read-only SQLite b-tree reader (no C SQLite). Input is untrusted: keep every offset bounds-checked.
+- `src/intel/version.rs` — dpkg / rpm / apk version ordering and `eco_key` (Red Hat repository streams collapse to the release). Use `version::compare(eco, ..)`, not `cmp_version`, wherever an ecosystem is known.
+- `src/intel/bulk.rs` — `intel sync --osv-ecosystem`: whole-ecosystem OSV exports into `osv-bulk/`, filtered to the requested release.
 - `src/report/upgrade.rs` — per-component upgrade plan (`Report.upgrades`) from findings' `fixed_versions`.
 - `src/intel/` — strict HTTPS client (no reqwest), OSV client, deps.dev release metadata (`component-risk`), CVSS v3 calculator, KEV/EPSS enrichment (applied in `engine::execute` after `run_all`).
 - `src/runner.rs` — native-or-Docker execution with timeout; Docker images are pinned in `config::Images`.
@@ -29,7 +32,7 @@ cargo build --release                                   # target/release/reddog(
 - Anything that becomes a process argument (targets, ssh destinations, ports) is validated first — no option injection.
 - stdout is reserved for `--json` output; diagnostics go to stderr.
 - Verify crate/image versions before bumping (`cargo search`, Docker Hub tags API); never guess.
-- Supply chain: third-party engines (Semgrep, Trivy, Gitleaks, nmap, Nuclei) run by default — native binary when installed, otherwise the pinned Docker image; `--no-external` / `external = false` restricts a scan to built-in Rust scanners. A new third-party engine must return true from `ScannerId::is_external`. Intel fetching stays data-only (OSV, KEV, EPSS, deps.dev release metadata) over validated HTTPS.
+- Supply chain: third-party engines (Semgrep, Trivy, Gitleaks, nmap, Nuclei) run by default — native binary when installed, otherwise the pinned Docker image; `--no-external` / `external = false` restricts a scan to built-in Rust scanners. A new third-party engine must return true from `ScannerId::is_external`. Intel fetching stays data-only (OSV API and export bucket, KEV, EPSS, deps.dev release metadata) over validated HTTPS. When the OSV API fails, scanners and upgrade verification fall back to a local bundle if one exists.
 - `--offline` must mean zero outbound requests.
 
 ## Adding a scanner

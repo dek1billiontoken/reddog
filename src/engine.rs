@@ -405,11 +405,27 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
             match crate::intel::http::HttpClient::new(Duration::from_secs(30)) {
                 Ok(http) => {
                     let client = crate::intel::osv::OsvClient::new(&http, &osv_url);
-                    report::upgrade::verify(
+                    let online = report::upgrade::verify(
                         &mut upgrades,
                         &report::upgrade::AdvisorySource::Online(client),
                     )
-                    .await
+                    .await;
+                    // Same fallback as the scanners: a local bundle when the API fails.
+                    match online {
+                        Some(api_warning) => {
+                            match crate::intel::offline_osv::OfflineOsvDb::load(&intel_dir) {
+                                Ok(Some((db, _))) => {
+                                    report::upgrade::verify(
+                                        &mut upgrades,
+                                        &report::upgrade::AdvisorySource::Offline(&db),
+                                    )
+                                    .await
+                                }
+                                _ => Some(api_warning),
+                            }
+                        }
+                        None => None,
+                    }
                 }
                 Err(e) => Some(format!("upgrade plan not verified: {e:#}")),
             }

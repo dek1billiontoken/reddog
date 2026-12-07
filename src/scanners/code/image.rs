@@ -12,6 +12,8 @@ use super::inventory::Package;
 
 pub const MAX_ARCHIVE_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+/// rpmdb.sqlite holds full rpm headers (file lists), tens of MB on UBI.
+pub const MAX_RPMDB_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_FILES: usize = 200_000;
 pub const MAX_LAYERS: usize = 256;
 /// Total decompressed bytes across all layers of one image; also bounds work
@@ -82,11 +84,17 @@ pub fn inventory_layers<L: AsRef<[u8]>>(image: &str, layers: &[L]) -> Result<Ima
         if total > MAX_TOTAL_DECOMPRESSED {
             bail!("image layers exceed {MAX_TOTAL_DECOMPRESSED} decompressed bytes");
         }
-        let (entries, oversized) = read_tar(&bytes, relevant, MAX_FILE_BYTES)?;
+        let (entries, oversized) = read_tar(&bytes, relevant, |p: &str| {
+            if p.ends_with("rpmdb.sqlite") {
+                MAX_RPMDB_BYTES
+            } else {
+                MAX_FILE_BYTES
+            }
+        })?;
         warnings.extend(
             oversized
                 .into_iter()
-                .map(|p| format!("{p}: larger than {MAX_FILE_BYTES} bytes, not inventoried")),
+                .map(|p| format!("{p}: larger than the size limit, not inventoried")),
         );
         // Whiteouts hide lower layers only, whatever their position in this
         // layer's tar stream, so apply them before this layer's own files.
@@ -150,7 +158,7 @@ fn decompress(input: &[u8]) -> Result<Vec<u8>> {
 pub fn read_tar(
     data: &[u8],
     keep: impl Fn(&str) -> bool,
-    max_file: usize,
+    max_file: impl Fn(&str) -> usize,
 ) -> Result<(Vec<TarEntry>, Vec<String>)> {
     if data.len() > MAX_ARCHIVE_BYTES {
         bail!("tar exceeds size limit");
@@ -225,7 +233,7 @@ pub fn read_tar(
                     && normal.len() <= 4096
                     && (is_whiteout(&normal) || keep(&normal))
                 {
-                    if size > max_file {
+                    if size > max_file(&normal) {
                         oversized.push(normal);
                     } else {
                         out.push(TarEntry {
@@ -320,10 +328,13 @@ fn inventory_fs(image: &str, fs: BTreeMap<String, Vec<u8>>) -> Result<ImageInven
                     packages.extend(parse_dpkg_stanzas(&text(b), eco, path, false));
                 }
             }
-            if eco.starts_with("Alpine:")
+            if crate::intel::version::scheme(eco) == crate::intel::version::Scheme::Apk
                 && let Some(b) = fs.get("lib/apk/db/installed")
             {
                 packages.extend(parse_apk_installed(&text(b), eco));
+            }
+            if crate::intel::version::scheme(eco) == crate::intel::version::Scheme::Rpm {
+                packages.extend(rpm_packages(&fs, eco, &mut warnings));
             }
         }
         Some(os) => warnings.push(format!(
@@ -331,9 +342,6 @@ fn inventory_fs(image: &str, fs: BTreeMap<String, Vec<u8>>) -> Result<ImageInven
             os.id, os.version
         )),
         None => warnings.push("no os-release found; OS packages not inventoried".into()),
-    }
-    if fs.keys().any(|p| p.contains("/rpm/")) {
-        warnings.push("rpm database found but not supported; RPM packages not inventoried".into());
     }
     for (name, bytes) in &fs {
         if is_lockfile(name)
@@ -371,60 +379,82 @@ pub fn parse_os_release(text: &str) -> Option<ImageOs> {
     }
     let id = vals.get("ID")?.to_ascii_lowercase();
     let version = vals.get("VERSION_ID").copied().unwrap_or("").to_string();
-    let eco = match id.as_str() {
-        "debian" => version
-            .split('.')
-            .next()?
-            .parse::<u16>()
-            .ok()
-            .and_then(|m| debian_eco(m)),
-        "ubuntu" => ubuntu_eco(&version),
-        "alpine" => alpine_eco(&version),
-        _ => None,
-    };
+    let eco = os_ecosystem(&id, &version);
     Some(ImageOs {
         id,
         version,
         ecosystem: eco,
     })
 }
-fn debian_eco(n: u16) -> Option<&'static str> {
-    match n {
-        8 => Some("Debian:8"),
-        9 => Some("Debian:9"),
-        10 => Some("Debian:10"),
-        11 => Some("Debian:11"),
-        12 => Some("Debian:12"),
-        13 => Some("Debian:13"),
-        _ => None,
-    }
+
+/// OSV ecosystem for an os-release `ID` / `VERSION_ID`, derived from the
+/// version instead of a fixed list so new releases work on day one.
+pub fn os_ecosystem(id: &str, version: &str) -> Option<&'static str> {
+    let num = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let mut parts = version.split('.');
+    let major = parts.next().filter(|m| num(m));
+    let minor = parts.next().filter(|m| num(m));
+    let eco = match id {
+        "debian" => format!("Debian:{}", major?),
+        // OSV marks LTS releases (April of even years) with a suffix.
+        "ubuntu" => {
+            let (y, m) = (major?, minor?);
+            let lts = m == "04" && y.parse::<u32>().ok()? % 2 == 0;
+            format!("Ubuntu:{y}.{m}{}", if lts { ":LTS" } else { "" })
+        }
+        "alpine" => format!("Alpine:v{}.{}", major?, minor?),
+        "rhel" => format!("Red Hat:enterprise_linux:{}", major?),
+        "rocky" => format!("Rocky Linux:{}", major?),
+        "almalinux" => format!("AlmaLinux:{}", major?),
+        "wolfi" => "Wolfi".into(),
+        "chainguard" => "Chainguard".into(),
+        _ => return None,
+    };
+    Some(crate::intel::osv::intern_ecosystem(&eco))
 }
-fn ubuntu_eco(v: &str) -> Option<&'static str> {
-    match v {
-        "18.04" => Some("Ubuntu:18.04"),
-        "20.04" => Some("Ubuntu:20.04"),
-        "22.04" => Some("Ubuntu:22.04"),
-        "24.04" => Some("Ubuntu:24.04"),
-        "25.04" => Some("Ubuntu:25.04"),
-        "25.10" => Some("Ubuntu:25.10"),
-        _ => None,
-    }
-}
-fn alpine_eco(v: &str) -> Option<&'static str> {
-    let major_minor = v.split('.').take(2).collect::<Vec<_>>().join(".");
-    match major_minor.as_str() {
-        "3.12" => Some("Alpine:v3.12"),
-        "3.13" => Some("Alpine:v3.13"),
-        "3.14" => Some("Alpine:v3.14"),
-        "3.15" => Some("Alpine:v3.15"),
-        "3.16" => Some("Alpine:v3.16"),
-        "3.17" => Some("Alpine:v3.17"),
-        "3.18" => Some("Alpine:v3.18"),
-        "3.19" => Some("Alpine:v3.19"),
-        "3.20" => Some("Alpine:v3.20"),
-        "3.21" => Some("Alpine:v3.21"),
-        "3.22" => Some("Alpine:v3.22"),
-        _ => None,
+
+const RPM_SQLITE: [&str; 2] = [
+    "var/lib/rpm/rpmdb.sqlite",
+    "usr/lib/sysimage/rpm/rpmdb.sqlite",
+];
+
+/// Installed RPMs from `rpmdb.sqlite`. Berkeley DB (`Packages`, RHEL 7/8)
+/// and NDB (`Packages.db`, SUSE) databases are reported, not parsed.
+fn rpm_packages(
+    fs: &BTreeMap<String, Vec<u8>>,
+    eco: &'static str,
+    warnings: &mut Vec<String>,
+) -> Vec<Package> {
+    let Some((path, db)) = RPM_SQLITE.iter().find_map(|p| fs.get(*p).map(|b| (*p, b))) else {
+        if fs.keys().any(|p| p.contains("/rpm/Packages")) {
+            warnings.push(
+                "rpm database is Berkeley DB or NDB (not rpmdb.sqlite); RPM packages not \
+                 inventoried, use trivy-image"
+                    .into(),
+            );
+        }
+        return Vec::new();
+    };
+    match super::rpmdb::parse_sqlite(db) {
+        Ok(rpms) => {
+            let mut seen = std::collections::HashSet::new();
+            rpms.into_iter()
+                // Multilib installs list a package once per arch.
+                .filter(|r| seen.insert((r.name.clone(), r.evr())))
+                .map(|r| {
+                    let mut p = pkg(eco, &r.name, &r.evr(), path);
+                    p.license = r.license.clone();
+                    if !r.arch.is_empty() {
+                        p.purl_qualifiers = Some(format!("arch={}", r.arch));
+                    }
+                    p
+                })
+                .collect()
+        }
+        Err(e) => {
+            warnings.push(format!("{path}: {e:#}"));
+            Vec::new()
+        }
     }
 }
 
@@ -520,7 +550,7 @@ pub fn inventory_archive(path: &Path) -> Result<ImageInventory> {
     if bytes.len() > MAX_ARCHIVE_BYTES {
         bail!("image archive exceeds size limit")
     }
-    let (entries, _) = read_tar(&decompress(&bytes)?, |_| true, MAX_ARCHIVE_BYTES)?;
+    let (entries, _) = read_tar(&decompress(&bytes)?, |_| true, |_: &str| MAX_ARCHIVE_BYTES)?;
     let fs: BTreeMap<String, Vec<u8>> = entries.into_iter().map(|e| (e.path, e.data)).collect();
     if let Some(manifest) = fs.get("manifest.json") {
         #[derive(Deserialize)]
@@ -706,8 +736,21 @@ mod tests {
             parse_os_release("ID=ubuntu\nVERSION_ID=22.04\n")
                 .unwrap()
                 .ecosystem,
-            Some("Ubuntu:22.04")
+            Some("Ubuntu:22.04:LTS"),
+            "OSV names LTS releases with a suffix"
         );
+        assert_eq!(os_ecosystem("ubuntu", "25.10"), Some("Ubuntu:25.10"));
+        assert_eq!(os_ecosystem("alpine", "3.24.1"), Some("Alpine:v3.24"));
+        assert_eq!(os_ecosystem("debian", "14"), Some("Debian:14"));
+        assert_eq!(
+            os_ecosystem("rhel", "9.9"),
+            Some("Red Hat:enterprise_linux:9")
+        );
+        assert_eq!(os_ecosystem("rocky", "9.2"), Some("Rocky Linux:9"));
+        assert_eq!(os_ecosystem("almalinux", "8.10"), Some("AlmaLinux:8"));
+        assert_eq!(os_ecosystem("wolfi", ""), Some("Wolfi"));
+        assert_eq!(os_ecosystem("debian", "../x"), None);
+        assert_eq!(os_ecosystem("fedora", "40"), None);
         assert_eq!(
             parse_os_release("ID=alpine\nVERSION_ID=3.20.2\n")
                 .unwrap()
