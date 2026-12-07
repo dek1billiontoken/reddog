@@ -15,7 +15,7 @@ cargo build --release                                   # target/release/reddog(
 - `src/triage.rs` — fix order (`now`/`soon`/`track`) from KEV/EPSS/severity and duplicate marking across scanners. Never drops findings: duplicates only gain `duplicate_of`.
 - `src/scanners/mod.rs` — registry (`ScannerId`) and orchestration. Host phase order: ports ∥ nmap ∥ ssh-audit ∥ udp → web ∥ tls → nuclei.
 - `src/scanners/{code,host}/` — one module per scanner. Built-in rules and external tool parsers are pure functions with tests; keep it that way when adding a scanner.
-- `src/scanners/network.rs` — `network` mode: reads local interfaces and routes through OS utilities and writes `network-inventory.json`. Read-only, never contacts another host.
+- `src/scanners/network.rs` — `network` mode: reads local interfaces and routes through OS utilities (Linux falls back to `/proc/net/*` when iproute2 is missing) and writes `network-inventory.json` with the `sources` used. Read-only, never contacts another host.
 - `src/scanners/code/inventory.rs` — lockfile parsers shared by `deps`, `license` and `sbom`; `manifest.rs` adds pinned versions from `pom.xml` / Gradle when a directory has no lockfile.
 - `src/scanners/code/rpmdb.rs` — installed RPMs from `rpmdb.sqlite` (minimal read-only SQLite b-tree reader, no C SQLite) and Berkeley DB hash `Packages` (RHEL 7–8). Input is untrusted: keep every offset bounds-checked.
 - `src/intel/version.rs` — dpkg / rpm / apk version ordering and `eco_key` (Red Hat repository streams collapse to the release). Use `version::compare(eco, ..)`, not `cmp_version`, wherever an ecosystem is known.
