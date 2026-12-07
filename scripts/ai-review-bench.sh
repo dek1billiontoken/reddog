@@ -20,7 +20,7 @@ cp -R "$FIX/app" "$W/app"
 } > "$W/app/settings.py"
 "$BIN" scan -m code -p "$W/app" -o "$W/out" --no-external --offline -q >/dev/null 2>&1 || true
 R=$(ls "$W"/out/*/reddog-report.json)
-"$BIN" ai-review --report "$R" --path "$FIX/app" --max 50 "$@" >"$W/log" 2>&1 || true
+"$BIN" ai-review --report "$R" --path "$W/app" --max 50 "$@" >"$W/log" 2>&1 || true
 grep -i "^error" "$W/log" | head -5 >&2 || true
 python3 - "$R" "$FIX/labels.json" <<'PY'
 import json, sys
