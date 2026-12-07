@@ -61,6 +61,7 @@ pub fn build_findings(
 ) -> Vec<Finding> {
     let mut out = Vec::new();
     for (pkg, ids) in packages.iter().zip(ids_per_package) {
+        let all_ids: Vec<&String> = ids.iter().collect();
         let mut ids: Vec<&String> = ids.iter().collect();
         ids.sort_by_key(|id| (rank(id), id.as_str()));
         let mut seen: HashSet<String> = HashSet::new();
@@ -132,6 +133,21 @@ pub fn build_findings(
                         .chain(v.references.iter().take(5).map(|r| r.url.clone())),
                 ),
             );
+            if let Some(f) = out.last_mut() {
+                // The same flaw under another ID (GHSA vs RUSTSEC) may be the
+                // one that names the vulnerable functions.
+                let mut syms = v.vulnerable_symbols(pkg.ecosystem, &pkg.name);
+                for other in all_ids.iter().filter_map(|id| vulns.get(*id)) {
+                    if other.id != v.id
+                        && (v.aliases.contains(&other.id) || other.aliases.contains(&v.id))
+                    {
+                        syms.extend(other.vulnerable_symbols(pkg.ecosystem, &pkg.name));
+                    }
+                }
+                syms.sort();
+                syms.dedup();
+                f.vulnerable_symbols = syms;
+            }
         }
     }
     out
@@ -175,7 +191,10 @@ pub fn scan_offline(
     intel_dir: &Path,
     packages: &[Package],
 ) -> Result<Option<(Vec<Finding>, Vec<String>)>> {
-    let Some((db, warnings)) = OfflineOsvDb::load(intel_dir)? else {
+    let mut ecos: Vec<&str> = packages.iter().map(|p| p.ecosystem).collect();
+    ecos.sort_unstable();
+    ecos.dedup();
+    let Some((db, warnings)) = OfflineOsvDb::load_for(intel_dir, &ecos)? else {
         return Ok(None);
     };
     if packages.is_empty() {

@@ -189,6 +189,31 @@ pub struct Finding {
     /// duplicate is kept so baselines and suppressions stay stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_of: Option<String>,
+    /// Vulnerable functions the advisory names (Go, RustSec).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vulnerable_symbols: Vec<String>,
+    /// Whether the scanned code uses the vulnerable package or symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability: Option<Reachability>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachabilityStatus {
+    /// Source references a vulnerable symbol.
+    Referenced,
+    /// The package is imported, but none of the named symbols appear.
+    Imported,
+    /// A direct dependency that no source file imports.
+    NotImported,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Reachability {
+    pub status: ReachabilityStatus,
+    /// `file:line` of matching references (at most a few).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
 }
 
 /// Real-world exploitation signals for the finding's CVEs.
@@ -245,6 +270,8 @@ impl Finding {
             exploit: None,
             triage: None,
             duplicate_of: None,
+            vulnerable_symbols: Vec::new(),
+            reachability: None,
         }
     }
 

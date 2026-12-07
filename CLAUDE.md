@@ -17,9 +17,11 @@ cargo build --release                                   # target/release/reddog(
 - `src/scanners/{code,host}/` — one module per scanner. Built-in rules and external tool parsers are pure functions with tests; keep it that way when adding a scanner.
 - `src/scanners/network.rs` — `network` mode: reads local interfaces and routes through OS utilities and writes `network-inventory.json`. Read-only, never contacts another host.
 - `src/scanners/code/inventory.rs` — lockfile parsers shared by `deps`, `license` and `sbom`; `manifest.rs` adds pinned versions from `pom.xml` / Gradle when a directory has no lockfile.
-- `src/scanners/code/rpmdb.rs` — installed RPMs from `rpmdb.sqlite` via a minimal read-only SQLite b-tree reader (no C SQLite). Input is untrusted: keep every offset bounds-checked.
+- `src/scanners/code/rpmdb.rs` — installed RPMs from `rpmdb.sqlite` (minimal read-only SQLite b-tree reader, no C SQLite) and Berkeley DB hash `Packages` (RHEL 7–8). Input is untrusted: keep every offset bounds-checked.
 - `src/intel/version.rs` — dpkg / rpm / apk version ordering and `eco_key` (Red Hat repository streams collapse to the release). Use `version::compare(eco, ..)`, not `cmp_version`, wherever an ecosystem is known.
 - `src/intel/bulk.rs` — `intel sync --osv-ecosystem`: whole-ecosystem OSV exports into `osv-bulk/`, filtered to the requested release.
+- `src/reachability.rs` — Go/Rust source search for the vulnerable symbols an advisory names; sets `Finding.reachability` before triage. Absence is only claimed for direct dependencies and only lowers priority.
+- `scripts/real-images.sh` — end-to-end check on digest-pinned real images and `tests/fixtures/reachability` (workflow `real-images`). Run it after changing image, intel or reachability code.
 - `src/report/upgrade.rs` — per-component upgrade plan (`Report.upgrades`) from findings' `fixed_versions`.
 - `src/intel/` — strict HTTPS client (no reqwest), OSV client, deps.dev release metadata (`component-risk`), CVSS v3 calculator, KEV/EPSS enrichment (applied in `engine::execute` after `run_all`).
 - `src/runner.rs` — native-or-Docker execution with timeout; Docker images are pinned in `config::Images`.

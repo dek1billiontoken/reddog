@@ -77,7 +77,9 @@ fn covers(spec_key: &str, eco: &str) -> bool {
         || spec_key.strip_suffix(":lts") == Some(k.as_str())
 }
 
-/// Keeps only the affected entries under `spec`; None when nothing is left.
+/// Keeps only the affected entries under `spec`, compacted to what reddog
+/// reads; None when nothing is left. Ubuntu records carry per-package
+/// binary lists of over a megabyte in `database_specific`.
 pub fn filter_vuln(mut v: Vuln, spec: &str) -> Option<Vuln> {
     let key = eco_key(spec);
     v.affected.retain(|a| {
@@ -85,7 +87,59 @@ pub fn filter_vuln(mut v: Vuln, spec: &str) -> Option<Vuln> {
             .as_ref()
             .is_some_and(|p| covers(&key, &p.ecosystem))
     });
-    (!v.affected.is_empty()).then_some(v)
+    if v.affected.is_empty() {
+        return None;
+    }
+    for a in &mut v.affected {
+        a.database_specific = a.database_specific.take().and_then(|d| {
+            let kept: serde_json::Map<String, serde_json::Value> = ["severity", "informational"]
+                .iter()
+                .filter_map(|k| {
+                    d.get(*k)
+                        .filter(|x| !x.is_null())
+                        .map(|x| (k.to_string(), x.clone()))
+                })
+                .collect();
+            (!kept.is_empty()).then_some(serde_json::Value::Object(kept))
+        });
+        // Only the vulnerable-symbol lists feed reachability.
+        a.ecosystem_specific = a.ecosystem_specific.take().and_then(|d| {
+            let kept: serde_json::Map<String, serde_json::Value> = ["imports", "affects"]
+                .iter()
+                .filter_map(|k| {
+                    d.get(*k)
+                        .filter(|x| !x.is_null())
+                        .map(|x| (k.to_string(), x.clone()))
+                })
+                .collect();
+            (!kept.is_empty()).then_some(serde_json::Value::Object(kept))
+        });
+        // Explicit version lists duplicate ordered ranges.
+        if a.ranges
+            .iter()
+            .any(|r| matches!(r.kind.as_str(), "ECOSYSTEM" | "SEMVER"))
+        {
+            a.versions.clear();
+        }
+    }
+    if v.details.chars().count() > 1000 {
+        v.details = v.details.chars().take(1000).collect();
+    }
+    v.references.truncate(8);
+    Some(v)
+}
+
+/// Whether a bulk file (`osv-bulk/<name>.jsonl`) can hold advisories for
+/// any of `ecosystems`, judged by the export name it was written from.
+pub fn file_may_cover(path: &Path, ecosystems: &[&str]) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    ecosystems.iter().any(|e| {
+        let top = file_name(export_name(e));
+        let top = top.trim_end_matches(".jsonl");
+        stem == top || stem.starts_with(&format!("{top}_"))
+    })
 }
 
 /// Downloads one export and writes the filtered advisories. Returns the
@@ -337,6 +391,32 @@ mod tests {
         )
         .unwrap();
         assert!(filter_vuln(u, "Ubuntu:26.04:LTS").is_some());
+    }
+
+    #[test]
+    fn compacts_to_fields_reddog_reads() {
+        let v: Vuln = serde_json::from_str(
+            r#"{"id":"USN-1","details":"d","affected":[{"package":{"name":"linux","ecosystem":"Ubuntu:22.04:LTS"},
+              "ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"5.15.0-100"}]}],
+              "versions":["5.15.0-1","5.15.0-2"],
+              "database_specific":{"severity":"high","binaries":[{"x":"y"}]},
+              "ecosystem_specific":{"binaries":[{"a":"b"}],"imports":[{"path":"p"}]}}]}"#,
+        )
+        .unwrap();
+        let c = filter_vuln(v, "Ubuntu:22.04:LTS").unwrap();
+        let a = &c.affected[0];
+        assert!(a.versions.is_empty());
+        assert_eq!(
+            a.database_specific
+                .as_ref()
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        let es = a.ecosystem_specific.as_ref().unwrap();
+        assert!(es.get("binaries").is_none() && es.get("imports").is_some());
     }
 
     #[test]

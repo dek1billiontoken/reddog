@@ -350,6 +350,7 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
     ));
     warnings.extend(intel_warnings);
 
+    crate::reachability::annotate(&mut findings, &req.paths);
     triage::annotate(&mut findings);
 
     let mut scope = Vec::new();
@@ -388,9 +389,16 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         scanner_failures,
     };
     let mut upgrades = report::upgrade::plan(&findings);
+    let mut upgrade_eco_names: Vec<String> = upgrades
+        .iter()
+        .filter_map(|u| u.ecosystem.clone())
+        .collect();
+    upgrade_eco_names.sort_unstable();
+    upgrade_eco_names.dedup();
+    let upgrade_ecos: Vec<&str> = upgrade_eco_names.iter().map(String::as_str).collect();
     if upgrades.iter().any(|u| u.recommended.is_some()) {
         let warning = if offline {
-            match crate::intel::offline_osv::OfflineOsvDb::load(&intel_dir) {
+            match crate::intel::offline_osv::OfflineOsvDb::load_for(&intel_dir, &upgrade_ecos) {
                 Ok(Some((db, _))) => {
                     report::upgrade::verify(
                         &mut upgrades,
@@ -413,7 +421,10 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
                     // Same fallback as the scanners: a local bundle when the API fails.
                     match online {
                         Some(api_warning) => {
-                            match crate::intel::offline_osv::OfflineOsvDb::load(&intel_dir) {
+                            match crate::intel::offline_osv::OfflineOsvDb::load_for(
+                                &intel_dir,
+                                &upgrade_ecos,
+                            ) {
                                 Ok(Some((db, _))) => {
                                     report::upgrade::verify(
                                         &mut upgrades,

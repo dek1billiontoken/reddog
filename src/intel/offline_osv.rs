@@ -71,6 +71,20 @@ impl OfflineOsvDb {
     /// `include_bulk: false` skips whole-ecosystem exports (`osv-bulk/`),
     /// which `intel sync` keeps apart from the per-package advisories.
     pub fn load_with(intel_dir: &Path, include_bulk: bool) -> Result<Option<(Self, Vec<String>)>> {
+        Self::load_filtered(intel_dir, include_bulk, None)
+    }
+
+    /// Loads only the whole-ecosystem exports that can hold advisories for
+    /// `ecosystems`; a bundle with several distros would not fit in memory.
+    pub fn load_for(intel_dir: &Path, ecosystems: &[&str]) -> Result<Option<(Self, Vec<String>)>> {
+        Self::load_filtered(intel_dir, true, Some(ecosystems))
+    }
+
+    fn load_filtered(
+        intel_dir: &Path,
+        include_bulk: bool,
+        ecosystems: Option<&[&str]>,
+    ) -> Result<Option<(Self, Vec<String>)>> {
         let osv_dir = intel_dir.join("osv");
         let root_jsonl = intel_dir.join("osv-advisories.jsonl");
         let mut files = Vec::new();
@@ -79,7 +93,12 @@ impl OfflineOsvDb {
         }
         let bulk_dir = intel_dir.join(super::bulk::BULK_DIR);
         if include_bulk && bulk_dir.is_dir() {
-            collect_files(&bulk_dir, &mut files)?;
+            let mut bulk = Vec::new();
+            collect_files(&bulk_dir, &mut bulk)?;
+            files.extend(
+                bulk.into_iter()
+                    .filter(|f| ecosystems.is_none_or(|e| super::bulk::file_may_cover(f, e))),
+            );
         }
         if root_jsonl.is_file() {
             files.push(root_jsonl);

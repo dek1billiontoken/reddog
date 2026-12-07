@@ -81,7 +81,7 @@ reddog scan                                              # ไม่ใส่ --
 | `deps` | code | inventory จาก lockfile และซอร์ส → OSV | ✅ (ออนไลน์ หรือฐาน OSV ในเครื่อง) |
 | `license` | code | LICENSE/COPYING, SPDX header, license ใน lockfile เทียบกับ policy เขียน `license-obligations.json` และ `THIRD-PARTY-NOTICES.md` | ✅ |
 | `sbom` | code | CycloneDX 1.6 / SPDX 2.3 พร้อม purl | ✅ |
-| `image` | code | ดึง image แบบ anonymous (ตรวจ sha256 ทุก layer) หรืออ่าน `docker save` / OCI archive → dpkg / apk / rpm (`rpmdb.sqlite`) + lockfile ใน image → OSV | ✅ เมื่อให้ `--image` / `--image-archive` |
+| `image` | code | ดึง image แบบ anonymous (ตรวจ sha256 ทุก layer) หรืออ่าน `docker save` / OCI archive → dpkg / apk / rpm (`rpmdb.sqlite` และ Berkeley DB) + lockfile ใน image → OSV | ✅ เมื่อให้ `--image` / `--image-archive` |
 | `binaries` | code | Go buildinfo, cargo-auditable, JAR/WAR/EAR (pom.properties, JAR ซ้อน), .NET `*.deps.json` → OSV | ✅ |
 | `component-risk` | code | component ที่ไม่มี release ใหม่เกิน 2 ปี หรือเวอร์ชันที่ใช้เก่าเกิน 3 ปีและตามหลังรุ่นล่าสุด (ข้อมูลจาก deps.dev) เขียน `component-risk.json` | ✅ (ออนไลน์เท่านั้น ข้ามเมื่อ `--offline`) |
 | `ports` | host | TCP port + บริการเสี่ยง + probe บริการไม่มี auth | ✅ |
@@ -129,7 +129,7 @@ docker save team/api:1.4.2 -o api.tar
 reddog scan -m code --image-archive api.tar --offline --intel-dir ./offline-intel
 ```
 
-รองรับ Debian, Ubuntu, Alpine, Wolfi/Chainguard และ RHEL/UBI, Rocky, AlmaLinux (RHEL 9+ ที่ใช้ `rpmdb.sqlite`) เทียบเวอร์ชันตามกฎของ
+รองรับ Debian, Ubuntu, Alpine, Wolfi/Chainguard และ RHEL/UBI 8–9+, Rocky, AlmaLinux (`rpmdb.sqlite` และ Berkeley DB `Packages`) เทียบเวอร์ชันตามกฎของ
 dpkg / rpm / apk จริง (epoch, `~`, `-r`) ชื่อ release ไม่ได้เขียนตายตัว distro รุ่นใหม่จึงใช้ได้ทันที
 
 ### เครื่องและเครือข่าย
@@ -157,6 +157,10 @@ reddog diff --base old/reddog-report.json --head new/reddog-report.json         
   advisory ที่แก้ได้ (`resolves`) และที่ยังไม่มี fix (`unresolved`) เวอร์ชันที่แนะนำถูกเช็กกับ OSV ซ้ำ (ฐานในเครื่องเมื่อ `--offline`)
   ถ้ายังโดน advisory อื่นจะขยับไปเวอร์ชันที่แก้ต่อ สูงสุด 3 รอบ ผลอยู่ใน `verified` และ `recommended_advisories`
 - **`license_obligations`** — ข้อผูกพันไลเซนส์ต่อ component
+- **`reachability`** (Go และ Rust) — เทียบฟังก์ชันที่มีช่องโหว่ตาม advisory (`vulnerable_symbols` จาก Go `imports[].symbols` / RustSec
+  `affects.functions`) กับซอร์ส: `referenced` (เจอการเรียก พร้อม `file:line`) ขยับขึ้นเป็นอย่างน้อย `soon`, `imported` ใช้ package แต่ไม่เจอฟังก์ชัน,
+  `not_imported` dependency ตรงที่โค้ดไม่ได้ import ลดเป็น `track` เว้นแต่ critical หรืออยู่ใน KEV — dependency ทางอ้อมไม่ถูกตัดสินว่า "ไม่ได้ใช้"
+  เพราะไลบรารีอื่นอาจเรียกแทน
 
 ไฟล์อื่นในโฟลเดอร์รายงาน: `license-obligations.json`, `THIRD-PARTY-NOTICES.md` (จาก `license`), `component-risk.json` (จาก `component-risk`), SBOM, SARIF, HTML
 
@@ -286,6 +290,10 @@ reddog ออกแบบให้ agent เรียกผ่าน shell ไ�
 
 ## วัดความแม่นยำ
 
+[`scripts/real-images.sh`](scripts/real-images.sh) สแกน image จริงที่ pin ด้วย digest (UBI 8/9, Rocky 9, Ubuntu 22.04, Debian 12, Alpine 3.19)
+กับ OSV export และตรวจ reachability บน [tests/fixtures/reachability](tests/fixtures/reachability) — รันใน workflow `real-images` ทุกสัปดาห์
+และใน PR ที่แตะโค้ด image / intel / reachability
+
 `reddog bench` เป็น regression gate ของ `sast` และ `secrets` บนชุดตัวอย่างที่ระบุคำตอบไว้ (ใช้ใน CI) และมี corpus แยกตามภาษา/ชนิดช่องโหว่
 วิธีรัน วิธีนับคะแนน และขอบเขตของผลวัดอยู่ที่ [docs/benchmarks.md](docs/benchmarks.md)
 
@@ -294,9 +302,11 @@ reddog ออกแบบให้ agent เรียกผ่าน shell ไ�
 - **`sast`** — rule แบบบรรทัด (regex) + taint ภายในไฟล์ด้วย heuristic lexer (ไม่ใช่ parser เต็ม) ตามตัวแปรใน scope ของฟังก์ชัน
   ไม่ตามข้ามฟังก์ชัน / ข้ามไฟล์ และไม่เข้าใจ alias; ข้ามบรรทัดด้วย comment `reddog:ignore`
 - **`image`** — รองรับ dpkg (รวม distroless `status.d`), apk และ rpm แบบ `rpmdb.sqlite`; layer แบบ gzip และ zstd;
-  ยังไม่รองรับ rpmdb แบบ Berkeley DB / NDB (RHEL 7–8, SUSE, Amazon Linux 2 — ใช้ `trivy-image`), Fedora / Amazon Linux (ไม่มีใน OSV)
+  ยังไม่รองรับ rpmdb แบบ NDB (SUSE — ใช้ `trivy-image`) และ distro ที่ OSV ไม่มีข้อมูล (CentOS, Fedora, Amazon Linux)
   และ image ที่ต้อง login (ใช้ `docker save` + `--image-archive` แทน) advisory ของ Debian/Ubuntu ใน OSV รวมรายการที่ distro ยังไม่ออก fix จึงมี finding มาก; OSV export ของ Ubuntu ใหญ่ราว 1 GB ควรระบุ release ใน `--osv-ecosystem`
 
+- **reachability** — ค้นซอร์สแบบข้อความ ไม่ใช่ call graph: ไม่ตามการเรียกผ่าน interface/trait, reflection หรือโค้ดของ dependency อื่น
+  `referenced` เป็นหลักฐานที่หนักแน่นกว่าการไม่พบ ใช้กับ Go และ Rust เท่านั้น
 - **`binaries`** — อ่านเฉพาะ metadata ที่ฝังในไฟล์ (Go ≥ 1.18, Rust ที่ build ด้วย cargo-auditable, JAR ที่มี pom.properties / MANIFEST, `.deps.json`)
   และข้ามไฟล์ที่ `.gitignore` ไว้ (เช่น `target/`, `dist/`) เว้นแต่ใช้ `--include-ignored`
 - **`deps`** — ส่งเฉพาะ ecosystem ที่ OSV รองรับเมื่อออนไลน์ ใช้ inventory ทั้งหมดเมื่อใช้ฐาน OSV ในเครื่อง และต้องมีเวอร์ชันแน่นอน

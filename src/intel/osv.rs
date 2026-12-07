@@ -56,6 +56,9 @@ pub struct Affected {
     pub versions: Vec<String>,
     #[serde(default)]
     pub database_specific: Option<serde_json::Value>,
+    /// Go `imports[].symbols`, RustSec `affects.functions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem_specific: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -96,6 +99,45 @@ impl Vuln {
             .flat_map(|r| &r.events)
             .filter_map(|e| e.get("fixed").and_then(|v| v.as_str()).map(String::from))
             .collect();
+        out.dedup();
+        out
+    }
+
+    /// Vulnerable code the advisory names for this package: Go
+    /// `import/path#Symbol` (or just the import path when no symbols are
+    /// listed) and Rust `crate::path::function`.
+    pub fn vulnerable_symbols(&self, ecosystem: &str, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for a in &self.affected {
+            let Some(p) = &a.package else { continue };
+            if !p.ecosystem.eq_ignore_ascii_case(ecosystem) || !p.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            let Some(es) = &a.ecosystem_specific else {
+                continue;
+            };
+            for imp in es["imports"].as_array().into_iter().flatten() {
+                let Some(path) = imp["path"].as_str() else {
+                    continue;
+                };
+                let syms: Vec<&str> = imp["symbols"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str())
+                    .collect();
+                if syms.is_empty() {
+                    out.push(path.to_string());
+                }
+                out.extend(syms.iter().map(|s| format!("{path}#{s}")));
+            }
+            for f in es["affects"]["functions"].as_array().into_iter().flatten() {
+                if let Some(f) = f.as_str() {
+                    out.push(f.to_string());
+                }
+            }
+        }
+        out.sort();
         out.dedup();
         out
     }
