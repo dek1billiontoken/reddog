@@ -1,0 +1,57 @@
+name: release
+# Push a tag like v0.1.0 to build prebuilt binaries and attach them to a GitHub
+# release. The agent skill's install-reddog.sh / .ps1 download these (with the
+# .sha256 next to each) so a machine without Rust can run reddog.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, ext: tar.gz }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, ext: tar.gz }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: tar.gz }
+          - { os: macos-13, target: x86_64-apple-darwin, ext: tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: zip }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          set -eu
+          name=reddog-${{ matrix.target }}
+          dir=target/${{ matrix.target }}/release
+          mkdir -p dist
+          if [ "${{ matrix.ext }}" = zip ]; then
+            (cd "$dir" && 7z a -tzip "$GITHUB_WORKSPACE/dist/$name.zip" reddog.exe >/dev/null)
+          else
+            tar -czf "dist/$name.tar.gz" -C "$dir" reddog
+          fi
+          cd dist
+          f=$name.${{ matrix.ext }}
+          if command -v sha256sum >/dev/null; then sha256sum "$f" > "$f.sha256"; else shasum -a 256 "$f" > "$f.sha256"; fi
+          cat "$f.sha256"
+      - name: Smoke test
+        shell: bash
+        run: target/${{ matrix.target }}/release/reddog --version
+      - name: Attach to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes || true
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
