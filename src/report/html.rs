@@ -126,13 +126,21 @@ pub fn render(r: &Report) -> String {
     if !r.upgrades.is_empty() {
         h.push_str("<h2>Upgrade plan</h2><div class=\"wrap\"><table><thead><tr><th>Component</th><th>Current</th><th>Upgrade to</th><th>Resolves</th><th>No fix yet</th><th>Severity</th><th>Source</th></tr></thead><tbody>");
         for u in &r.upgrades {
-            let target = u.recommended.as_deref().unwrap_or("—");
+            let target = match (u.recommended.as_deref(), u.verified) {
+                (None, _) => "—".to_string(),
+                (Some(v), Some(true)) => format!("{v} (no known advisories)"),
+                (Some(v), Some(false)) => format!(
+                    "{v} (still affected: {})",
+                    u.recommended_advisories.join(", ")
+                ),
+                (Some(v), None) => v.to_string(),
+            };
             let kev = if u.kev { " (KEV)" } else { "" };
             h.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}{}</td><td class=\"loc\">{}</td></tr>",
                 esc(&u.package),
                 esc(&u.current),
-                esc(target),
+                esc(&target),
                 esc(&u.resolves.join(", ")),
                 esc(&u.unresolved.join(", ")),
                 esc(u.max_severity.as_str()),

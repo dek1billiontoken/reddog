@@ -53,6 +53,8 @@ function upgradesOf(report) {
       severity: levels.includes(u.max_severity) ? u.max_severity : "info",
       kev: u.kev === true,
       source: text(u.source),
+      verified: typeof u.verified === "boolean" ? u.verified : null,
+      remaining: strings(u.recommended_advisories),
     }));
 }
 
@@ -89,6 +91,8 @@ function renderUpgrades(report) {
     current.className = "nowrap";
     const target = cell(element("strong", u.recommended || "ยังไม่มีเวอร์ชันที่แก้"));
     if (u.recommended) target.className = "nowrap";
+    if (u.verified === true) target.append(element("div", "ตรวจแล้ว ไม่พบ advisory", "muted"));
+    if (u.verified === false) target.append(element("div", `ยังโดน: ${u.remaining.join(", ")}`, "muted"));
     row.append(cell(u.package), current, target,
       cell(u.resolves.join(", ")), cell(u.unresolved.join(", ")), cell(severity), cell(u.source));
     return row;

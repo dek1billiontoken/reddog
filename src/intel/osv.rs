@@ -136,6 +136,24 @@ impl Vuln {
     }
 }
 
+/// `Package::ecosystem` is `&'static str`; ecosystems read back from a
+/// report are interned once per distinct name (a handful per scan).
+pub fn intern_ecosystem(name: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = seen.get(name) {
+        return s;
+    }
+    let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
+    seen.insert(leaked);
+    leaked
+}
+
 pub struct OsvClient<'a> {
     http: &'a HttpClient,
     base: String,

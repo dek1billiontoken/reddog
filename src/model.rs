@@ -174,6 +174,10 @@ pub struct Finding {
     /// database. Feeds the per-component upgrade plan.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_versions: Vec<String>,
+    /// Package ecosystem (OSV name) for package advisories. Not part of the
+    /// fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<FindingStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +240,7 @@ impl Finding {
             references: Vec::new(),
             remediation: None,
             fixed_versions: Vec::new(),
+            ecosystem: None,
             status: None,
             exploit: None,
             triage: None,
@@ -253,6 +258,11 @@ impl Finding {
         if !r.trim().is_empty() {
             self.remediation = Some(r);
         }
+        self
+    }
+
+    pub fn ecosystem(mut self, ecosystem: &str) -> Self {
+        self.ecosystem = Some(ecosystem.to_string());
         self
     }
 

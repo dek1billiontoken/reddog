@@ -146,6 +146,8 @@ reddog diff --base old/reddog-report.json --head new/reddog-report.json    # new
 
 รายงานยังมี `upgrades` (และตาราง "Upgrade plan" ในหน้า HTML): หนึ่งรายการต่อ component ที่มีช่องโหว่ บอกเวอร์ชัน
 ต่ำสุดที่แก้ advisory ทุกตัวที่มี fix (`recommended`), advisory ที่แก้ได้ (`resolves`) และที่ยังไม่มี fix (`unresolved`)
+เวอร์ชันที่แนะนำจะถูกเช็กกับ OSV อีกรอบ (ฐานในเครื่องเมื่อใช้ `--offline`) ถ้ายังโดน advisory อื่นจะขยับไปเวอร์ชันที่แก้ต่อ
+สูงสุด 3 รอบ ผลอยู่ใน `verified` และ `recommended_advisories`
 โฟลเดอร์รายงานมี `license-obligations.json`, `THIRD-PARTY-NOTICES.md` (จาก `license`) และ `component-risk.json` (จาก `component-risk`)
 `findings` ซ่อนรายการซ้ำเป็นค่าเริ่มต้น ใช้ `--include-duplicates` เมื่อต้องการเห็นทั้งหมด
 
@@ -346,7 +348,7 @@ powershell -NoProfile -File ./scripts/compare-public-advisories.ps1 -Reddog ./ta
 |---|---|---|---|
 | CVE ของ dependency | ✅ `deps` + OSV | ✅ | Black Duck มีฐาน BDSA ของตัวเอง; OSV รวม GHSA / PyPA / RustSec / Go / NVD alias |
 | จัดลำดับตามการโจมตีจริง | ✅ KEV + EPSS, `--fail-on-kev` | ✅ | |
-| แนะนำเวอร์ชันที่ควรอัปเกรด | ✅ `upgrades` ในรายงาน: เวอร์ชันต่ำสุดที่แก้ advisory ทุกตัวที่มี fix ต่อ component | ✅ short/long-term fix | เลือก fix ที่ใกล้ที่สุดของแต่ละ advisory จากข้อมูล OSV ไม่ได้ตรวจว่ารุ่นนั้นมี advisory ใหม่หรือไม่ |
+| แนะนำเวอร์ชันที่ควรอัปเกรด | ✅ `upgrades` ในรายงาน: เวอร์ชันต่ำสุดที่แก้ advisory ทุกตัวที่มี fix ต่อ component | ✅ short/long-term fix | เลือก fix ที่ใกล้ที่สุดของแต่ละ advisory แล้วเช็กเวอร์ชันที่แนะนำกับ OSV ซ้ำ ขยับต่อถ้ายังมีช่องโหว่ (`verified`) |
 | Operational risk | ⚠️ `component-risk`: ไม่มี release ใหม่ / เวอร์ชันเก่าและตามหลัง | ✅ | ใช้ข้อมูล release จาก deps.dev ไม่มีข้อมูล commit activity |
 | Dependency จาก manifest | ⚠️ `pom.xml` / Gradle ที่ระบุเวอร์ชันแน่นอน (direct เท่านั้น) | ✅ resolve ผ่าน build tool | ไม่รัน Maven/Gradle จึงไม่ได้ transitive dependency |
 | Container image | ✅ `image` (Debian / Ubuntu / Alpine + lockfile ใน image) | ✅ | RPM distro ยังไม่รองรับ — ใช้ `trivy-image` (third-party) |
@@ -413,7 +415,8 @@ STM32CubeC0 มี commit ของ submodule ใน Git แต่ยังไ�
   สรุปตามตระกูล license (OR เลือกตัวที่ผูกพันน้อยที่สุด) เป็น checklist ไม่ใช่คำปรึกษากฎหมาย และ `THIRD-PARTY-NOTICES.md` ไม่รวมตัวบท license เต็ม
 - **manifest (`pom.xml`, Gradle)** — อ่านเฉพาะ dependency ตรงที่ระบุเวอร์ชันแน่นอน ไม่รัน Maven/Gradle จึงไม่ได้ transitive dependency,
   เวอร์ชันจาก parent POM / BOM / version catalog (`libs.*`) และ Gradle plugin
-- **upgrade plan** — เลือก fix ที่ใกล้ที่สุดของแต่ละ advisory จากข้อมูล OSV แล้วเอาตัวสูงสุด ไม่ได้ตรวจว่าเวอร์ชันแนะนำมี advisory อื่นหรือ breaking change
+- **upgrade plan** — เลือก fix ที่ใกล้ที่สุดของแต่ละ advisory แล้วเอาตัวสูงสุด เช็กเวอร์ชันนั้นกับ OSV ซ้ำได้สูงสุด 3 รอบ (ไม่เช็กเมื่อ `--offline` แต่ไม่มีฐาน OSV ในเครื่อง)
+  ไม่ได้ตรวจ breaking change และไม่รับประกันว่าเวอร์ชันนั้นมีอยู่จริงใน registry
 - **`component-risk`** — ต้องออนไลน์ (deps.dev) ครอบคลุม npm, PyPI, Go, Maven, crates.io, NuGet; วัดจากวันที่ release เท่านั้น
   ไม่ได้ดู commit activity หรือจำนวนผู้ดูแล และข้ามเมื่อใช้ `--offline`
 - **legacy TLS probe** — ส่ง ClientHello ดิบแล้วอ่าน ServerHello แรก ยืนยันว่าเซิร์ฟเวอร์ "ยอม" protocol/cipher แต่ไม่ได้ handshake จนจบ
