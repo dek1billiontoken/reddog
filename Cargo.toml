@@ -30,6 +30,7 @@ webpki-roots = "1.0.12"
 x509-parser = "0.18.1"
 
 tempfile = "3.27.0"
+ruzstd = "0.9.1"
 
 [profile.release]
 lto = "thin"

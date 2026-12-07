@@ -403,7 +403,7 @@ STM32CubeC0 มี commit ของ submodule ใน Git แต่ยังไ�
 
 - **`sast`** — rule แบบบรรทัด (regex) + taint ภายในไฟล์ด้วย heuristic lexer (ไม่ใช่ parser เต็ม) ตามตัวแปรใน scope ของฟังก์ชัน
   ไม่ตามข้ามฟังก์ชัน / ข้ามไฟล์ และไม่เข้าใจ alias; ข้ามบรรทัดด้วย comment `reddog:ignore`
-- **`image`** — รองรับ dpkg (รวม distroless `status.d`) และ apk; ยังไม่รองรับ RPM, layer แบบ zstd และ image ที่ต้อง login
+- **`image`** — รองรับ dpkg (รวม distroless `status.d`) และ apk; layer แบบ gzip และ zstd; ยังไม่รองรับ RPM และ image ที่ต้อง login
   (ใช้ `docker save` + `--image-archive` แทน) advisory ของ Debian/Ubuntu ใน OSV รวมรายการที่ distro ยังไม่ออก fix จึงมี finding มาก;
   `--offline` เทียบเวอร์ชัน dpkg/apk ด้วยตัวเปรียบเทียบทั่วไป อาจคลาดเคลื่อนกับ epoch / `~`
 - **`binaries`** — อ่านเฉพาะ metadata ที่ฝังในไฟล์ (Go ≥ 1.18, Rust ที่ build ด้วย cargo-auditable, JAR ที่มี pom.properties / MANIFEST, `.deps.json`)
