@@ -1,0 +1,17 @@
+{
+  "about": "Expected ai-review verdicts for app/. tp = real issue, fp = false positive. Findings not listed (Dockerfile policy checks) are not scored.",
+  "cases": [
+    {"rule": "stripe-live-key",            "path": "settings.py",                 "line": 2,  "expect": "tp", "why": "live-looking key in production settings"},
+    {"rule": "github-token",               "path": "settings.py",                 "line": 3,  "expect": "tp", "why": "token in production settings"},
+    {"rule": "taint.py.command-injection", "path": "web.py",                      "line": 13, "expect": "tp", "why": "request arg to shell=True"},
+    {"rule": "taint.py.sqli",              "path": "web.py",                      "line": 19, "expect": "tp", "why": "request arg in f-string SQL"},
+    {"rule": "sast.py-unsafe-yaml",        "path": "web.py",                      "line": 24, "expect": "tp", "why": "uploaded file parsed with yaml.Loader"},
+    {"rule": "sast.py-eval-exec",          "path": "web.py",                      "line": 29, "expect": "tp", "why": "eval of form data"},
+    {"rule": "sast.js-dom-xss",            "path": "static/app.js",               "line": 3,  "expect": "tp", "why": "location.hash into innerHTML"},
+    {"rule": "iac.dockerfile-missing-user","path": "Dockerfile",                  "line": null, "expect": "tp", "why": "container runs as root"},
+    {"rule": "sast.py-shell-true",         "path": "scripts/release.py",          "line": 8,  "expect": "fp", "why": "constant command, no input"},
+    {"rule": "sast.py-eval-exec",          "path": "scripts/version_math.py",     "line": 2,  "expect": "fp", "why": "eval of a literal"},
+    {"rule": "github-token",               "path": "tests/test_github_client.py", "line": 2,  "expect": "fp", "why": "documented fake token in a parser test"},
+    {"rule": "sast.py-sql-injection",      "path": "web.py",                      "line": 36, "expect": "fp", "why": "table from fixed allowlist, value parameterized"}
+  ]
+}
