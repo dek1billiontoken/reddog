@@ -59,3 +59,11 @@ reason = "Committed synthetic access key from the Git history scanner unit test.
 [[suppress]]
 location = "tests/fixtures/reachability/"
 reason = "Deliberately outdated dependencies checked by scripts/real-images.sh (reachability)."
+
+[[suppress]]
+location = "tests/fixtures/ai-review-bench/"
+reason = "Deliberately vulnerable ai-review benchmark fixture (labelled true/false positives)."
+
+[[suppress]]
+location = "scripts/ai-review-bench.sh"
+reason = "Assembles fake credentials for the ai-review benchmark at run time."
