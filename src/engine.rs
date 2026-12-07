@@ -305,7 +305,7 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         sbom_format: req.sbom_format,
         artifact_dir: out_dir.clone(),
         offline,
-        osv_url,
+        osv_url: osv_url.clone(),
         intel_dir: intel_dir.clone(),
         trivy_cache_dir: cfg.trivy_cache_dir.clone(),
         nuclei_templates: cfg.nuclei_templates.clone(),
@@ -387,7 +387,35 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         failed,
         scanner_failures,
     };
-    let upgrades = report::upgrade::plan(&findings);
+    let mut upgrades = report::upgrade::plan(&findings);
+    if upgrades.iter().any(|u| u.recommended.is_some()) {
+        let warning = if offline {
+            match crate::intel::offline_osv::OfflineOsvDb::load(&intel_dir) {
+                Ok(Some((db, _))) => {
+                    report::upgrade::verify(
+                        &mut upgrades,
+                        &report::upgrade::AdvisorySource::Offline(&db),
+                    )
+                    .await
+                }
+                Ok(None) => None,
+                Err(e) => Some(format!("upgrade plan not verified: {e:#}")),
+            }
+        } else {
+            match crate::intel::http::HttpClient::new(Duration::from_secs(30)) {
+                Ok(http) => {
+                    let client = crate::intel::osv::OsvClient::new(&http, &osv_url);
+                    report::upgrade::verify(
+                        &mut upgrades,
+                        &report::upgrade::AdvisorySource::Online(client),
+                    )
+                    .await
+                }
+                Err(e) => Some(format!("upgrade plan not verified: {e:#}")),
+            }
+        };
+        warnings.extend(warning);
+    }
     let license_obligations = runs
         .iter()
         .filter(|r| r.scanner == "license")

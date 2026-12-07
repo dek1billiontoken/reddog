@@ -64,7 +64,7 @@ fn is_whiteout(path: &str) -> bool {
         .is_some_and(|n| n.starts_with(".wh."))
 }
 
-/// Parses an ordered sequence of uncompressed or gzip-compressed tar layers.
+/// Parses an ordered sequence of uncompressed, gzip- or zstd-compressed tar layers.
 pub fn inventory_layers<L: AsRef<[u8]>>(image: &str, layers: &[L]) -> Result<ImageInventory> {
     if layers.len() > MAX_LAYERS {
         bail!("image has too many layers");
@@ -117,14 +117,25 @@ pub fn inventory_layers<L: AsRef<[u8]>>(image: &str, layers: &[L]) -> Result<Ima
 }
 
 fn decompress(input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
     if input.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        bail!("zstd-compressed layers are not supported yet");
+        // A layer may hold several concatenated zstd frames.
+        let mut rest = input;
+        while !rest.is_empty() {
+            let dec = ruzstd::decoding::StreamingDecoder::new(&mut rest)
+                .map_err(|e| anyhow::anyhow!("zstd layer: {e}"))?;
+            let budget = (MAX_ARCHIVE_BYTES + 1).saturating_sub(out.len()) as u64;
+            dec.take(budget).read_to_end(&mut out)?;
+            if out.len() > MAX_ARCHIVE_BYTES {
+                bail!("decompressed layer exceeds size limit");
+            }
+        }
+        return Ok(out);
     }
     if !input.starts_with(&[0x1f, 0x8b]) {
         return Ok(input.to_vec());
     }
     let dec = GzDecoder::new(input);
-    let mut out = Vec::new();
     dec.take(MAX_ARCHIVE_BYTES as u64 + 1)
         .read_to_end(&mut out)?;
     if out.len() > MAX_ARCHIVE_BYTES {
@@ -793,6 +804,10 @@ V:1.36.1-r29
                 .to_string()
                 .contains("zstd")
         );
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        let mut two = compress_to_vec(&b"hello "[..], CompressionLevel::Fastest);
+        two.extend(compress_to_vec(&b"world"[..], CompressionLevel::Fastest));
+        assert_eq!(decompress(&two).unwrap(), b"hello world");
     }
 
     #[test]

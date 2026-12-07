@@ -3,11 +3,12 @@
 //! that clears every advisory reported against the installed version.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::intel::offline_osv::cmp_version;
+use crate::intel::offline_osv::{OfflineOsvDb, cmp_version};
+use crate::intel::osv::{OsvClient, Query, Vuln};
 use crate::model::{Category, Finding, Location, Severity};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,6 +29,15 @@ pub struct UpgradeAdvice {
     pub max_severity: Severity,
     #[serde(default)]
     pub kev: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<String>,
+    /// Whether `recommended` was checked against the advisory database:
+    /// true when it has no known advisory, false when some remain (listed in
+    /// `recommended_advisories`), absent when it was not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_advisories: Vec<String>,
 }
 
 /// The fix that applies to `current`: the lowest published fix newer than
@@ -95,6 +105,9 @@ pub fn plan(findings: &[Finding]) -> Vec<UpgradeAdvice> {
                     .max()
                     .unwrap_or(Severity::Info),
                 kev: fs.iter().any(|f| f.exploit.as_ref().is_some_and(|e| e.kev)),
+                ecosystem: fs.iter().find_map(|f| f.ecosystem.clone()),
+                verified: None,
+                recommended_advisories: Vec::new(),
             }
         })
         .collect();
@@ -105,6 +118,114 @@ pub fn plan(findings: &[Finding]) -> Vec<UpgradeAdvice> {
             .then(a.package.cmp(&b.package))
     });
     out
+}
+
+/// Where advisories for a candidate version come from.
+pub enum AdvisorySource<'a> {
+    Online(OsvClient<'a>),
+    Offline(&'a OfflineOsvDb),
+}
+
+impl AdvisorySource<'_> {
+    async fn lookup(
+        &self,
+        queries: &[(String, String, String)],
+    ) -> anyhow::Result<(Vec<Vec<String>>, HashMap<String, Vuln>)> {
+        match self {
+            AdvisorySource::Offline(db) => {
+                let ids: Vec<Vec<String>> = queries
+                    .iter()
+                    .map(|(e, n, v)| db.match_one(e, n, v))
+                    .collect();
+                let vulns = ids
+                    .iter()
+                    .flatten()
+                    .filter_map(|id| db.vulns.get(id).map(|v| (id.clone(), v.clone())))
+                    .collect();
+                Ok((ids, vulns))
+            }
+            AdvisorySource::Online(client) => {
+                let q: Vec<Query> = queries
+                    .iter()
+                    .map(|(e, n, v)| Query {
+                        ecosystem: crate::intel::osv::intern_ecosystem(e),
+                        name: n,
+                        version: v,
+                    })
+                    .collect();
+                let ids = client.query_batch(&q).await?;
+                let all: HashSet<String> = ids.iter().flatten().cloned().collect();
+                let (vulns, _) = client.fetch_all(all).await;
+                Ok((ids, vulns))
+            }
+        }
+    }
+}
+
+/// Rounds of "recommended version is itself vulnerable, move to its fix".
+const VERIFY_ROUNDS: usize = 3;
+
+/// Checks each recommended version against the advisory database. When the
+/// recommendation is still affected, it moves up to the nearest fix of the
+/// remaining advisories, up to `VERIFY_ROUNDS` times; whatever still
+/// affects the final recommendation is listed. Returns a warning when the
+/// database could not be queried; advice is then left unverified.
+pub async fn verify(plan: &mut [UpgradeAdvice], source: &AdvisorySource<'_>) -> Option<String> {
+    let mut pending: Vec<usize> = (0..plan.len())
+        .filter(|&i| plan[i].recommended.is_some() && plan[i].ecosystem.is_some())
+        .collect();
+    for round in 0..VERIFY_ROUNDS {
+        if pending.is_empty() {
+            break;
+        }
+        let queries: Vec<(String, String, String)> = pending
+            .iter()
+            .map(|&i| {
+                let a = &plan[i];
+                (
+                    a.ecosystem.clone().unwrap_or_default(),
+                    a.package.clone(),
+                    a.recommended.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let (ids, vulns) = match source.lookup(&queries).await {
+            Ok(r) => r,
+            Err(e) => return Some(format!("upgrade plan not verified: {e:#}")),
+        };
+        let mut next = Vec::new();
+        for (&i, found) in pending.iter().zip(ids) {
+            let a = &mut plan[i];
+            let current = a.recommended.clone().unwrap_or_default();
+            if found.is_empty() {
+                a.verified = Some(true);
+                a.recommended_advisories.clear();
+                continue;
+            }
+            let eco = a.ecosystem.clone().unwrap_or_default();
+            let bump = found
+                .iter()
+                .filter_map(|id| vulns.get(id))
+                .filter_map(|v| {
+                    let fixes = v.fixed_versions(&eco, &a.package);
+                    nearest_fix(&current, &fixes).map(String::from)
+                })
+                .max_by(|x, y| cmp_version(x, y));
+            match bump {
+                Some(v) if round + 1 < VERIFY_ROUNDS => {
+                    a.recommended = Some(v);
+                    next.push(i);
+                }
+                _ => {
+                    a.verified = Some(false);
+                    a.recommended_advisories = found;
+                    a.recommended_advisories.sort();
+                }
+            }
+        }
+        pending = next;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -142,6 +263,35 @@ mod tests {
         assert_eq!(p[0].resolves, vec!["GHSA-a", "GHSA-b", "GHSA-c"]);
         assert_eq!(p[0].unresolved, vec!["GHSA-d", "GHSA-old"]);
         assert_eq!(p[0].max_severity, Severity::Critical);
+    }
+
+    #[tokio::test]
+    async fn verify_bumps_past_advisories_of_the_recommendation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("osv")).unwrap();
+        // 2.15.0 (first fix) is itself hit by an advisory fixed in 2.17.1;
+        // 2.17.1 is clean.
+        std::fs::write(
+            dir.path().join("osv/a.jsonl"),
+            concat!(
+                r#"{"id":"GHSA-a","affected":[{"package":{"name":"log4j-core","ecosystem":"Maven"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"2.0"},{"fixed":"2.15.0"}]}]}]}"#,
+                "\n",
+                r#"{"id":"GHSA-b","affected":[{"package":{"name":"log4j-core","ecosystem":"Maven"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"2.0"},{"fixed":"2.17.1"}]}]}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let (db, _) = OfflineOsvDb::load(dir.path()).unwrap().unwrap();
+        let mut p = plan(&[adv("GHSA-a", Severity::Critical, &["2.15.0"]).ecosystem("Maven")]);
+        assert_eq!(p[0].recommended.as_deref(), Some("2.15.0"));
+        assert!(
+            verify(&mut p, &AdvisorySource::Offline(&db))
+                .await
+                .is_none()
+        );
+        assert_eq!(p[0].recommended.as_deref(), Some("2.17.1"));
+        assert_eq!(p[0].verified, Some(true));
+        assert!(p[0].recommended_advisories.is_empty());
     }
 
     #[test]

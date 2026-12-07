@@ -137,6 +137,22 @@ impl OfflineOsvDb {
         self.vulns.insert(id, v);
     }
 
+    /// Advisory IDs affecting one (ecosystem, name, version).
+    pub fn match_one(&self, ecosystem: &str, name: &str, version: &str) -> Vec<String> {
+        let eco = crate::intel::osv::intern_ecosystem(ecosystem);
+        let pkg = Package {
+            ecosystem: eco,
+            name: name.to_string(),
+            version: version.to_string(),
+            source: String::new(),
+            license: None,
+            purl_qualifiers: None,
+        };
+        self.match_packages(std::slice::from_ref(&pkg))
+            .pop()
+            .unwrap_or_default()
+    }
+
     /// Matches every package against `query-index.json` and local `Vuln` affected rules.
     pub fn match_packages(&self, packages: &[Package]) -> Vec<Vec<String>> {
         packages
