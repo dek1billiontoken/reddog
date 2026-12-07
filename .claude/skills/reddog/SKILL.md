@@ -15,7 +15,9 @@ reddog doctor --json
 ```
 
 Default scanners are all built-in (secrets, git-history, sast with taint data-flow, iac, deps, license, image, binaries, component-risk, sbom, ports, udp, web, tls, ssh-audit) and need nothing installed.
-Third-party engines (semgrep, trivy-fs, trivy-image, gitleaks, nmap, nuclei) are **opt-in** (`--with-external`) because running external scanner code is itself a supply-chain risk. Only add `--with-external` when the user asks for it, or for RPM-based images (RHEL/Fedora/Amazon Linux), which the built-in `image` scanner does not cover.
+Third-party engines (semgrep, trivy-fs, trivy-image, gitleaks, nmap, nuclei) run by default when their binary or pinned Docker image is available; add `--no-external` to run only built-in scanners. The built-in `image` scanner covers Debian, Ubuntu, Alpine, Wolfi and RHEL 9+/UBI/Rocky/Alma (`rpmdb.sqlite`); `trivy-image` covers older RPM databases (RHEL 7–8, SUSE, Amazon Linux).
+
+If `api.osv.dev` is blocked, build a bundle from the OSV export bucket with `reddog intel sync --out <dir> --osv-ecosystem "Debian:12"` (repeat per distro/release) and pass `--intel-dir <dir>`: scans fall back to it automatically.
 `deps` and KEV/EPSS enrichment fetch advisory data from OSV/CISA/FIRST, and `component-risk` fetches release metadata from deps.dev, over HTTPS; use `--offline` on air-gapped machines or when the user forbids outbound traffic.
 
 ## 2. Pick the mode

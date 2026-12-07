@@ -126,6 +126,11 @@ struct IntelSyncArgs {
     skip_epss: bool,
     #[arg(long)]
     skip_osv: bool,
+    /// Download a whole OSV ecosystem export (repeatable), e.g. `Alpine`,
+    /// `Debian:12`, `Ubuntu:24.04:LTS`, `Red Hat:enterprise_linux:9`. Works where
+    /// the OSV API is blocked; covers container images without a prior scan.
+    #[arg(long = "osv-ecosystem")]
+    osv_ecosystems: Vec<String>,
     #[arg(long)]
     json: bool,
 }
@@ -446,6 +451,10 @@ async fn run_intel(action: IntelCommand) -> Result<()> {
                 skip_kev: a.skip_kev,
                 skip_epss: a.skip_epss,
                 skip_osv: a.skip_osv,
+                osv_bulk: a.osv_ecosystems,
+                osv_bulk_url: cfg
+                    .osv_bulk_url
+                    .unwrap_or_else(|| intel::bulk::DEFAULT_OSV_BULK_URL.to_string()),
             };
             let manifest = intel::sync::sync(req).await?;
             for w in &manifest.warnings {
@@ -454,6 +463,9 @@ async fn run_intel(action: IntelCommand) -> Result<()> {
             if a.json {
                 println!("{}", serde_json::to_string_pretty(&manifest)?);
             } else {
+                for b in &manifest.osv_bulk {
+                    eprintln!("osv export {}: {} advisories", b.ecosystem, b.advisories);
+                }
                 eprintln!(
                     "synced intel to {} (kev={}, epss={}, osv_advisories={}, osv_queries={})",
                     out_dir.display(),

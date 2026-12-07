@@ -9,6 +9,7 @@ pub mod inventory;
 pub mod license;
 mod manifest;
 pub mod obligations;
+pub mod rpmdb;
 pub mod sast;
 pub mod sbom;
 pub mod secrets;
@@ -151,10 +152,40 @@ async fn match_osv(
         };
     }
     let http = HttpClient::new(Duration::from_secs(30))?;
-    let (findings, errors) = deps::scan(scanner, &http, &ctx.osv_url, &packages).await?;
-    let mut outcome = Outcome::new(format!("{label}+osv ({count} packages)"), findings);
-    outcome.errors = errors;
-    Ok(outcome)
+    match deps::scan(scanner, &http, &ctx.osv_url, &packages).await {
+        Ok((findings, errors)) => {
+            let mut outcome = Outcome::new(format!("{label}+osv ({count} packages)"), findings);
+            outcome.errors = errors;
+            Ok(outcome)
+        }
+        // A blocked or failing OSV API falls back to a local bundle, when
+        // there is one, instead of losing the whole scanner.
+        Err(api_err) => {
+            let intel_dir = ctx.intel_dir.clone();
+            let local = tokio::task::spawn_blocking(move || {
+                deps::scan_offline(scanner, &intel_dir, &packages)
+            })
+            .await
+            .map_err(|e| ScanError::Fail(e.into()))?;
+            match local {
+                Ok(Some((findings, warnings))) => {
+                    let mut outcome =
+                        Outcome::new(format!("{label}+osv-offline ({count} packages)"), findings);
+                    outcome.errors.push(format!(
+                        "OSV API failed ({api_err:#}); matched against the local bundle in {} \
+                         instead",
+                        ctx.intel_dir.display()
+                    ));
+                    outcome.errors.extend(warnings);
+                    Ok(outcome)
+                }
+                _ => Err(ScanError::Fail(api_err.context(
+                    "OSV API failed and no local bundle; run `reddog intel sync \
+                     --osv-ecosystem <name>` where the OSV export bucket is reachable",
+                ))),
+            }
+        }
+    }
 }
 
 /// Native image inventory: a registry pull (anonymous, digest-verified) or a

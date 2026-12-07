@@ -29,6 +29,9 @@ pub struct SyncRequest {
     pub skip_kev: bool,
     pub skip_epss: bool,
     pub skip_osv: bool,
+    /// Whole-ecosystem OSV exports to download (`Alpine`, `Ubuntu:24.04:LTS`).
+    pub osv_bulk: Vec<String>,
+    pub osv_bulk_url: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -38,6 +41,8 @@ pub struct IntelManifest {
     pub epss_entries: usize,
     pub osv_advisories: usize,
     pub osv_queries: usize,
+    #[serde(default)]
+    pub osv_bulk: Vec<super::bulk::BulkEntry>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -89,19 +94,29 @@ pub async fn sync(req: SyncRequest) -> Result<IntelManifest> {
 
     // 1. CISA KEV
     let mut kev_entries = 0usize;
-    if !req.skip_kev {
-        let resp = http
-            .get(&req.kev_url)
-            .await
-            .context("fetching KEV feed")?
-            .ok()?;
-        let parsed = exploit::parse_kev(&resp.body)?;
+    // A blocked or failing feed is a warning: the other sources still sync
+    // and the previous copy, if any, stays in use.
+    let fetched_kev = if req.skip_kev {
+        None
+    } else {
+        let r = async {
+            let resp = http.get(&req.kev_url).await?.ok()?;
+            let parsed = exploit::parse_kev(&resp.body)?;
+            std::fs::write(req.out_dir.join("kev.json"), &resp.body).context("writing kev.json")?;
+            anyhow::Ok(parsed)
+        }
+        .await;
+        match r {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                warnings.push(format!("KEV feed not synced: {e:#}"));
+                None
+            }
+        }
+    };
+    if let Some(parsed) = fetched_kev.or_else(|| exploit::load_local_kev(&req.out_dir)) {
         kev_entries = parsed.len();
         cves.extend(parsed.keys().cloned());
-        std::fs::write(req.out_dir.join("kev.json"), &resp.body).context("writing kev.json")?;
-    } else if let Some(existing) = exploit::load_local_kev(&req.out_dir) {
-        kev_entries = existing.len();
-        cves.extend(existing.keys().cloned());
     }
 
     // 2. OSV advisories from lockfiles (`--path`) and SBOMs (`--sbom`)
@@ -124,7 +139,9 @@ pub async fn sync(req: SyncRequest) -> Result<IntelManifest> {
         // Merge with existing local advisories/index so repeated syncs accumulate cleanly.
         let mut vulns_by_id: BTreeMap<String, Vuln> = BTreeMap::new();
         let mut query_entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if let Some((existing_db, existing_warnings)) = OfflineOsvDb::load(&req.out_dir)? {
+        if let Some((existing_db, existing_warnings)) =
+            OfflineOsvDb::load_with(&req.out_dir, false)?
+        {
             warnings.extend(existing_warnings);
             for (id, v) in existing_db.vulns {
                 vulns_by_id.insert(id, v);
@@ -206,6 +223,24 @@ pub async fn sync(req: SyncRequest) -> Result<IntelManifest> {
         }
     }
 
+    // 2b. Whole-ecosystem exports
+    let mut osv_bulk = Vec::new();
+    if !req.osv_bulk.is_empty() {
+        super::http::Url::parse(&req.osv_bulk_url).context("osv_bulk_url")?;
+        let bulk_http = HttpClient::new(Duration::from_secs(1800))?;
+        for spec in &req.osv_bulk {
+            let entry = super::bulk::sync_one(&bulk_http, &req.osv_bulk_url, spec, &req.out_dir)
+                .await
+                .with_context(|| format!("OSV export {spec}"))?;
+            if entry.advisories == 0 {
+                warnings.push(format!(
+                    "OSV export {spec}: no advisories matched; check the ecosystem name"
+                ));
+            }
+            osv_bulk.push(entry);
+        }
+    }
+
     // 3. Collect CVEs from any saved reports passed via `--report`
     for rep_path in &req.reports {
         let rep = report::load(rep_path)?;
@@ -249,6 +284,7 @@ pub async fn sync(req: SyncRequest) -> Result<IntelManifest> {
         epss_entries: epss_map.len(),
         osv_advisories,
         osv_queries,
+        osv_bulk,
         warnings,
     };
     std::fs::write(
@@ -295,6 +331,39 @@ pub fn packages_from_sbom(path: &Path) -> Result<Vec<Package>> {
 }
 
 /// Parses a `pkg:<type>/<namespace>/<name>@<version>` PURL into a `Package`.
+/// OS package purls written by the image scanner (`?distro=debian-12`,
+/// `rhel-9`, `alpine-3.19`, `wolfi`), back to their OSV ecosystem.
+fn parse_os_purl(ns_name: &str, version: &str, qualifiers: &str, source: &str) -> Option<Package> {
+    let name = ns_name.rsplit('/').next()?.to_string();
+    let q = |key: &str| {
+        qualifiers
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+    };
+    let distro = q("distro")?;
+    let (id, ver) = match distro.rsplit_once('-') {
+        Some((id, ver)) if ver.starts_with(|c: char| c.is_ascii_digit()) => (id, ver),
+        _ => (distro, ""),
+    };
+    let id = match id {
+        "rocky-linux" => "rocky",
+        other => other,
+    };
+    let ecosystem = crate::scanners::code::image::os_ecosystem(id, ver)?;
+    let version = match q("epoch") {
+        Some(e) if e != "0" => format!("{e}:{version}"),
+        _ => version.to_string(),
+    };
+    Some(Package {
+        ecosystem,
+        name,
+        version,
+        source: source.to_string(),
+        license: None,
+        purl_qualifiers: None,
+    })
+}
+
 pub fn parse_purl(raw: &str, source: &str) -> Option<Package> {
     let rest = raw.strip_prefix("pkg:")?;
     let base = rest.split('#').next()?;
@@ -307,6 +376,9 @@ pub fn parse_purl(raw: &str, source: &str) -> Option<Package> {
         return None;
     }
     let decoded_name = name_part.replace("%40", "@").replace("%2F", "/");
+    if matches!(kind, "deb" | "apk" | "rpm") {
+        return parse_os_purl(&decoded_name, version, qualifiers.unwrap_or(""), source);
+    }
     let (ecosystem, name) = match kind.to_ascii_lowercase().as_str() {
         "cargo" => ("crates.io", decoded_name),
         "npm" => ("npm", decoded_name),
@@ -336,6 +408,34 @@ pub fn parse_purl(raw: &str, source: &str) -> Option<Package> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn os_purls_round_trip_to_osv_ecosystems() {
+        let p = parse_purl(
+            "pkg:rpm/redhat/openssl-libs@3.0.7-27.el9?arch=x86_64&epoch=1&distro=rhel-9",
+            "sbom",
+        )
+        .unwrap();
+        assert_eq!(p.ecosystem, "Red Hat:enterprise_linux:9");
+        assert_eq!(p.version, "1:3.0.7-27.el9");
+        assert_eq!(
+            p.purl(),
+            "pkg:rpm/redhat/openssl-libs@3.0.7-27.el9?epoch=1&distro=rhel-9"
+        );
+        let u = parse_purl(
+            "pkg:deb/ubuntu/openssl@3.0.2-0ubuntu1.15?distro=ubuntu-22.04",
+            "s",
+        )
+        .unwrap();
+        assert_eq!(u.ecosystem, "Ubuntu:22.04:LTS");
+        let r = parse_purl(
+            "pkg:rpm/rocky-linux/bash@5.1.8-9.el9?distro=rocky-linux-9",
+            "s",
+        )
+        .unwrap();
+        assert_eq!(r.ecosystem, "Rocky Linux:9");
+        assert!(parse_purl("pkg:deb/debian/x@1?distro=plan9-1", "s").is_none());
+    }
+
     use super::*;
 
     #[test]

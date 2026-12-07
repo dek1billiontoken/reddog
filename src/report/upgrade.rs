@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::intel::offline_osv::{OfflineOsvDb, cmp_version};
+use crate::intel::offline_osv::OfflineOsvDb;
 use crate::intel::osv::{OsvClient, Query, Vuln};
+use crate::intel::version;
 use crate::model::{Category, Finding, Location, Severity};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,12 +44,12 @@ pub struct UpgradeAdvice {
 /// The fix that applies to `current`: the lowest published fix newer than
 /// it. Advisories list one fix per release line (e.g. 2.12.2 and 2.15.0), so
 /// the lowest newer one is the nearest upgrade on or above that line.
-fn nearest_fix<'a>(current: &str, fixes: &'a [String]) -> Option<&'a str> {
+fn nearest_fix<'a>(eco: &str, current: &str, fixes: &'a [String]) -> Option<&'a str> {
     fixes
         .iter()
         .map(String::as_str)
-        .filter(|f| cmp_version(f, current) == Ordering::Greater)
-        .min_by(|a, b| cmp_version(a, b))
+        .filter(|f| version::compare(eco, f, current) == Ordering::Greater)
+        .min_by(|a, b| version::compare(eco, a, b))
 }
 
 /// Groups active package advisories by component and picks the highest of
@@ -75,14 +76,20 @@ pub fn plan(findings: &[Finding]) -> Vec<UpgradeAdvice> {
     let mut out: Vec<UpgradeAdvice> = groups
         .into_iter()
         .map(|((package, current, source), fs)| {
+            let eco = fs
+                .iter()
+                .find_map(|f| f.ecosystem.clone())
+                .unwrap_or_default();
             let mut recommended: Option<&str> = None;
             let mut resolves = Vec::new();
             let mut unresolved = Vec::new();
             for f in &fs {
-                match nearest_fix(&current, &f.fixed_versions) {
+                match nearest_fix(&eco, &current, &f.fixed_versions) {
                     Some(fix) => {
                         resolves.push(f.rule_id.clone());
-                        if recommended.is_none_or(|r| cmp_version(fix, r) == Ordering::Greater) {
+                        if recommended
+                            .is_none_or(|r| version::compare(&eco, fix, r) == Ordering::Greater)
+                        {
                             recommended = Some(fix);
                         }
                     }
@@ -208,9 +215,9 @@ pub async fn verify(plan: &mut [UpgradeAdvice], source: &AdvisorySource<'_>) -> 
                 .filter_map(|id| vulns.get(id))
                 .filter_map(|v| {
                     let fixes = v.fixed_versions(&eco, &a.package);
-                    nearest_fix(&current, &fixes).map(String::from)
+                    nearest_fix(&eco, &current, &fixes).map(String::from)
                 })
-                .max_by(|x, y| cmp_version(x, y));
+                .max_by(|x, y| version::compare(&eco, x, y));
             match bump {
                 Some(v) if round + 1 < VERIFY_ROUNDS => {
                     a.recommended = Some(v);

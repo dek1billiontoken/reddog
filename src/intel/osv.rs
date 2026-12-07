@@ -88,7 +88,8 @@ impl Vuln {
             .iter()
             .filter(|a| {
                 a.package.as_ref().is_some_and(|p| {
-                    p.ecosystem.eq_ignore_ascii_case(ecosystem) && p.name.eq_ignore_ascii_case(name)
+                    super::version::eco_key(&p.ecosystem) == super::version::eco_key(ecosystem)
+                        && p.name.eq_ignore_ascii_case(name)
                 })
             })
             .flat_map(|a| &a.ranges)
@@ -159,6 +160,18 @@ pub struct OsvClient<'a> {
     base: String,
 }
 
+/// OSV ecosystems of the repository streams of `Red Hat:enterprise_linux:N`;
+/// empty for any other ecosystem (including one that names a stream).
+pub fn red_hat_streams(eco: &str) -> Vec<String> {
+    match eco.strip_prefix("Red Hat:enterprise_linux:") {
+        Some(major) if !major.contains(':') => ["baseos", "appstream", "crb"]
+            .iter()
+            .map(|s| format!("{eco}::{s}"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl<'a> OsvClient<'a> {
     pub fn new(http: &'a HttpClient, base: &str) -> Self {
         OsvClient {
@@ -167,8 +180,55 @@ impl<'a> OsvClient<'a> {
         }
     }
 
-    /// Advisory IDs affecting each query, in input order.
+    /// Advisory IDs affecting each query, in input order. A Red Hat release
+    /// without a repository stream is asked about each stream an installed
+    /// package can come from, and the answers merged.
     pub async fn query_batch(&self, queries: &[Query<'_>]) -> Result<Vec<Vec<String>>> {
+        let mut expanded = Vec::new();
+        let mut owner = Vec::new();
+        let mut names = Vec::new();
+        for (i, q) in queries.iter().enumerate() {
+            let streams = red_hat_streams(q.ecosystem);
+            if streams.is_empty() {
+                names.push(None);
+            } else {
+                for s in streams {
+                    names.push(Some(s));
+                }
+            }
+            let n = names.len() - expanded.len();
+            for _ in 0..n {
+                owner.push(i);
+            }
+            expanded.extend(std::iter::repeat_n(*q, n));
+        }
+        let ecos: Vec<String> = expanded
+            .iter()
+            .zip(&names)
+            .map(|(q, s)| s.clone().unwrap_or_else(|| q.ecosystem.to_string()))
+            .collect();
+        let flat: Vec<Query> = expanded
+            .iter()
+            .zip(&ecos)
+            .map(|(q, e)| Query {
+                ecosystem: e,
+                name: q.name,
+                version: q.version,
+            })
+            .collect();
+        let answers = self.query_batch_exact(&flat).await?;
+        let mut out = vec![Vec::new(); queries.len()];
+        for (i, ids) in owner.into_iter().zip(answers) {
+            for id in ids {
+                if !out[i].contains(&id) {
+                    out[i].push(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn query_batch_exact(&self, queries: &[Query<'_>]) -> Result<Vec<Vec<String>>> {
         let mut out = Vec::with_capacity(queries.len());
         for chunk in queries.chunks(BATCH) {
             let body = json!({
@@ -252,6 +312,15 @@ struct BatchVuln {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn red_hat_release_expands_to_streams() {
+        let s = super::red_hat_streams("Red Hat:enterprise_linux:9");
+        assert_eq!(s.len(), 3);
+        assert!(s.contains(&"Red Hat:enterprise_linux:9::appstream".to_string()));
+        assert!(super::red_hat_streams("Red Hat:enterprise_linux:9::baseos").is_empty());
+        assert!(super::red_hat_streams("Debian:12").is_empty());
+    }
+
     use super::*;
 
     #[test]
