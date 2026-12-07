@@ -262,6 +262,7 @@ mod tests {
             findings,
             gate: None,
             upgrades: Vec::new(),
+            license_obligations: None,
         };
         let html = render(&report);
         assert!(!html.contains("<script>alert(1)</script>"));
