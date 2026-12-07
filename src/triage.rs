@@ -99,6 +99,14 @@ fn assess(finding: &Finding) -> Triage {
         reasons.push(format!("EPSS {:.0}%", probability * 100.0));
     }
 
+    use crate::model::ReachabilityStatus as R;
+    let reach = finding.reachability.as_ref().map(|r| r.status);
+    match reach {
+        Some(R::Referenced) => reasons.push("vulnerable function referenced".to_string()),
+        Some(R::NotImported) => reasons.push("direct dependency not imported".to_string()),
+        _ => {}
+    }
+
     let now = kev
         || ransomware
         || leaked_secret
@@ -106,9 +114,14 @@ fn assess(finding: &Finding) -> Triage {
     let soon = finding.severity >= Severity::High
         || epss.is_some_and(|p| p >= 0.05)
         || (finding.severity == Severity::Medium && epss.is_some_and(|p| p >= 0.01));
+    // A referenced vulnerable function is worth fixing this cycle; an
+    // unimported direct dependency drops to track unless the flaw is known
+    // to be exploited or critical (source search can miss indirect use).
+    let soon = soon || reach == Some(R::Referenced);
+    let demote = reach == Some(R::NotImported) && finding.severity < Severity::Critical;
     let priority = if now {
         Priority::Now
-    } else if soon {
+    } else if soon && !demote {
         Priority::Soon
     } else {
         Priority::Track
@@ -122,6 +135,42 @@ fn assess(finding: &Finding) -> Triage {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reachability_moves_priority() {
+        use crate::model::{Location, Reachability, ReachabilityStatus};
+        let mk = |sev, status| {
+            let mut f = Finding::new(
+                "deps",
+                "GO-1",
+                Category::Vulnerability,
+                sev,
+                "t",
+                Location::Package {
+                    name: "x".into(),
+                    version: "1".into(),
+                    target: "go.mod".into(),
+                },
+            );
+            f.reachability = Some(Reachability {
+                status,
+                evidence: vec![],
+            });
+            assess(&f)
+        };
+        let t = mk(Severity::Medium, ReachabilityStatus::Referenced);
+        assert_eq!(t.priority, Priority::Soon);
+        assert!(t.reasons.iter().any(|r| r.contains("referenced")));
+        assert_eq!(
+            mk(Severity::High, ReachabilityStatus::NotImported).priority,
+            Priority::Track
+        );
+        // Critical stays, whatever the source search says.
+        assert_eq!(
+            mk(Severity::Critical, ReachabilityStatus::NotImported).priority,
+            Priority::Soon
+        );
+    }
+
     use super::*;
     use crate::model::ExploitIntel;
 

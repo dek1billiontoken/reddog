@@ -5,6 +5,7 @@ mod engine;
 mod fix;
 mod intel;
 mod model;
+mod reachability;
 mod report;
 mod runner;
 mod scanners;

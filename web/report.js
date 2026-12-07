@@ -149,6 +149,12 @@ function renderFindings() {
     details.append(element("p", identifiers.filter(Boolean).join(" · "), "muted"));
     const reasons = Array.isArray(raw.triage?.reasons) ? raw.triage.reasons : [];
     if (reasons.length > 0) details.append(element("p", `เหตุผล: ${reasons.join(", ")}`, "muted"));
+    const reach = raw.reachability;
+    if (reach && typeof reach.status === "string") {
+      const label = { referenced: "เรียกใช้ฟังก์ชันที่มีช่องโหว่", imported: "import แต่ไม่พบการเรียกฟังก์ชันที่มีช่องโหว่", not_imported: "dependency ตรงที่โค้ดไม่ได้ import" }[reach.status] ?? reach.status;
+      const evidence = Array.isArray(reach.evidence) && reach.evidence.length > 0 ? ` (${reach.evidence.join(", ")})` : "";
+      details.append(element("p", `Reachability: ${label}${evidence}`, "muted"));
+    }
     if (raw.duplicate_of) details.append(element("p", `ซ้ำกับรายการอื่น (fp ${raw.duplicate_of})`, "muted"));
     if (raw.description) details.append(element("p", raw.description, "detail-text"));
     if (raw.remediation) {

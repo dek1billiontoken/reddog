@@ -55,3 +55,7 @@ reason = "Committed synthetic connection string from the secret scanner unit tes
 [[suppress]]
 fingerprint = "3a22d77f29aaf330296f379a37fe182b"
 reason = "Committed synthetic access key from the Git history scanner unit test."
+
+[[suppress]]
+location = "tests/fixtures/reachability/"
+reason = "Deliberately outdated dependencies checked by scripts/real-images.sh (reachability)."

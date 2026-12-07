@@ -85,7 +85,7 @@ pub fn inventory_layers<L: AsRef<[u8]>>(image: &str, layers: &[L]) -> Result<Ima
             bail!("image layers exceed {MAX_TOTAL_DECOMPRESSED} decompressed bytes");
         }
         let (entries, oversized) = read_tar(&bytes, relevant, |p: &str| {
-            if p.ends_with("rpmdb.sqlite") {
+            if p.ends_with("rpmdb.sqlite") || p == "var/lib/rpm/Packages" {
                 MAX_RPMDB_BYTES
             } else {
                 MAX_FILE_BYTES
@@ -418,24 +418,32 @@ const RPM_SQLITE: [&str; 2] = [
     "usr/lib/sysimage/rpm/rpmdb.sqlite",
 ];
 
-/// Installed RPMs from `rpmdb.sqlite`. Berkeley DB (`Packages`, RHEL 7/8)
-/// and NDB (`Packages.db`, SUSE) databases are reported, not parsed.
+/// Installed RPMs from `rpmdb.sqlite` or a Berkeley DB `Packages` file
+/// (RHEL 7/8). NDB (`Packages.db`, SUSE) is reported, not parsed.
 fn rpm_packages(
     fs: &BTreeMap<String, Vec<u8>>,
     eco: &'static str,
     warnings: &mut Vec<String>,
 ) -> Vec<Package> {
-    let Some((path, db)) = RPM_SQLITE.iter().find_map(|p| fs.get(*p).map(|b| (*p, b))) else {
-        if fs.keys().any(|p| p.contains("/rpm/Packages")) {
-            warnings.push(
-                "rpm database is Berkeley DB or NDB (not rpmdb.sqlite); RPM packages not \
-                 inventoried, use trivy-image"
-                    .into(),
-            );
+    let sqlite = RPM_SQLITE.iter().find_map(|p| fs.get(*p).map(|b| (*p, b)));
+    let bdb = fs
+        .get("var/lib/rpm/Packages")
+        .map(|b| ("var/lib/rpm/Packages", b));
+    let (path, parsed) = match (sqlite, bdb) {
+        (Some((p, b)), _) => (p, super::rpmdb::parse_sqlite(b)),
+        (None, Some((p, b))) => (p, super::rpmdb::parse_bdb(b)),
+        (None, None) => {
+            if fs.keys().any(|p| p.contains("/rpm/Packages.db")) {
+                warnings.push(
+                    "rpm database is NDB (Packages.db, SUSE); RPM packages not inventoried, \
+                     use trivy-image"
+                        .into(),
+                );
+            }
+            return Vec::new();
         }
-        return Vec::new();
     };
-    match super::rpmdb::parse_sqlite(db) {
+    match parsed {
         Ok(rpms) => {
             let mut seen = std::collections::HashSet::new();
             rpms.into_iter()

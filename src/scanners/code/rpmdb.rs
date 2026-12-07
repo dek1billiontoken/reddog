@@ -296,6 +296,101 @@ pub fn parse_sqlite(data: &[u8]) -> Result<Vec<RpmPackage>> {
     Ok(out)
 }
 
+/// Installed packages from a Berkeley DB hash `Packages` file (RHEL/CentOS
+/// 7–8, Amazon Linux 2). Every hash page's key/data pairs are read; data
+/// items are rpm headers, stored inline or in overflow page chains.
+pub fn parse_bdb(data: &[u8]) -> Result<Vec<RpmPackage>> {
+    const HASH_MAGIC: u32 = 0x0006_1561;
+    if data.len() < 512 {
+        bail!("not a Berkeley DB file");
+    }
+    let raw = |o: usize| -> Option<[u8; 4]> { data.get(o..o + 4)?.try_into().ok() };
+    let big = match raw(12) {
+        Some(m) if u32::from_le_bytes(m) == HASH_MAGIC => false,
+        Some(m) if u32::from_be_bytes(m) == HASH_MAGIC => true,
+        _ => bail!("not a Berkeley DB hash database"),
+    };
+    let u32_at = |b: &[u8], o: usize| -> Option<u32> {
+        let a: [u8; 4] = b.get(o..o + 4)?.try_into().ok()?;
+        Some(if big {
+            u32::from_be_bytes(a)
+        } else {
+            u32::from_le_bytes(a)
+        })
+    };
+    let u16_at = |b: &[u8], o: usize| -> Option<usize> {
+        let a: [u8; 2] = b.get(o..o + 2)?.try_into().ok()?;
+        Some(if big {
+            u16::from_be_bytes(a)
+        } else {
+            u16::from_le_bytes(a)
+        } as usize)
+    };
+    let page_size = u32_at(data, 20).context("short meta page")? as usize;
+    if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+        bail!("invalid Berkeley DB page size");
+    }
+    let page = |n: u32| data.get(n as usize * page_size..(n as usize + 1) * page_size);
+    let pages = data.len() / page_size;
+    let mut out = Vec::new();
+    for n in 1..pages {
+        let Some(p) = page(n as u32) else { break };
+        // P_HASH_UNSORTED (2) and P_HASH (13).
+        if !matches!(p[25], 2 | 13) {
+            continue;
+        }
+        let entries = u16_at(p, 20).unwrap_or(0);
+        // Items come in key/data pairs; data is every odd index.
+        for idx in (1..entries).step_by(2) {
+            let Some(off) = u16_at(p, 26 + 2 * idx) else {
+                break;
+            };
+            let Some(&kind) = p.get(off) else { continue };
+            let blob: Option<Vec<u8>> = match kind {
+                // H_KEYDATA: inline, ends where the previous item starts.
+                1 => {
+                    let end = u16_at(p, 26 + 2 * (idx - 1)).unwrap_or(page_size);
+                    p.get(off + 1..end).map(<[u8]>::to_vec)
+                }
+                // H_OFFPAGE: pgno + total length, overflow chain.
+                3 => (|| {
+                    let mut next = u32_at(p, off + 4)?;
+                    let total = u32_at(p, off + 8)? as usize;
+                    if total > MAX_PAYLOAD {
+                        return None;
+                    }
+                    let mut buf = Vec::with_capacity(total);
+                    let mut hops = 0usize;
+                    while next != 0 && buf.len() < total {
+                        hops += 1;
+                        if hops > pages {
+                            return None;
+                        }
+                        let op = page(next)?;
+                        if op[25] != 7 {
+                            return None;
+                        }
+                        let used = u16_at(op, 22)?;
+                        buf.extend_from_slice(op.get(26..26 + used)?);
+                        next = u32_at(op, 16)?;
+                    }
+                    buf.truncate(total);
+                    (buf.len() == total).then_some(buf)
+                })(),
+                _ => None,
+            };
+            if let Some(p) = blob.as_deref().and_then(parse_header)
+                && p.name != "gpg-pubkey"
+            {
+                out.push(p);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.arch.cmp(&b.arch)));
+    out.dedup();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +462,107 @@ mod tests {
         let pkgs = parse_sqlite(&std::fs::read(path).unwrap()).unwrap();
         assert!(!pkgs.is_empty());
         for p in &pkgs {
+            eprintln!("{} {} {}", p.name, p.evr(), p.arch);
+        }
+    }
+
+    /// Berkeley DB hash file: meta page, one hash page with an inline
+    /// header and an off-page header split over two overflow pages.
+    fn bdb(big: bool) -> Vec<u8> {
+        const PS: usize = 512;
+        let w32 = |v: u32| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let w16 = |v: u16| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let mut f = vec![0u8; PS * 4];
+        f[12..16].copy_from_slice(&w32(0x0006_1561));
+        f[20..24].copy_from_slice(&w32(PS as u32));
+        f[25] = 8;
+        let small = header(
+            &[
+                (TAG_NAME, "bash"),
+                (TAG_VERSION, "4.4.20"),
+                (TAG_RELEASE, "5.el8"),
+            ],
+            None,
+        );
+        let large = header(
+            &[
+                (TAG_NAME, "openssl-libs"),
+                (TAG_VERSION, "1.1.1k"),
+                (TAG_RELEASE, "14.el8_6"),
+                (TAG_LICENSE, &"L".repeat(600)),
+            ],
+            Some(1),
+        );
+        // Page 1: hash page with 4 items (key, inline data, key, off-page).
+        let hp = PS;
+        f[hp + 25] = 13;
+        f[hp + 20..hp + 22].copy_from_slice(&w16(4));
+        let mut end = PS;
+        let mut put = |f: &mut Vec<u8>, i: usize, item: &[u8]| {
+            end -= item.len();
+            f[hp + end..hp + end + item.len()].copy_from_slice(item);
+            f[hp + 26 + 2 * i..hp + 28 + 2 * i].copy_from_slice(&w16(end as u16));
+        };
+        put(&mut f, 0, &[1, 1, 0, 0, 0]);
+        let mut inline = vec![1u8];
+        inline.extend_from_slice(&small);
+        put(&mut f, 1, &inline);
+        put(&mut f, 2, &[1, 2, 0, 0, 0]);
+        let mut off = vec![3u8, 0, 0, 0];
+        off.extend_from_slice(&w32(2));
+        off.extend_from_slice(&w32(large.len() as u32));
+        put(&mut f, 3, &off);
+        // Pages 2-3: overflow chain.
+        let room = PS - 26;
+        for (k, chunk) in large.chunks(room).enumerate() {
+            let op = PS * (2 + k);
+            f[op + 25] = 7;
+            let next = if (k + 1) * room < large.len() {
+                3 + k as u32
+            } else {
+                0
+            };
+            f[op + 16..op + 20].copy_from_slice(&w32(next));
+            f[op + 22..op + 24].copy_from_slice(&w16(chunk.len() as u16));
+            f[op + 26..op + 26 + chunk.len()].copy_from_slice(chunk);
+        }
+        f
+    }
+
+    #[test]
+    fn reads_berkeley_db_both_endians() {
+        for big in [false, true] {
+            let db = bdb(big);
+            let pkgs = parse_bdb(&db).unwrap();
+            assert_eq!(pkgs.len(), 2, "big={big}");
+            assert_eq!(pkgs[0].name, "bash");
+            assert_eq!(pkgs[1].evr(), "1:1.1.1k-14.el8_6");
+            for cut in [100, 600, 1100, db.len() - 1] {
+                let _ = parse_bdb(&db[..cut]);
+            }
+        }
+        assert!(parse_bdb(&[0u8; 1024]).is_err());
+    }
+
+    /// `REDDOG_RPMDB_BDB_FIXTURE=/path/Packages` checks a real database.
+    #[test]
+    fn real_bdb_when_given() {
+        let Ok(path) = std::env::var("REDDOG_RPMDB_BDB_FIXTURE") else {
+            return;
+        };
+        for p in parse_bdb(&std::fs::read(path).unwrap()).unwrap() {
             eprintln!("{} {} {}", p.name, p.evr(), p.arch);
         }
     }

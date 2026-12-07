@@ -65,8 +65,20 @@ pub fn status(intel_dir: &Path) -> Result<IntelStatus> {
         .and_then(|b| serde_json::from_slice::<IntelManifest>(&b).ok());
     let kev = exploit::load_local_kev(intel_dir);
     let epss = exploit::load_local_epss(intel_dir, None);
-    let osv = OfflineOsvDb::load(intel_dir)?;
-    let osv_advisories = osv.as_ref().map(|(db, _)| db.vulns.len()).unwrap_or(0);
+    // Bulk exports are counted by line, not loaded: they can be gigabytes.
+    let osv = OfflineOsvDb::load_with(intel_dir, false)?;
+    let bulk_lines: usize = std::fs::read_dir(intel_dir.join(super::bulk::BULK_DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| std::fs::File::open(e.path()).ok())
+        .map(|f| {
+            use std::io::BufRead;
+            std::io::BufReader::new(f).lines().count()
+        })
+        .sum();
+    let osv_advisories = osv.as_ref().map(|(db, _)| db.vulns.len()).unwrap_or(0) + bulk_lines;
     Ok(IntelStatus {
         intel_dir: intel_dir.display().to_string(),
         manifest,
@@ -76,7 +88,7 @@ pub fn status(intel_dir: &Path) -> Result<IntelStatus> {
             || intel_dir.join("epss.json").is_file()
             || intel_dir.join("epss.csv").is_file(),
         epss_entries: epss.len(),
-        osv_present: osv.is_some(),
+        osv_present: osv.is_some() || bulk_lines > 0,
         osv_advisories,
     })
 }

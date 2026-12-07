@@ -9,9 +9,10 @@
 | CVE ของ dependency | ✅ `deps` + OSV | ✅ | Black Duck มีฐาน BDSA ของตัวเอง; OSV รวม GHSA / PyPA / RustSec / Go / NVD alias |
 | จัดลำดับตามการโจมตีจริง | ✅ KEV + EPSS, `--fail-on-kev` | ✅ | |
 | แนะนำเวอร์ชันที่ควรอัปเกรด | ✅ `upgrades` ในรายงาน: เวอร์ชันต่ำสุดที่แก้ advisory ทุกตัวที่มี fix ต่อ component | ✅ short/long-term fix | เลือก fix ที่ใกล้ที่สุดของแต่ละ advisory แล้วเช็กเวอร์ชันที่แนะนำกับ OSV ซ้ำ ขยับต่อถ้ายังมีช่องโหว่ (`verified`) |
+| Reachability | ⚠️ Go / Rust: ฟังก์ชันที่มีช่องโหว่ตาม advisory เทียบกับซอร์ส (`referenced` / `imported` / `not_imported`) | ⚠️ (ขึ้นกับรุ่น) | ค้นแบบข้อความ ไม่ใช่ call graph |
 | Operational risk | ⚠️ `component-risk`: ไม่มี release ใหม่ / เวอร์ชันเก่าและตามหลัง | ✅ | ใช้ข้อมูล release จาก deps.dev ไม่มีข้อมูล commit activity |
 | Dependency จาก manifest | ⚠️ `pom.xml` / Gradle ที่ระบุเวอร์ชันแน่นอน (direct เท่านั้น) | ✅ resolve ผ่าน build tool | ไม่รัน Maven/Gradle จึงไม่ได้ transitive dependency |
-| Container image | ✅ `image` (Debian / Ubuntu / Alpine / Wolfi / RHEL-UBI / Rocky / Alma + lockfile ใน image) | ✅ | rpmdb แบบ Berkeley DB / NDB (RHEL 7–8, SUSE) ยังไม่รองรับ — ใช้ `trivy-image` (third-party) |
+| Container image | ✅ `image` (Debian / Ubuntu / Alpine / Wolfi / RHEL-UBI 8–9 / Rocky / Alma + lockfile ใน image) | ✅ | rpmdb แบบ NDB (SUSE) ยังไม่รองรับ — ใช้ `trivy-image` (third-party) |
 | License compliance + policy | ✅ `license` + `[license]`, `license-obligations.json`, `THIRD-PARTY-NOTICES.md` | ✅ | ข้อผูกพันสรุปตามตระกูล license เป็น checklist ให้ตรวจ ไม่ใช่คำปรึกษากฎหมาย Black Duck มี obligation tracking บน UI |
 | SBOM CycloneDX / SPDX | ✅ ส่งออกและอ่านได้ทั้งสองแบบ | ✅ | `compare-sbom` ใช้ SBOM ที่ Black Duck export เป็นฝั่งอ้างอิงได้ |
 | Policy, ข้อยกเว้นมีวันหมดอายุ, baseline | ✅ `reddog.toml`, `--baseline` | ✅ | Black Duck มี approval workflow บน UI |

@@ -193,6 +193,17 @@ pub fn render(r: &Report) -> String {
                 esc(&triage.reasons.join(", "))
             ));
         }
+        if let Some(r) = &f.reachability {
+            let status = serde_json::to_value(r.status)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            h.push_str(&format!(
+                "<p><b>Reachability:</b> <span class=\"tag\">{}</span> {}</p>",
+                esc(&status),
+                esc(&r.evidence.join(", "))
+            ));
+        }
         if let Some(primary) = &f.duplicate_of {
             h.push_str(&format!(
                 "<p><b>Duplicate of:</b> <span class=\"tag\">fp {}</span></p>",
