@@ -55,3 +55,35 @@ jobs:
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes || true
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
+  # Install the just-published binaries the way an agent would, on each OS.
+  verify-install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install-reddog.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          REDDOG_RELEASE_BASE: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
+          REDDOG_BIN_DIR: ${{ runner.temp }}/bin
+        run: |
+          sh .claude/skills/reddog/install-reddog.sh
+          "$REDDOG_BIN_DIR/reddog" --version
+          "$REDDOG_BIN_DIR/reddog" scan -m code -p tests/fixtures --no-external --offline -q -o "$RUNNER_TEMP/out" || [ $? -eq 2 ]
+      - name: install-reddog.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          REDDOG_RELEASE_BASE: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
+          REDDOG_BIN_DIR: ${{ runner.temp }}\bin
+        run: |
+          ./.claude/skills/reddog/install-reddog.ps1
+          & "$env:REDDOG_BIN_DIR\reddog.exe" --version
+          & "$env:REDDOG_BIN_DIR\reddog.exe" scan -m code -p tests/fixtures --no-external --offline -q -o "$env:RUNNER_TEMP\out"
+          if ($LASTEXITCODE -notin 0,2) { exit $LASTEXITCODE }
