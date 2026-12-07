@@ -225,6 +225,11 @@ pub struct AiReview {
     pub rationale: String,
     /// Model that produced the verdict.
     pub model: String,
+    /// With `--provider both`: each model's own verdict. The fields above
+    /// are then the consensus (agreement keeps the verdict at the lower
+    /// confidence; disagreement is `uncertain`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opinions: Vec<AiReview>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

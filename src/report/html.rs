@@ -217,6 +217,15 @@ pub fn render(r: &Report) -> String {
                 esc(&r.rationale),
                 esc(&r.model)
             ));
+            for op in &r.opinions {
+                h.push_str(&format!(
+                    "<p class=\"muted\">&nbsp;&nbsp;{}: {} · {} — {}</p>",
+                    esc(&op.model),
+                    esc(&word(serde_json::to_value(op.verdict))),
+                    esc(&word(serde_json::to_value(op.confidence))),
+                    esc(&op.rationale)
+                ));
+            }
         }
         if let Some(primary) = &f.duplicate_of {
             h.push_str(&format!(

@@ -14,7 +14,6 @@
   <a href="#what-it-scans">What it scans</a> ·
   <a href="#usage-by-task">Usage</a> ·
   <a href="#ai-agents-and-ci">AI agents &amp; CI</a> ·
-  <a href="docs/blackduck.md">vs Black Duck</a> ·
   <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
 
@@ -147,6 +146,7 @@ reddog scan -m all -p . -t app.corp.local --authorized --ports top
 reddog findings --report reddog-reports/<id>/reddog-report.json --min-severity high
 reddog findings --report reddog-reports/<id>/reddog-report.json --priority now   # fix this cycle
 reddog diff --base old/reddog-report.json --head new/reddog-report.json         # new / fixed
+reddog compare-sbom --reference other-tool.cdx.json --candidate reddog-reports/<id>/sbom-src-app.cdx.json   # package coverage vs another SBOM
 ```
 
 Beyond the findings list, `reddog-report.json` contains:
@@ -170,19 +170,32 @@ Other files in the report folder: `license-obligations.json`, `THIRD-PARTY-NOTIC
 ### AI false-positive review (`reddog ai-review`)
 
 ```bash
-reddog ai-review --report reddog-reports/<id>/reddog-report.json --path . --dry-run   # see exactly what would be sent
-reddog ai-review --report reddog-reports/<id>/reddog-report.json --path . --suppressions ai-suppress.toml
+R=reddog-reports/<id>/reddog-report.json
+reddog ai-review --report $R --path . --dry-run                       # see exactly what would be sent
+reddog ai-review --report $R --path .                                 # Claude (default)
+reddog ai-review --report $R --path . --provider hf                   # open model via Hugging Face Inference Providers
+reddog ai-review --report $R --path . --provider hf \
+  --hf-endpoint http://127.0.0.1:8080/v1 --hf-model local             # model running on this machine: no code leaves it
+reddog ai-review --report $R --path . --provider both --suppressions ai-suppress.toml
 ```
 
-Claude reads each `sast` / `semgrep` / `secrets` / `iac` finding with the 20 lines around it and answers
+A model reads each `sast` / `semgrep` / `secrets` / `iac` finding with the 20 lines around it and answers
 `true_positive`, `false_positive` or `uncertain` with a confidence and a short rationale, stored in `ai_review`.
 
 - **Advisory only:** a high-confidence false positive drops to `track` (unless in CISA KEV); nothing is deleted or suppressed.
   `--suppressions` writes candidate `[[suppress]]` entries, with the rationale as the reason, for a person to review.
 - **What leaves the machine:** only this command sends code, and only the snippets shown by `--dry-run`. Long high-entropy tokens
   are masked (`AKIA…[20 chars]`) first. `scan` and `--offline` never call it.
-- **Credentials:** `ant auth login` then `export ANTHROPIC_AUTH_TOKEN=$(ant auth print-credentials --access-token)`, or set `ANTHROPIC_API_KEY`.
+- **Credentials (Claude):** `ant auth login` then `export ANTHROPIC_AUTH_TOKEN=$(ant auth print-credentials --access-token)`, or set `ANTHROPIC_API_KEY`.
   `ANTHROPIC_BASE_URL` points at a gateway; `REDDOG_CA_BUNDLE` / `HTTPS_PROXY` apply as for other feeds.
+- **Providers:**
+
+  | `--provider` | who answers | when to use it |
+  |---|---|---|
+  | `claude` (default) | Claude API, `--model claude-opus-5-5` | best judgement on unfamiliar code |
+  | `hf` | any OpenAI-compatible Chat Completions endpoint: the [Hugging Face router](https://huggingface.co/docs/inference-providers) (`HF_TOKEN`, default `--hf-model Qwen/Qwen3-Coder-30B-A3B-Instruct`) or a local server (llama.cpp, vLLM, TGI, Ollama) | open models; air-gapped review with a local server (plain `http://` is accepted for loopback only) |
+  | `both` | Claude and the HF model in parallel | fewer wrong demotions: the verdict stands only when both agree (at the lower confidence); disagreement is `uncertain`, and if one fails the other is capped at medium. Each model's answer is kept in `ai_review.opinions` |
+
 - Defaults: `--model claude-opus-5-5`, `--max 25` findings (highest severity first), `--concurrency 4`. Requests use structured output
   and the API's server-side fallback, so a safety decline on security code is retried on another model.
 
@@ -298,19 +311,6 @@ It **never merges** and won't open another while an autofix PR is still open. Se
 1. Settings → Actions → General → enable "Allow GitHub Actions to create and approve pull requests".
 2. (Optional) PRs opened with `GITHUB_TOKEN` don't trigger CI. Add a fine-grained token (contents + pull-requests write) as the secret `REDDOG_AUTOFIX_TOKEN` if you want CI to run.
 
-## Compared with Black Duck
-
-| | reddog | Black Duck |
-|---|---|---|
-| SCA + KEV/EPSS + verified upgrade plan | ✅ | ✅ |
-| AI false-positive review, AI models in the supply chain | ✅ | ✅ |
-| License obligations / NOTICE, SBOM, policy, CI gate | ✅ | ✅ |
-| Secrets, IaC, host/network scanning, AI agent guardrails | ✅ | ❌ / limited |
-| Snippet scanning, C/C++ binary signatures, Hub + RBAC | ❌ | ✅ |
-| Cost | free | commercial license |
-
-The full table, how to compare an SBOM with a Black Duck export (`compare-sbom`), and the test set are in [docs/blackduck.md](docs/blackduck.md).
-
 ## Measuring accuracy
 
 [`scripts/real-images.sh`](scripts/real-images.sh) scans real digest-pinned images (UBI 8/9, Rocky 9, Ubuntu 22.04, Debian 12, Alpine 3.19)
@@ -329,7 +329,7 @@ How to run it, how it scores and what the numbers do and don't say: [docs/benchm
   Debian/Ubuntu advisories in OSV include issues the distro hasn't fixed yet, so expect many findings. The Ubuntu OSV export is about 1 GB; name the release in `--osv-ecosystem`.
 - **reachability**: text search over source, not a call graph. It doesn't follow calls through interfaces/traits, reflection or other dependencies' code.
   `referenced` is stronger evidence than absence. Go and Rust only.
-- **`ai-review`**: verdicts come from a language model reading 41 lines of context, so they can be wrong in both directions; it needs network access to the Claude API and bills per request.
+- **`ai-review`**: verdicts come from a language model reading 41 lines of context, so they can be wrong in both directions. Hosted providers bill per request; small local models are noticeably weaker judges than Claude, so prefer `--provider both` before letting them lower priorities.
 - **`ai-models`**: detects models by file extension and by `from_pretrained` / `pipeline` / `hf_hub_download` / `SentenceTransformer` calls with a literal `org/name`; model licenses and cards are not fetched. The pickle walk reads imports, not behaviour, so an unusual module it doesn't list is not flagged.
 - **`binaries`**: embedded metadata only (Go ≥ 1.18, Rust built with cargo-auditable, JARs with pom.properties / MANIFEST, `.deps.json`).
   Files ignored by `.gitignore` (e.g. `target/`, `dist/`) are skipped unless `--include-ignored`.
