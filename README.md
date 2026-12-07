@@ -83,6 +83,7 @@ Reports land in `reddog-reports/<scan-id>/` as **JSON, SARIF 2.1.0 and HTML**. E
 | `sbom` | code | CycloneDX 1.6 / SPDX 2.3 with purls | ✅ |
 | `image` | code | Anonymous pull (sha256 checked on every layer) or a `docker save` / OCI archive → dpkg / apk / rpm (`rpmdb.sqlite` and Berkeley DB) + lockfiles inside the image → OSV | ✅ with `--image` / `--image-archive` |
 | `binaries` | code | Go buildinfo, cargo-auditable, JAR/WAR/EAR (pom.properties, nested JARs), .NET `*.deps.json` → OSV | ✅ |
+| `ai-models` | code | Model files (pickle imports such as `os.system` / `eval`, unsafe formats) and Hugging Face references (`trust_remote_code=True`, no pinned `revision`); writes `ai-models.json`, adds `machine-learning-model` components to CycloneDX | ✅ (offline) |
 | `component-risk` | code | Components with no release in 2+ years, or a used version 3+ years old and behind latest (deps.dev); writes `component-risk.json` | ✅ (online only; skipped with `--offline`) |
 | `ports` | host | TCP ports, risky services, unauthenticated-service probes | ✅ |
 | `udp` | host | DNS open resolver/version, NTP monlist/mode 6, SNMP `public`, SSDP, memcached | ✅ |
@@ -165,6 +166,25 @@ Beyond the findings list, `reddog-report.json` contains:
     Indirect dependencies are never judged unused, since another library may call them.
 
 Other files in the report folder: `license-obligations.json`, `THIRD-PARTY-NOTICES.md` (from `license`), `component-risk.json` (from `component-risk`), SBOM, SARIF, HTML.
+
+### AI false-positive review (`reddog ai-review`)
+
+```bash
+reddog ai-review --report reddog-reports/<id>/reddog-report.json --path . --dry-run   # see exactly what would be sent
+reddog ai-review --report reddog-reports/<id>/reddog-report.json --path . --suppressions ai-suppress.toml
+```
+
+Claude reads each `sast` / `semgrep` / `secrets` / `iac` finding with the 20 lines around it and answers
+`true_positive`, `false_positive` or `uncertain` with a confidence and a short rationale, stored in `ai_review`.
+
+- **Advisory only:** a high-confidence false positive drops to `track` (unless in CISA KEV); nothing is deleted or suppressed.
+  `--suppressions` writes candidate `[[suppress]]` entries, with the rationale as the reason, for a person to review.
+- **What leaves the machine:** only this command sends code, and only the snippets shown by `--dry-run`. Long high-entropy tokens
+  are masked (`AKIA…[20 chars]`) first. `scan` and `--offline` never call it.
+- **Credentials:** `ant auth login` then `export ANTHROPIC_AUTH_TOKEN=$(ant auth print-credentials --access-token)`, or set `ANTHROPIC_API_KEY`.
+  `ANTHROPIC_BASE_URL` points at a gateway; `REDDOG_CA_BUNDLE` / `HTTPS_PROXY` apply as for other feeds.
+- Defaults: `--model claude-opus-5-5`, `--max 25` findings (highest severity first), `--concurrency 4`. Requests use structured output
+  and the API's server-side fallback, so a safety decline on security code is retried on another model.
 
 ### Fixing dependencies (`reddog fix`)
 
@@ -250,7 +270,7 @@ See [`reddog.example.toml`](reddog.example.toml).
 reddog is designed to be called directly from a shell by an agent:
 
 - `--json` prints a summary on **stdout** (progress goes to stderr), with no prompts when not on a TTY.
-- `reddog findings --json`, `reddog diff`, `reddog fix --json`, `reddog doctor --json`, `reddog scanners --json`.
+- `reddog findings --json`, `reddog diff`, `reddog fix --json`, `reddog ai-review --json`, `reddog doctor --json`, `reddog scanners --json`.
 - Stable exit codes to branch on, and a Claude Code skill in [.claude/skills/reddog](.claude/skills/reddog/SKILL.md).
 
 **Guardrails enforced in code**, not in prompts:
@@ -283,6 +303,7 @@ It **never merges** and won't open another while an autofix PR is still open. Se
 | | reddog | Black Duck |
 |---|---|---|
 | SCA + KEV/EPSS + verified upgrade plan | ✅ | ✅ |
+| AI false-positive review, AI models in the supply chain | ✅ | ✅ |
 | License obligations / NOTICE, SBOM, policy, CI gate | ✅ | ✅ |
 | Secrets, IaC, host/network scanning, AI agent guardrails | ✅ | ❌ / limited |
 | Snippet scanning, C/C++ binary signatures, Hub + RBAC | ❌ | ✅ |
@@ -308,6 +329,8 @@ How to run it, how it scores and what the numbers do and don't say: [docs/benchm
   Debian/Ubuntu advisories in OSV include issues the distro hasn't fixed yet, so expect many findings. The Ubuntu OSV export is about 1 GB; name the release in `--osv-ecosystem`.
 - **reachability**: text search over source, not a call graph. It doesn't follow calls through interfaces/traits, reflection or other dependencies' code.
   `referenced` is stronger evidence than absence. Go and Rust only.
+- **`ai-review`**: verdicts come from a language model reading 41 lines of context, so they can be wrong in both directions; it needs network access to the Claude API and bills per request.
+- **`ai-models`**: detects models by file extension and by `from_pretrained` / `pipeline` / `hf_hub_download` / `SentenceTransformer` calls with a literal `org/name`; model licenses and cards are not fetched. The pickle walk reads imports, not behaviour, so an unusual module it doesn't list is not flagged.
 - **`binaries`**: embedded metadata only (Go ≥ 1.18, Rust built with cargo-auditable, JARs with pom.properties / MANIFEST, `.deps.json`).
   Files ignored by `.gitignore` (e.g. `target/`, `dist/`) are skipped unless `--include-ignored`.
 - **`deps`**: online, only OSV-supported ecosystems are queried; with a local OSV database the whole inventory is used. Exact versions required.
@@ -339,6 +362,7 @@ cargo build --release                                   # target/release/reddog(
 | `src/intel/` | HTTPS client, OSV, deps.dev, registry, CVSS v3, KEV/EPSS (data only) |
 | `src/report/` | JSON / SARIF / HTML and the upgrade plan (`upgrade.rs`) |
 | `src/fix.rs` | `reddog fix` |
+| `src/ai_review.rs` | `reddog ai-review` (Claude API) |
 | `src/runner.rs` | native or Docker execution of external engines with timeouts |
 | `web/` | static portfolio web UI |
 

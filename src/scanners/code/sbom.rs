@@ -121,6 +121,40 @@ fn cyclonedx_component(c: &Component<'_>) -> Value {
     out
 }
 
+/// Adds AI models (Hugging Face references and model files) to a CycloneDX
+/// document as `machine-learning-model` components.
+pub fn add_ml_models(doc: &mut Value, models: &[super::ai_models::AiModel]) {
+    let Some(list) = doc["components"].as_array_mut() else {
+        return;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for m in models {
+        let key = m.purl.clone().unwrap_or_else(|| format!("file:{}", m.path));
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let mut c = json!({
+            "type": "machine-learning-model",
+            "bom-ref": key,
+            "name": m.name,
+            "properties": [{"name": "reddog:source", "value": m.path}],
+        });
+        if let Some(p) = &m.purl {
+            c["purl"] = json!(p);
+        }
+        if let Some(r) = &m.revision {
+            c["version"] = json!(r);
+        }
+        if let Some(f) = m.format {
+            c["properties"]
+                .as_array_mut()
+                .expect("properties array")
+                .push(json!({"name": "reddog:model-format", "value": f}));
+        }
+        list.push(c);
+    }
+}
+
 /// CycloneDX 1.6 JSON document.
 pub fn cyclonedx(packages: &[Package], component_name: &str, tool_version: &str) -> Value {
     let components = components(packages);
@@ -395,5 +429,25 @@ mod tests {
         again.source = "other/lock".into();
         packages.insert(0, again);
         packages
+    }
+
+    #[test]
+    fn ml_models_become_cyclonedx_components() {
+        use crate::scanners::code::ai_models::hf_references;
+        let mut doc = cyclonedx(&sample(), "app", "0.0.0");
+        let refs = hf_references(
+            "a.py",
+            "AutoModel.from_pretrained(\"org/m\", revision=\"v1\")\nAutoModel.from_pretrained(\"org/m\", revision=\"v1\")",
+        );
+        add_ml_models(&mut doc, &refs);
+        let ml: Vec<_> = doc["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == "machine-learning-model")
+            .collect();
+        assert_eq!(ml.len(), 1);
+        assert_eq!(ml[0]["purl"], "pkg:huggingface/org/m@v1");
+        assert_eq!(ml[0]["version"], "v1");
     }
 }

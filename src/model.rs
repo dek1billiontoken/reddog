@@ -195,6 +195,36 @@ pub struct Finding {
     /// Whether the scanned code uses the vulnerable package or symbols.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reachability: Option<Reachability>,
+    /// Verdict of `reddog ai-review` (an LLM reading the code around the
+    /// finding). Advisory: only a high-confidence false positive lowers
+    /// priority, and the finding is never removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_review: Option<AiReview>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiVerdict {
+    TruePositive,
+    FalsePositive,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AiReview {
+    pub verdict: AiVerdict,
+    pub confidence: AiConfidence,
+    pub rationale: String,
+    /// Model that produced the verdict.
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -272,6 +302,7 @@ impl Finding {
             duplicate_of: None,
             vulnerable_symbols: Vec::new(),
             reachability: None,
+            ai_review: None,
         }
     }
 

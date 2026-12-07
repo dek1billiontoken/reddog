@@ -1,3 +1,4 @@
+mod ai_review;
 mod bench;
 mod config;
 mod console;
@@ -60,6 +61,9 @@ enum Command {
     Findings(FindingsArgs),
     /// Apply a report's upgrade plan: edit pinned manifests, print lockfile commands.
     Fix(fix::FixArgs),
+    /// Ask Claude whether code findings (SAST, secrets, IaC) are false positives.
+    /// Sends masked source snippets to the Claude API; never run by `scan`.
+    AiReview(ai_review::AiReviewArgs),
     /// Compare two JSON reports: new and fixed findings.
     Diff {
         #[arg(long)]
@@ -389,6 +393,29 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 if results.is_empty() {
                     eprintln!("no upgrades with a recommended version in the report");
+                }
+            }
+            Ok(ExitCode::Ok)
+        }
+        Command::AiReview(args) => {
+            let results = ai_review::run(&args).await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else {
+                for r in &results {
+                    if let Some(p) = &r.prompt {
+                        eprintln!("--- {} {} ---\n{p}", r.rule_id, r.location);
+                    } else if let Some(v) = &r.review {
+                        eprintln!(
+                            "{:?}/{:?} {} {}: {}",
+                            v.verdict, v.confidence, r.rule_id, r.location, v.rationale
+                        );
+                    } else if let Some(e) = &r.error {
+                        eprintln!("error {} {}: {e}", r.rule_id, r.location);
+                    }
+                }
+                if results.is_empty() {
+                    eprintln!("no unreviewed sast/secrets/iac findings with a line in the report");
                 }
             }
             Ok(ExitCode::Ok)

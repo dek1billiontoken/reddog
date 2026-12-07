@@ -155,6 +155,12 @@ function renderFindings() {
       const evidence = Array.isArray(reach.evidence) && reach.evidence.length > 0 ? ` (${reach.evidence.join(", ")})` : "";
       details.append(element("p", `Reachability: ${label}${evidence}`, "muted"));
     }
+    const ai = raw.ai_review;
+    if (ai && typeof ai.verdict === "string") {
+      const verdict = { true_positive: "น่าจะเป็นช่องโหว่จริง", false_positive: "น่าจะเป็น false positive", uncertain: "ตัดสินไม่ได้จากโค้ดที่เห็น" }[ai.verdict] ?? ai.verdict;
+      const confidence = { high: "มั่นใจสูง", medium: "มั่นใจปานกลาง", low: "มั่นใจต่ำ" }[ai.confidence] ?? String(ai.confidence ?? "");
+      details.append(element("p", `AI review: ${verdict} (${confidence}) — ${String(ai.rationale ?? "")} [${String(ai.model ?? "")}]`, "muted"));
+    }
     if (raw.duplicate_of) details.append(element("p", `ซ้ำกับรายการอื่น (fp ${raw.duplicate_of})`, "muted"));
     if (raw.description) details.append(element("p", raw.description, "detail-text"));
     if (raw.remediation) {
