@@ -99,7 +99,7 @@ curl -fsSL https://raw.githubusercontent.com/dek1billiontoken/reddog/main/instal
 
 ```bash
 # Container (linux/amd64, linux/arm64): built-in scanners, no Rust needed
-docker run --rm -v "$PWD:/src" ghcr.io/dek1billiontoken/reddog scan -m code -p /src --no-external -o /src/reddog-reports
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" ghcr.io/dek1billiontoken/reddog scan -m code -p /src --no-external -o /src/reddog-reports
 ```
 
 ```powershell

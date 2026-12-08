@@ -67,9 +67,15 @@ jobs:
           docker build -f docker/Dockerfile --build-arg TARGETARCH=amd64 -t reddog:ci .
           docker run --rm reddog:ci --version
           status=0
-          docker run --rm -v "$PWD/tests/fixtures/ai-review-bench:/src:ro" reddog:ci \
-            scan -m code -p /src --no-external --offline -q -o /tmp/out --fail-on low || status=$?
+          # As the README runs it: host UID, reports written into the mounted repo.
+          work="$RUNNER_TEMP/work"; cp -r tests/fixtures/ai-review-bench "$work"
+          git -C "$work" init -q && git -C "$work" add -A
+          git -C "$work" -c user.email=ci@example.invalid -c user.name=ci commit -qm fixture
+          docker run --rm -u "$(id -u):$(id -g)" -v "$work:/src" reddog:ci \
+            scan -m code -p /src --no-external --offline -q -o /src/reddog-reports --fail-on low || status=$?
           test "$status" -eq 2   # findings present, gate failed as expected
+          r=$(ls "$work"/reddog-reports/*/reddog-report.json)
+          jq -e '.runs[] | select(.scanner == "git-history") | .status.state == "completed"' "$r"
 
   # The agent skill's installers against the latest published release, so a
   # change to them is tested before it ships (release.yml runs them only when
