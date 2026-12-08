@@ -89,6 +89,25 @@ irm https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.ps1 |
 
 ไบนารีสำเร็จรูปสำหรับ Linux, macOS และ Windows อยู่ที่หน้า [Releases](https://github.com/dek1billiontoken/reddog/releases)
 
+## GitHub Action
+
+```yaml
+on: [push, pull_request]
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  reddog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dek1billiontoken/reddog@v0.3.0
+        with:
+          fail-on: high
+```
+
+ผลขึ้นที่ **Security → Code scanning** และสรุปจำนวนตามความรุนแรงในหน้า job summary
+
 ## ให้ AI ช่วยคัด false positive
 
 ```bash
