@@ -242,6 +242,10 @@ Beyond the findings list, `reddog-report.json` contains:
   (`require`) and .NET (`using` namespace ~ package id) work the same way. For Python, `not_imported` is only claimed when
   the import name is known (e.g. `PyYAML` → `yaml`).
   - `referenced`: a call was found (with `file:line`); priority rises to at least `soon`.
+    For Go, Rust, Python and JavaScript/TypeScript, `call_path` says whether a name-based call graph links an entry point
+    (`main`/`init`, exported or `pub` functions, module-level code, decorated handlers; test files excluded) to the function that
+    makes the call, e.g. `cmd/main.go:main → cmd/main.go:handle → Parse`. When `reached` is false the finding keeps its
+    severity-based priority but does not get the `soon` bump; it is never hidden or lowered further.
   - `imported`: the package is used but the function was not found.
   - `not_imported`: a direct dependency your code never imports; lowered to `track` unless critical or in KEV.
     Indirect dependencies are never judged unused, since another library may call them.
@@ -414,7 +418,7 @@ How to run it, how it scores and what the numbers do and don't say: [docs/benchm
 - **`image`**: dpkg (including distroless `status.d`), apk and rpm (`rpmdb.sqlite`, Berkeley DB); gzip and zstd layers.
   Not yet: NDB rpmdb (SUSE — use `trivy-image`), distros without OSV data (CentOS, Fedora, Amazon Linux), and images behind a login (use `docker save` + `--image-archive`).
   Debian/Ubuntu advisories in OSV include issues the distro hasn't fixed yet, so expect many findings. The Ubuntu OSV export is about 1 GB; name the release in `--osv-ecosystem`.
-- **reachability**: text search over source, not a call graph. It doesn't follow calls through interfaces/traits, reflection or other dependencies' code.
+- **reachability**: text search over source plus a name-based call graph (no type resolution). Calls through interfaces/traits, reflection or other dependencies' code aren't followed, and same-name functions are merged, so a call path is "likely", not proof.
   `referenced` is stronger evidence than absence. Go and Rust only.
 - **`ai-review`**: verdicts come from a language model reading 41 lines of context, so they can be wrong in both directions. Hosted providers bill per request; small local models are noticeably weaker judges than Claude, so on their own they are capped at medium confidence and cannot lower priorities; use `--provider both` for that.
 - **`ai-models`**: detects models by file extension and by `from_pretrained` / `pipeline` / `hf_hub_download` / `SentenceTransformer` calls with a literal `org/name`; model licenses and cards are not fetched. The pickle walk reads imports, not behaviour, so an unusual module it doesn't list is not flagged.
@@ -446,6 +450,7 @@ cargo build --release                                   # target/release/reddog(
 | `src/engine.rs` | single scan entry point: validation, guardrails, enrichment, gate |
 | `src/scanners/{code,host}/` | one module per scanner; parsers/rules are pure functions with tests |
 | `src/reachability.rs` | Vulnerable package/symbol search (Go, Rust, Python, npm, Maven, Packagist, RubyGems, NuGet) |
+| `src/callgraph.rs` | Name-based call graph: entry point → function that references a vulnerable symbol (Go, Rust, Python, JS/TS) |
 | `src/intel/` | HTTPS client, OSV, deps.dev, registry, CVSS v3, KEV/EPSS (data only) |
 | `src/report/` | JSON / SARIF / HTML and the upgrade plan (`upgrade.rs`) |
 | `src/fix.rs` | `reddog fix` |

@@ -233,7 +233,11 @@ fn status(imported: bool, evidence: Vec<String>) -> Option<Reachability> {
     } else {
         ReachabilityStatus::NotImported
     };
-    Some(Reachability { status, evidence })
+    Some(Reachability {
+        status,
+        evidence,
+        call_path: None,
+    })
 }
 
 fn collect(roots: &[PathBuf], exts: &[&str]) -> Vec<Source> {
@@ -302,6 +306,7 @@ pub fn annotate(findings: &mut [Finding], roots: &[PathBuf]) {
         return;
     }
     let mut cache: HashMap<&str, (Vec<Source>, BTreeSet<String>)> = HashMap::new();
+    let mut graphs: HashMap<&str, crate::callgraph::Graph> = HashMap::new();
     for f in findings.iter_mut() {
         if f.scanner != "deps" {
             continue;
@@ -357,10 +362,30 @@ pub fn annotate(findings: &mut [Finding], roots: &[PathBuf]) {
             "PyPI" => pypi_normalize(name),
             _ => name.clone(),
         };
-        f.reachability = r.filter(|r| {
+        let mut r = r.filter(|r| {
             r.status != ReachabilityStatus::NotImported
                 || (direct.contains(&direct_key) && absence_trusted(eco, name))
         });
+        let lang = match eco {
+            "Go" => Some(crate::callgraph::Lang::Go),
+            "crates.io" => Some(crate::callgraph::Lang::Rust),
+            "PyPI" => Some(crate::callgraph::Lang::Python),
+            "npm" => Some(crate::callgraph::Lang::Js),
+            _ => None,
+        };
+        if let (Some(lang), Some(r)) = (lang, r.as_mut())
+            && r.status == ReachabilityStatus::Referenced
+        {
+            let pairs: Vec<(&str, &str)> = files
+                .iter()
+                .map(|s| (s.rel.as_str(), s.text.as_str()))
+                .collect();
+            let graph = graphs
+                .entry(eco)
+                .or_insert_with(|| crate::callgraph::Graph::build(lang, &pairs));
+            r.call_path = crate::callgraph::call_path(graph, &pairs, &r.evidence);
+        }
+        f.reachability = r;
     }
 }
 

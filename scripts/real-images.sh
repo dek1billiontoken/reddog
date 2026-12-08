@@ -73,6 +73,16 @@ while read -r app pkg want; do
   else
     echo "FAIL reachability $app: no $pkg finding marked $want"; fail=1
   fi
+  # Referenced symbols in these apps are called from main: the call graph
+  # must find that path.
+  if [ "$want" = referenced ] && [ -n "$report" ]; then
+    entry=$(jq -r --arg p "$pkg" \
+      '[.findings[] | select(.location.name == $p and .reachability.call_path.reached == true)][0].reachability.call_path.path[0] // ""' "$report")
+    case "$entry" in
+      *:main) echo "ok   call path $app: $pkg from $entry" ;;
+      *) echo "FAIL call path $app: $pkg not reached from main (got '$entry')"; fail=1 ;;
+    esac
+  fi
 done <<'EOF'
 go golang.org/x/net referenced
 go golang.org/x/text not_imported
