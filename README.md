@@ -218,6 +218,7 @@ reddog scan -m all -p . -t app.corp.local --authorized --ports top
 reddog findings --report reddog-reports/<id>/reddog-report.json --min-severity high
 reddog findings --report reddog-reports/<id>/reddog-report.json --priority now   # fix this cycle
 reddog diff --base old/reddog-report.json --head new/reddog-report.json         # new / fixed
+REDDOG_WEBHOOK_URL=https://hooks.slack.com/services/… reddog notify --report reddog-reports/<id>/reddog-report.json --base last/reddog-report.json   # new high+ findings to Slack (--format teams|json, --dry-run)
 reddog vex --report reddog-reports/<id>/reddog-report.json --author "Security team" -o app.openvex.json   # OpenVEX
 reddog trend reddog-reports/                       # per-scan new / fixed, MTTR and open age by severity (same target; --json)
 reddog compare-sbom --reference other-tool.cdx.json --candidate reddog-reports/<id>/sbom-src-app.cdx.json   # package coverage vs another SBOM
