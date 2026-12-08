@@ -11,6 +11,7 @@ mod report;
 mod runner;
 mod scanners;
 mod triage;
+mod vex;
 mod web;
 
 use std::io::{BufRead, IsTerminal, Write};
@@ -67,6 +68,17 @@ enum Command {
     /// Ask Claude whether code findings (SAST, secrets, IaC) are false positives.
     /// Sends masked source snippets to the Claude API; never run by `scan`.
     AiReview(ai_review::AiReviewArgs),
+    /// Export package findings of a saved report as an OpenVEX document.
+    Vex {
+        #[arg(long)]
+        report: PathBuf,
+        /// VEX author (person or organisation).
+        #[arg(long, default_value = "reddog")]
+        author: String,
+        /// Write to this file instead of stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Compare two JSON reports: new and fixed findings.
     Diff {
         #[arg(long)]
@@ -424,6 +436,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 if results.is_empty() {
                     eprintln!("no unreviewed sast/secrets/iac findings with a line in the report");
                 }
+            }
+            Ok(ExitCode::Ok)
+        }
+        Command::Vex {
+            report: path,
+            author,
+            output,
+        } => {
+            let doc = serde_json::to_string_pretty(&vex::build(&report::load(&path)?, &author))?;
+            match output {
+                Some(o) => std::fs::write(&o, doc + "\n")?,
+                None => println!("{doc}"),
             }
             Ok(ExitCode::Ok)
         }
