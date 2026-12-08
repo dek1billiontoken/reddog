@@ -39,6 +39,7 @@ cargo build --release                                   # target/release/reddog(
 - Anything that becomes a process argument (targets, ssh destinations, ports) is validated first — no option injection.
 - stdout is reserved for `--json` output; diagnostics go to stderr.
 - Verify crate/image versions before bumping (`cargo search`, Docker Hub tags API); never guess.
+- Versioning is SemVer `major.feature.fix` (no leading zeros): major for breaking changes (CLI flags, report JSON schema), feature for new capability that keeps old usage working, fix for bug fixes only.
 - Supply chain: third-party engines (Semgrep, Trivy, Gitleaks, nmap, Nuclei) run by default — native binary when installed, otherwise the pinned Docker image; `--no-external` / `external = false` restricts a scan to built-in Rust scanners. A new third-party engine must return true from `ScannerId::is_external`. Intel fetching stays data-only (OSV API and export bucket, KEV, EPSS, deps.dev release metadata) over validated HTTPS. When the OSV API fails, scanners and upgrade verification fall back to a local bundle if one exists.
 - `--offline` must mean zero outbound requests.
 - Source code leaves the machine only through `reddog ai-review`, which the user runs explicitly.
