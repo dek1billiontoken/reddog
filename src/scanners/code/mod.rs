@@ -5,6 +5,8 @@ pub mod deps;
 pub mod external;
 pub mod git_history;
 pub mod iac;
+mod iac_terraform;
+mod iac_workflow;
 pub mod image;
 pub mod inventory;
 pub mod license;
