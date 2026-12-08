@@ -98,6 +98,18 @@ curl -fsSL https://raw.githubusercontent.com/dek1billiontoken/reddog/main/instal
 ```
 
 ```bash
+# Homebrew (macOS / Linux)
+brew tap dek1billiontoken/reddog https://github.com/dek1billiontoken/reddog
+brew install reddog
+```
+
+```powershell
+# Scoop (Windows)
+scoop bucket add reddog https://github.com/dek1billiontoken/reddog
+scoop install reddog
+```
+
+```bash
 # Container (linux/amd64, linux/arm64): built-in scanners, no Rust needed
 docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" ghcr.io/dek1billiontoken/reddog scan -m code -p /src --no-external -o /src/reddog-reports
 ```

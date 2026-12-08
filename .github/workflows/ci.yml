@@ -167,3 +167,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./uninstall.ps1 -Dir $d
           if (Test-Path "$d\reddog.exe") { throw 'uninstall left reddog.exe' }
+      - name: Homebrew formula
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew tap-new --no-git reddog/local
+          cp Formula/reddog.rb "$(brew --repository reddog/local)/Formula/"
+          brew install reddog/local/reddog
+          reddog --version | grep -F "$(sed -n 's/^  version "\(.*\)"/\1/p' Formula/reddog.rb)"
+          brew test reddog/local/reddog
+          brew uninstall reddog
+      - name: Scoop manifest
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-RestMethod -Uri https://get.scoop.sh -OutFile "$env:RUNNER_TEMP\scoop.ps1"
+          & "$env:RUNNER_TEMP\scoop.ps1" -RunAsAdmin
+          $env:PATH = "$env:USERPROFILE\scoop\shims;$env:PATH"
+          scoop install .\bucket\reddog.json
+          $want = (Get-Content bucket\reddog.json | ConvertFrom-Json).version
+          $got = reddog --version | Out-String
+          if ($got -notmatch [regex]::Escape($want)) { throw "expected $want, got $got" }
+          scoop uninstall reddog
