@@ -135,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dek1billiontoken/reddog@v0.3.0   # or a commit SHA
+      - uses: dek1billiontoken/reddog@v0.4.0   # or a commit SHA
         with:
           fail-on: high          # critical | high | medium | low | info | none
           # path: .   mode: code   config: reddog.toml   external: "false"   args: --fail-on-kev
