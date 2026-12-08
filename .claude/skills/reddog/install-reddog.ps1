@@ -18,7 +18,11 @@ try {
   $ok = $true
   try {
     Invoke-WebRequest "$base/reddog-$target.zip" -OutFile $zip -UseBasicParsing
-    $want = ((Invoke-WebRequest "$base/reddog-$target.zip.sha256" -UseBasicParsing).Content -split '\s+')[0]
+    # GitHub serves .sha256 as application/octet-stream, so .Content would be
+    # a byte array: save it and read it as text instead.
+    $sumFile = Join-Path $tmp 'reddog.zip.sha256'
+    Invoke-WebRequest "$base/reddog-$target.zip.sha256" -OutFile $sumFile -UseBasicParsing
+    $want = ((Get-Content -Raw $sumFile).Trim() -split '\s+')[0]
   } catch { $ok = $false }
   if ($ok) {
     $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()

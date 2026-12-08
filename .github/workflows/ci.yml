@@ -48,3 +48,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: cargo build --release
       - run: ./target/release/reddog scan -m code -p . --config .github/reddog-self-scan.toml --docker always --fail-on high -o out --json
+
+  # The agent skill's installers against the latest published release, so a
+  # change to them is tested before it ships (release.yml runs them only when
+  # it publishes).
+  install-scripts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install-reddog.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          REDDOG_BIN_DIR: ${{ runner.temp }}/bin
+        run: |
+          # Must come from the release, not the cargo fallback.
+          sh .claude/skills/reddog/install-reddog.sh | tee "$RUNNER_TEMP/install.log"
+          grep -q "installed release binary" "$RUNNER_TEMP/install.log"
+          "$REDDOG_BIN_DIR/reddog" --version
+      - name: install-reddog.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          REDDOG_BIN_DIR: ${{ runner.temp }}\bin
+        run: |
+          # Must come from the release, not the cargo fallback.
+          $out = ./.claude/skills/reddog/install-reddog.ps1 | Out-String
+          $out
+          if ($out -notmatch 'installed release binary') { throw 'not installed from the release' }
+          & "$env:REDDOG_BIN_DIR\reddog.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
