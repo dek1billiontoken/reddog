@@ -10,6 +10,7 @@ mod reachability;
 mod report;
 mod runner;
 mod scanners;
+mod trend;
 mod triage;
 mod vex;
 mod web;
@@ -78,6 +79,14 @@ enum Command {
         /// Write to this file instead of stdout.
         #[arg(short, long)]
         output: Option<PathBuf>,
+    },
+    /// Trend across saved reports: new / fixed per scan, MTTR, open age.
+    Trend {
+        /// Report files, or directories holding `<scan-id>/reddog-report.json`.
+        #[arg(required = true)]
+        reports: Vec<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Compare two JSON reports: new and fixed findings.
     Diff {
@@ -448,6 +457,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             match output {
                 Some(o) => std::fs::write(&o, doc + "\n")?,
                 None => println!("{doc}"),
+            }
+            Ok(ExitCode::Ok)
+        }
+        Command::Trend { reports, json } => {
+            let t = trend::compute(trend::load_all(&reports)?);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&t)?);
+            } else {
+                print!("{}", trend::render(&t));
             }
             Ok(ExitCode::Ok)
         }
