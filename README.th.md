@@ -70,16 +70,16 @@ reddog scan                                              # ไม่ใส่ --
 ## ติดตั้ง
 
 ```bash
-# Linux / macOS
-./install.sh                       # build release ลง ~/.cargo/bin (หรือ ~/.local/bin)
-./install.sh --offline             # build โดยไม่ใช้เน็ต
-./install.sh --prebuilt ./reddog   # เครื่องที่ไม่มี Rust/Cargo
+# Linux / macOS: ดึง release ล่าสุด ตรวจ SHA-256 แล้วติดตั้งลง ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.sh | sh
+# ตัวเลือก: --version v0.1.1  --dir DIR  --from-source [--offline]  --prebuilt ./reddog  --uninstall [--purge]
+curl -fsSL https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.sh | sh -s -- --version v0.1.1
 ```
 
 ```powershell
-# Windows
-.\install.ps1
-.\install.ps1 -Prebuilt .\reddog.exe -AddToPath
+# Windows: ติดตั้งลง %LOCALAPPDATA%\Programs\reddog\bin และเพิ่มใน PATH ของผู้ใช้
+irm https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.ps1 | iex
+# จาก checkout: .\install.ps1 -Version v0.1.1 | -FromSource [-Offline] | -Prebuilt .\reddog.exe | -Uninstall [-Purge]
 ```
 
 ไบนารีสำเร็จรูปสำหรับ Linux, macOS และ Windows อยู่ที่หน้า [Releases](https://github.com/dek1billiontoken/reddog/releases)
