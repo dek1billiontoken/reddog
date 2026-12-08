@@ -1,0 +1,123 @@
+name: reddog scan
+description: Vulnerability assessment of source code (secrets, SAST, dependencies, IaC, licenses, SBOM) with SARIF for GitHub code scanning.
+author: dek1billiontoken
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  version:
+    description: reddog release tag, e.g. v0.2.0, or "latest".
+    default: latest
+  mode:
+    description: Scan mode passed to `reddog scan -m` (code, host, network, all).
+    default: code
+  path:
+    description: Directory to scan.
+    default: .
+  fail-on:
+    description: Fail the step at or above this severity (critical, high, medium, low, info), or none to never fail on findings.
+    default: high
+  config:
+    description: Path to a reddog.toml. Empty uses ./reddog.toml when present.
+    default: ""
+  external:
+    description: Run third-party engines (Semgrep, Trivy, Gitleaks) via native binary or Docker. "false" restricts to built-in scanners.
+    default: "true"
+  args:
+    description: Extra arguments appended to `reddog scan` (space separated).
+    default: ""
+  upload-sarif:
+    description: "Upload the SARIF report to GitHub code scanning (needs `security-events: write`)."
+    default: "true"
+  output:
+    description: Directory for the reports.
+    default: reddog-reports
+
+outputs:
+  report:
+    description: Path to reddog-report.json.
+    value: ${{ steps.scan.outputs.report }}
+  sarif:
+    description: Path to reddog-report.sarif.
+    value: ${{ steps.scan.outputs.sarif }}
+  gate-failed:
+    description: "true when findings reached fail-on."
+    value: ${{ steps.scan.outputs.gate_failed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install reddog
+      shell: bash
+      env:
+        REDDOG_VERSION: ${{ inputs.version }}
+        REDDOG_INSTALL_DIR: ${{ runner.temp }}/reddog-bin
+      run: |
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          echo "::error::the reddog action runs on Linux and macOS runners"; exit 1
+        fi
+        v="$REDDOG_VERSION"; [ "$v" = latest ] && v=""
+        sh "$GITHUB_ACTION_PATH/install.sh" ${v:+--version "$v"} --dir "$REDDOG_INSTALL_DIR"
+        echo "$REDDOG_INSTALL_DIR" >> "$GITHUB_PATH"
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        IN_MODE: ${{ inputs.mode }}
+        IN_PATH: ${{ inputs.path }}
+        IN_FAIL_ON: ${{ inputs.fail-on }}
+        IN_CONFIG: ${{ inputs.config }}
+        IN_EXTERNAL: ${{ inputs.external }}
+        IN_ARGS: ${{ inputs.args }}
+        IN_OUTPUT: ${{ inputs.output }}
+      run: |
+        set -u
+        set -- scan -m "$IN_MODE" -o "$IN_OUTPUT" --json
+        [ "$IN_FAIL_ON" != none ] && [ -n "$IN_FAIL_ON" ] && set -- "$@" --fail-on "$IN_FAIL_ON"
+        case "$IN_MODE" in code|all) set -- "$@" -p "$IN_PATH" ;; esac
+        [ -n "$IN_CONFIG" ] && set -- "$@" --config "$IN_CONFIG"
+        [ "$IN_EXTERNAL" = "false" ] && set -- "$@" --no-external
+        # Word-split extra args on purpose; each word is validated by reddog.
+        # shellcheck disable=SC2086
+        [ -n "$IN_ARGS" ] && set -- "$@" $IN_ARGS
+        status=0
+        reddog "$@" > "$RUNNER_TEMP/reddog.json" || status=$?
+        report=$(jq -r '.reports[] | select(endswith(".json"))' "$RUNNER_TEMP/reddog.json" | grep 'reddog-report.json$' | head -1 || true)
+        sarif=$(jq -r '.reports[] | select(endswith(".sarif"))' "$RUNNER_TEMP/reddog.json" | head -1 || true)
+        failed=$(jq -r '.gate.failed // false' "$RUNNER_TEMP/reddog.json" 2>/dev/null || echo false)
+        {
+          echo "report=$report"
+          echo "sarif=$sarif"
+          echo "gate_failed=$failed"
+          echo "status=$status"
+        } >> "$GITHUB_OUTPUT"
+        if [ -n "$report" ]; then
+          {
+            echo "### reddog"
+            jq -r '"Findings: \(.findings | length)  ·  gate: \(if .gate.failed then "failed" else "passed" end)"' "$report"
+            echo
+            echo "| severity | count |"
+            echo "|---|---|"
+            jq -r '.findings | group_by(.severity) | .[] | "| \(.[0].severity) | \(length) |"' "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+        # Exit codes other than the gate (1) are errors: fail now.
+        if [ "$status" -ne 0 ] && [ "$failed" != "true" ]; then exit "$status"; fi
+
+    - name: Upload SARIF
+      if: always() && inputs.upload-sarif == 'true' && steps.scan.outputs.sarif != ''
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif }}
+        category: reddog
+
+    - name: Gate
+      if: steps.scan.outputs.gate_failed == 'true'
+      shell: bash
+      env:
+        IN_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        echo "::error::reddog: findings at or above $IN_FAIL_ON"
+        exit 1
