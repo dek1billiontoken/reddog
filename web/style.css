@@ -99,7 +99,9 @@ input, select { max-width: 100%; min-height: 43px; padding: .55rem .65rem; color
 .dot.high { background: var(--high); }
 .dot.medium { background: var(--medium); }
 .dot.low { background: var(--low); }
-.console { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .5rem 1rem; }
+.console { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; }
+.console-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; }
+.console-head code { overflow-wrap: anywhere; }
 .console p, .console ul { grid-column: 1 / -1; margin-block: 0; }
 .console p:empty, .console ul:empty { display: none; }
 
@@ -157,3 +159,21 @@ td ul { margin: 0; padding-inline-start: 1.1rem; }
   .import, .portfolio-columns { grid-template-columns: 1fr; }
   .legend { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* scan console form */
+.scan-form { display: grid; gap: 1rem; }
+.scan-form fieldset { border: 1px solid var(--line, #ddd); border-radius: 8px; padding: .75rem 1rem; display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; }
+.scan-form legend { font-weight: 600; padding: 0 .25rem; }
+.scan-form label { display: inline-flex; align-items: center; gap: .35rem; }
+.scan-form input[type="text"], .scan-form input[type="number"], .scan-form select { padding: .25rem .4rem; }
+.scanner-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: .35rem .75rem; width: 100%; }
+.command-box { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.command-box code { flex: 1 1 20rem; padding: .4rem .6rem; background: rgba(127,127,127,.12); border-radius: 6px; overflow-wrap: anywhere; }
+button.small { padding: .15rem .55rem; font-size: .85em; }
+table.saved { width: 100%; border-collapse: collapse; margin: .5rem 0; }
+table.saved th, table.saved td { text-align: left; padding: .3rem .5rem; border-bottom: 1px solid var(--line, #ddd); }
+.tool-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin: .5rem 0; }
+#tool-output [data-error="true"], #scan-status[data-error="true"] { color: #c0392b; }
+.tool-row label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.tool-row select { max-width: 22rem; }
+.scan-form label { font-weight: 500; }

@@ -543,7 +543,230 @@ get("clear-portfolio").addEventListener("click", () => {
   get("file").focus();
 });
 
-async function scan() {
+// ---- Scan console: the CLI's options as a form --------------------------
+let session = null;
+const SCANNER_MODES = { code: ["code"], host: ["host"], network: ["network"], all: ["code", "host", "network"] };
+
+function scanOptions() {
+  const mode = document.querySelector('input[name="mode"]:checked').value;
+  const opts = {
+    mode,
+    online: get("online").checked,
+    external: get("external").checked,
+    include_ignored: get("include-ignored").checked,
+    fail_on_kev: get("fail-on-kev").checked,
+    only: [...document.querySelectorAll("#scanners input:checked")].map((c) => c.value),
+  };
+  if (get("fail-on").value) opts.fail_on = get("fail-on").value;
+  const depth = Number.parseInt(get("git-depth").value, 10);
+  if (Number.isFinite(depth) && depth !== 1000) opts.git_depth = depth;
+  if (get("sbom-format").value !== "cyclonedx") opts.sbom_format = get("sbom-format").value;
+  if (get("baseline").value) opts.baseline = get("baseline").value;
+  if (mode === "host" || mode === "all") {
+    opts.targets = [...document.querySelectorAll("#targets input:checked")].map((c) => c.value);
+    const ports = get("ports").value.trim();
+    if (ports && ports !== "top") opts.ports = ports;
+  }
+  return opts;
+}
+
+function renderScanners() {
+  const mode = document.querySelector('input[name="mode"]:checked').value;
+  const domains = SCANNER_MODES[mode];
+  const box = get("scanners");
+  const keep = new Set([...box.querySelectorAll("input:checked")].map((c) => c.value));
+  box.replaceChildren();
+  for (const s of session.scanners.filter((x) => domains.includes(x.domain))) {
+    const label = element("label", "");
+    label.title = s.description;
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = s.name;
+    input.checked = keep.has(s.name);
+    label.append(input, ` ${s.name}${s.third_party ? " ⧉" : ""}`);
+    box.append(label);
+  }
+  get("targets-box").hidden = !(mode === "host" || mode === "all");
+}
+
+let commandTimer = 0;
+function updateCommand() {
+  clearTimeout(commandTimer);
+  commandTimer = setTimeout(async () => {
+    try {
+      const response = await fetch("/api/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(scanOptions()),
+      });
+      const result = await response.json();
+      get("command").textContent = result.command || "";
+      get("scan-status").dataset.error = result.error ? "true" : "false";
+      get("scan-status").textContent = result.error || "";
+      get("scan").disabled = Boolean(result.error);
+    } catch {
+      /* preview only */
+    }
+  }, 150);
+}
+
+function renderSaved(reports) {
+  const body = get("saved-reports");
+  body.replaceChildren();
+  for (const sel of [get("baseline"), get("diff-base"), get("diff-head")]) {
+    const first = sel.id === "baseline" ? sel.options[0] : null;
+    sel.replaceChildren(...(first ? [first] : []));
+  }
+  reports.forEach((r, i) => {
+    const row = document.createElement("tr");
+    const gate = r.gate_failed ? "ล้ม" : "ผ่าน";
+    for (const text of [r.id, r.mode, String(r.active), gate]) row.append(element("td", text));
+    const actions = document.createElement("td");
+    const open = element("button", "เปิด");
+    open.type = "button";
+    open.className = "secondary small";
+    open.addEventListener("click", () => openSaved(r.id));
+    const vex = element("button", "VEX");
+    vex.type = "button";
+    vex.className = "secondary small";
+    vex.addEventListener("click", () => downloadVex(r.id));
+    actions.append(open, " ", vex);
+    row.append(actions);
+    body.append(row);
+    for (const sel of [get("baseline"), get("diff-base"), get("diff-head")]) {
+      const o = document.createElement("option");
+      o.value = r.id;
+      o.textContent = `${r.id} (${r.mode}, ${r.active})`;
+      sel.append(o);
+    }
+  });
+  if (reports.length > 1) get("diff-base").selectedIndex = 1;
+  get("tools").hidden = reports.length === 0;
+}
+
+async function api(path) {
+  const response = await fetch(path);
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "ไม่สำเร็จ");
+  return result;
+}
+
+async function openSaved(id) {
+  try {
+    const report = await api(`/api/report?id=${encodeURIComponent(id)}`);
+    const entry = rememberReport(report, session.path, id);
+    removeExample();
+    renderPortfolio();
+    loadReport(entry.report);
+    get("report-heading").textContent = `รายละเอียดรายงาน · ${id}`;
+  } catch (error) {
+    toolMessage(error.message, true);
+  }
+}
+
+async function downloadVex(id) {
+  try {
+    const doc = await api(`/api/vex?id=${encodeURIComponent(id)}`);
+    const blob = new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${id}.openvex.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } catch (error) {
+    toolMessage(error.message, true);
+  }
+}
+
+function toolMessage(text, isError) {
+  const p = element("p", text);
+  p.dataset.error = isError ? "true" : "false";
+  get("tool-output").replaceChildren(p);
+}
+
+function listBlock(title, items) {
+  const wrap = element("div", "");
+  wrap.append(element("h3", `${title} (${items.length})`));
+  const ul = document.createElement("ul");
+  for (const f of items.slice(0, 50)) ul.append(element("li", `[${f.severity}] ${f.title} — ${f.location}`));
+  wrap.append(ul);
+  return wrap;
+}
+
+async function runDiff() {
+  try {
+    const d = await api(`/api/diff?base=${encodeURIComponent(get("diff-base").value)}&head=${encodeURIComponent(get("diff-head").value)}`);
+    get("tool-output").replaceChildren(listBlock("ใหม่", d.new || []), listBlock("แก้แล้ว", d.fixed || []));
+  } catch (error) {
+    toolMessage(error.message, true);
+  }
+}
+
+async function runTrend() {
+  try {
+    const t = await api("/api/trend");
+    const table = document.createElement("table");
+    table.className = "saved";
+    const head = document.createElement("tr");
+    for (const h of ["scan", "เปิดอยู่", "critical", "high", "ใหม่", "แก้แล้ว"]) head.append(element("th", h));
+    table.append(head);
+    for (const p of t.scans) {
+      const row = document.createElement("tr");
+      for (const v of [p.scan_id, p.active, p.by_severity.critical ?? 0, p.by_severity.high ?? 0, p.new, p.fixed]) row.append(element("td", String(v)));
+      table.append(row);
+    }
+    const mttr = document.createElement("ul");
+    for (const [sev, st] of Object.entries(t.by_severity).reverse()) {
+      if (!st.fixed && !st.open) continue;
+      mttr.append(element("li", `${sev}: แก้แล้ว ${st.fixed} · MTTR ${st.mttr_days ?? "-"} วัน · ยังเปิด ${st.open} · เก่าสุด ${st.oldest_open_days ?? "-"} วัน`));
+    }
+    get("tool-output").replaceChildren(table, mttr);
+  } catch (error) {
+    toolMessage(error.message, true);
+  }
+}
+
+async function initConsole() {
+  if (!get("scan-form")) return;
+  try {
+    session = await api("/api/session");
+  } catch (error) {
+    get("scan-status").dataset.error = "true";
+    get("scan-status").textContent = error.message;
+    return;
+  }
+  for (const label of document.querySelectorAll(".needs-targets")) label.hidden = session.targets.length === 0;
+  for (const t of session.targets) {
+    const label = element("label", "");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = t;
+    label.append(input, ` ${t}`);
+    get("targets").append(label);
+  }
+  renderScanners();
+  renderSaved(session.reports);
+  get("scan-form").addEventListener("change", (e) => {
+    if (e.target.name === "mode") renderScanners();
+    updateCommand();
+  });
+  get("scan-form").addEventListener("input", updateCommand);
+  get("scanners-all").addEventListener("click", () => {
+    for (const c of get("scanners").querySelectorAll("input")) c.checked = true;
+    updateCommand();
+  });
+  get("scanners-none").addEventListener("click", () => {
+    for (const c of get("scanners").querySelectorAll("input")) c.checked = false;
+    updateCommand();
+  });
+  get("copy-command").addEventListener("click", () => navigator.clipboard?.writeText(get("command").textContent));
+  get("diff").addEventListener("click", runDiff);
+  get("trend").addEventListener("click", runTrend);
+  updateCommand();
+}
+
+async function scan(event) {
+  event?.preventDefault();
   const button = get("scan");
   const file = get("file");
   const message = get("scan-status");
@@ -553,12 +776,13 @@ async function scan() {
   ++loadId;
   file.value = "";
   message.dataset.error = "false";
-  message.textContent = "กำลังสแกนซอร์สโค้ด…";
+  message.textContent = "กำลังสแกน…";
   outputs.replaceChildren();
   try {
     const response = await fetch("/api/scan", {
       method: "POST",
-      headers: { "X-Reddog-Console": "1" }
+      headers: { "X-Reddog-Console": "1", "Content-Type": "application/json" },
+      body: JSON.stringify(scanOptions()),
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "สแกนไม่สำเร็จ");
@@ -569,13 +793,15 @@ async function scan() {
     get("report-heading").textContent = `รายละเอียดรายงาน · ${entry.name}`;
     get("message").textContent = "กำลังแสดงผลจากการสแกนล่าสุด";
     get("message").dataset.error = "false";
-    message.textContent = `สแกนเสร็จแล้ว พบ ${result.report.findings.length} รายการ`;
+    const gate = result.report.gate?.failed ? " · gate ล้ม" : "";
+    message.textContent = `สแกนเสร็จแล้ว พบ ${result.report.findings.length} รายการ${gate}`;
     for (const path of result.written) {
       const item = element("li", "");
       item.append(element("code", path));
       outputs.append(item);
     }
     for (const warning of result.warnings) outputs.append(element("li", warning));
+    renderSaved(await api("/api/reports"));
   } catch (error) {
     message.dataset.error = "true";
     message.textContent = error.message;
@@ -585,4 +811,5 @@ async function scan() {
   }
 }
 
-get("scan")?.addEventListener("click", scan);
+get("scan-form")?.addEventListener("submit", scan);
+initConsole();
