@@ -33,6 +33,7 @@ cargo build --release                                   # target/release/reddog(
 - `action.yml` — composite GitHub Action: installs a release with `install.sh`, runs `reddog scan --json`, writes a job summary, uploads SARIF, then fails on `gate.failed`. CI job `action` runs it on `tests/fixtures/ai-review-bench`.
 - `src/vex.rs` — `reddog vex`: OpenVEX v0.2.0 from a report. `not_affected` only from reddog's own `not_imported` reachability or a suppression reason that starts with an OpenVEX justification name; never invent one.
 - `src/trend.rs` — `reddog trend`: series of reports matched by fingerprint (sorted by `finished_at`): new/fixed per scan, MTTR and oldest open age per severity.
+- `src/console.rs` + `src/console_api.rs` — `reddog console`: loopback-only page with the CLI's scan options as a form (`POST /api/scan` JSON → `console_api::build_request`) plus saved-report tools (report, diff, trend, vex). Never widen authorization: the source path is fixed and host targets must be in the startup `--target` list; bodies capped at 16 KiB; scans need the `Origin` and `X-Reddog-Console` headers.
 - `src/report/upgrade.rs` — per-component upgrade plan (`Report.upgrades`) from findings' `fixed_versions`.
 - `src/intel/` — strict HTTPS client (no reqwest), OSV client, deps.dev release metadata (`component-risk`), CVSS v3 calculator, KEV/EPSS enrichment (applied in `engine::execute` after `run_all`).
 - `src/runner.rs` — native-or-Docker execution with timeout; Docker images are pinned in `config::Images`.

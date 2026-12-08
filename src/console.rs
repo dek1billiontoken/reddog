@@ -15,13 +15,13 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::config::Config;
-use crate::engine::{self, ScanRequest};
-use crate::runner::DockerMode;
-use crate::scanners::{Mode, ScannerId};
+use crate::console_api::{self, ScanOptions, Session};
+use crate::engine;
 use crate::web::{self, WebArgs};
 
 const HEADER_LIMIT: usize = 8192;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const BODY_LIMIT: usize = 16 * 1024;
 
 #[derive(Args)]
 pub struct ConsoleArgs {
@@ -40,13 +40,17 @@ pub struct ConsoleArgs {
     /// Policy file (defaults to ./reddog.toml if present).
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Host, IP or CIDR the page may scan in host / all mode (repeatable).
+    /// Without it the console scans source code only.
+    #[arg(short, long = "target")]
+    targets: Vec<String>,
 }
 
 struct Console {
     authority: String,
     origin: String,
     page: String,
-    request: ScanRequest,
+    session: Session,
     config: Config,
     scan_slot: Semaphore,
 }
@@ -71,20 +75,11 @@ pub async fn serve(args: ConsoleArgs) -> Result<()> {
     if !path.is_dir() {
         bail!("source path {} is not a directory", path.display());
     }
-    let mut request = ScanRequest::defaults(Mode::Code);
-    request.paths = vec![path];
-    request.out_dir = args.out_dir;
-    request.offline = true;
-    request.docker = DockerMode::Never;
-    request.quiet = true;
-    request.only = vec![
-        ScannerId::Secrets,
-        ScannerId::Sast,
-        ScannerId::Iac,
-        ScannerId::Deps,
-        ScannerId::License,
-        ScannerId::Sbom,
-    ];
+    let session = Session {
+        path,
+        targets: args.targets,
+        out_dir: args.out_dir,
+    };
     let config = crate::load_config(args.config.as_deref())?;
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, args.port))
         .await
@@ -93,8 +88,8 @@ pub async fn serve(args: ConsoleArgs) -> Result<()> {
     let state = Console {
         origin: format!("http://{authority}"),
         authority,
-        page: web::render(Some(&request.paths[0])),
-        request,
+        page: web::render(Some(&session.path)),
+        session,
         config,
         scan_slot: Semaphore::new(1),
     };
@@ -119,6 +114,7 @@ struct Request<'a> {
     method: &'a str,
     path: &'a str,
     headers: HashMap<String, &'a str>,
+    length: usize,
 }
 
 fn parse_request(head: &str) -> Result<Request<'_>> {
@@ -147,21 +143,29 @@ fn parse_request(head: &str) -> Result<Request<'_>> {
             bail!("duplicate header");
         }
     }
-    if headers.contains_key("transfer-encoding")
-        || headers
-            .get("content-length")
-            .is_some_and(|value| *value != "0")
-    {
+    if headers.contains_key("transfer-encoding") {
         bail!("unexpected request body");
+    }
+    let length = match headers.get("content-length") {
+        None => 0,
+        Some(v) => v.parse::<usize>().context("invalid content-length")?,
+    };
+    if length > 0 && method != "POST" {
+        bail!("unexpected request body");
+    }
+    if length > BODY_LIMIT {
+        bail!("request body too large");
     }
     Ok(Request {
         method,
         path,
         headers,
+        length,
     })
 }
 
-async fn read_head(stream: &mut TcpStream) -> Result<Vec<u8>> {
+/// Request head, plus any body bytes read along with it.
+async fn read_head(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut data = Vec::new();
     let mut buffer = [0; 1024];
     loop {
@@ -171,11 +175,12 @@ async fn read_head(stream: &mut TcpStream) -> Result<Vec<u8>> {
         }
         data.extend_from_slice(&buffer[..size]);
         if let Some(end) = data.windows(4).position(|chunk| chunk == b"\r\n\r\n") {
-            if end > HEADER_LIMIT || end + 4 != data.len() {
-                bail!("unexpected bytes in request");
+            if end > HEADER_LIMIT || data.len() - (end + 4) > BODY_LIMIT {
+                bail!("request too large");
             }
+            let body = data.split_off(end + 4);
             data.truncate(end);
-            return Ok(data);
+            return Ok((data, body));
         }
         if data.len() > HEADER_LIMIT + 3 {
             bail!("request headers too large");
@@ -216,12 +221,26 @@ async fn json_response(
 }
 
 async fn handle(mut stream: TcpStream, page: &str, console: Option<&Console>) -> Result<()> {
-    let bytes = timeout(IO_TIMEOUT, read_head(&mut stream)).await?;
-    let request = bytes
-        .as_ref()
+    let read = timeout(IO_TIMEOUT, read_head(&mut stream)).await?;
+    let (head, mut body) = read.unwrap_or_default();
+    let request = std::str::from_utf8(&head)
         .ok()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .and_then(|head| parse_request(head).ok());
+    let request = match request {
+        Some(r) if body.len() <= r.length => {
+            let mut rest = vec![0; r.length - body.len()];
+            if timeout(IO_TIMEOUT, stream.read_exact(&mut rest))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                body.extend_from_slice(&rest);
+                Some(r)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     let Some(request) = request else {
         return json_response(
             &mut stream,
@@ -252,10 +271,99 @@ async fn handle(mut stream: TcpStream, page: &str, console: Option<&Console>) ->
             return response(&mut stream, "200 OK", kind, bytes).await;
         }
     }
-    match (request.method, request.path, console) {
+    let (route, params) = console_api::query(request.path);
+    let param = |k: &str| {
+        params
+            .iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, v)| *v)
+            .unwrap_or("")
+    };
+    match (request.method, route, console) {
         ("GET", "/api/session", Some(state)) => {
-            let path = state.request.paths[0].display().to_string();
-            json_response(&mut stream, "200 OK", json!({ "path": path })).await
+            let s = &state.session;
+            json_response(
+                &mut stream,
+                "200 OK",
+                json!({
+                    "path": s.path.display().to_string(),
+                    "targets": s.targets,
+                    "out_dir": s.out_dir.display().to_string(),
+                    "scanners": console_api::scanners(),
+                    "reports": console_api::list_reports(&s.out_dir),
+                }),
+            )
+            .await
+        }
+        ("GET", "/api/reports", Some(state)) => {
+            json_response(
+                &mut stream,
+                "200 OK",
+                json!(console_api::list_reports(&state.session.out_dir)),
+            )
+            .await
+        }
+        ("GET", "/api/report", Some(state)) => {
+            tool(
+                &mut stream,
+                console_api::load(&state.session.out_dir, param("id")).map(|r| json!(r)),
+            )
+            .await
+        }
+        ("GET", "/api/vex", Some(state)) => {
+            tool(
+                &mut stream,
+                console_api::load(&state.session.out_dir, param("id"))
+                    .map(|r| crate::vex::build(&r, "reddog console")),
+            )
+            .await
+        }
+        ("GET", "/api/diff", Some(state)) => {
+            let out = &state.session.out_dir;
+            let result = console_api::load(out, param("base")).and_then(|b| {
+                let h = console_api::load(out, param("head"))?;
+                Ok(serde_json::to_value(engine::diff(&b, &h))?)
+            });
+            tool(&mut stream, result).await
+        }
+        ("GET", "/api/trend", Some(state)) => {
+            let out = &state.session.out_dir;
+            let ids: Vec<String> = console_api::list_reports(out)
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(String::from))
+                .collect();
+            let result = ids
+                .iter()
+                .map(|id| console_api::load(out, id))
+                .collect::<Result<Vec<_>>>()
+                .and_then(|reports| Ok(serde_json::to_value(crate::trend::compute(reports))?));
+            tool(&mut stream, result).await
+        }
+        ("POST", "/api/command", Some(state)) => {
+            match serde_json::from_slice::<ScanOptions>(&body) {
+                Ok(opts) => {
+                    let valid = console_api::build_request(&state.session, &opts)
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                    json_response(
+                        &mut stream,
+                        "200 OK",
+                        json!({
+                            "command": console_api::cli_command(&state.session, &opts),
+                            "error": valid,
+                        }),
+                    )
+                    .await
+                }
+                Err(e) => {
+                    json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        json!({"error": e.to_string()}),
+                    )
+                    .await
+                }
+            }
         }
         ("POST", "/api/scan", Some(state)) => {
             if request.headers.get("origin") != Some(&state.origin.as_str())
@@ -268,6 +376,32 @@ async fn handle(mut stream: TcpStream, page: &str, console: Option<&Console>) ->
                 )
                 .await;
             }
+            let opts: ScanOptions = if body.is_empty() {
+                ScanOptions::default()
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return json_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            json!({"error": e.to_string()}),
+                        )
+                        .await;
+                    }
+                }
+            };
+            let scan = match console_api::build_request(&state.session, &opts) {
+                Ok(r) => r,
+                Err(e) => {
+                    return json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        json!({"error": format!("{e:#}")}),
+                    )
+                    .await;
+                }
+            };
             let Ok(_permit) = state.scan_slot.try_acquire() else {
                 return json_response(
                     &mut stream,
@@ -276,10 +410,11 @@ async fn handle(mut stream: TcpStream, page: &str, console: Option<&Console>) ->
                 )
                 .await;
             };
-            match engine::execute(state.request.clone(), &state.config).await {
+            match engine::execute(scan, &state.config).await {
                 Ok(output) => {
                     json_response(&mut stream, "200 OK", json!({
-                        "report": output.report, "written": output.written, "warnings": output.warnings
+                        "report": output.report, "written": output.written, "warnings": output.warnings,
+                        "command": console_api::cli_command(&state.session, &opts),
                     })).await
                 }
                 Err(error) => {
@@ -292,6 +427,20 @@ async fn handle(mut stream: TcpStream, page: &str, console: Option<&Console>) ->
                 &mut stream,
                 "404 Not Found",
                 json!({"error": "Unknown route"}),
+            )
+            .await
+        }
+    }
+}
+
+async fn tool(stream: &mut TcpStream, result: Result<serde_json::Value>) -> Result<()> {
+    match result {
+        Ok(v) => json_response(stream, "200 OK", v).await,
+        Err(e) => {
+            json_response(
+                stream,
+                "400 Bad Request",
+                json!({"error": format!("{e:#}")}),
             )
             .await
         }
