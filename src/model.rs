@@ -249,6 +249,19 @@ pub struct Reachability {
     /// `file:line` of matching references (at most a few).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    /// For `referenced`: whether a name-based call graph links an entry
+    /// point (main, exported API, module code, handler) to a reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_path: Option<CallPath>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallPath {
+    pub reached: bool,
+    /// `file:function` from the entry point to the referencing function,
+    /// then the vulnerable symbol. Empty when not reached.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
 }
 
 /// Real-world exploitation signals for the finding's CVEs.

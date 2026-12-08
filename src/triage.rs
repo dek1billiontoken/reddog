@@ -102,7 +102,23 @@ fn assess(finding: &Finding) -> Triage {
     use crate::model::ReachabilityStatus as R;
     let reach = finding.reachability.as_ref().map(|r| r.status);
     match reach {
-        Some(R::Referenced) => reasons.push("vulnerable function referenced".to_string()),
+        Some(R::Referenced) => match finding
+            .reachability
+            .as_ref()
+            .and_then(|r| r.call_path.as_ref())
+        {
+            Some(c) if c.reached => reasons.push(format!(
+                "vulnerable function reachable from {}",
+                c.path
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("an entry point")
+            )),
+            Some(_) => reasons.push(
+                "vulnerable function referenced, no call path from an entry point".to_string(),
+            ),
+            None => reasons.push("vulnerable function referenced".to_string()),
+        },
         Some(R::NotImported) => reasons.push("direct dependency not imported".to_string()),
         _ => {}
     }
@@ -127,7 +143,14 @@ fn assess(finding: &Finding) -> Triage {
     // A referenced vulnerable function is worth fixing this cycle; an
     // unimported direct dependency drops to track unless the flaw is known
     // to be exploited or critical (source search can miss indirect use).
-    let soon = soon || reach == Some(R::Referenced);
+    // When the call graph found no path from an entry point, the reference
+    // keeps its severity-based priority but does not get this bump.
+    let unreached = finding
+        .reachability
+        .as_ref()
+        .and_then(|r| r.call_path.as_ref())
+        .is_some_and(|c| !c.reached);
+    let soon = soon || (reach == Some(R::Referenced) && !unreached);
     let demote = reach == Some(R::NotImported) && finding.severity < Severity::Critical;
     let now = now && !(ai_false_positive && !kev && !ransomware);
     let demote = demote || ai_false_positive;
@@ -166,6 +189,7 @@ mod tests {
             f.reachability = Some(Reachability {
                 status,
                 evidence: vec![],
+                call_path: None,
             });
             assess(&f)
         };

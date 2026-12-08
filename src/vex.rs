@@ -206,6 +206,7 @@ mod tests {
         c.reachability = Some(Reachability {
             status: ReachabilityStatus::NotImported,
             evidence: vec![],
+            call_path: None,
         });
         let mut d = pkg("openssl", "0.10.0", "crates.io", "CVE-2023-0001");
         d.status = Some(FindingStatus::Suppressed {

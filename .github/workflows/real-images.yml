@@ -15,6 +15,7 @@ on:
       - "src/scanners/code/deps.rs"
       - "src/intel/**"
       - "src/reachability.rs"
+      - "src/callgraph.rs"
       - "src/triage.rs"
       - "scripts/real-images.sh"
       - "tests/fixtures/reachability/**"

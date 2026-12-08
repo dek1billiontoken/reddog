@@ -1,5 +1,6 @@
 mod ai_review;
 mod bench;
+mod callgraph;
 mod config;
 mod console;
 mod console_api;
