@@ -116,6 +116,8 @@ runs:
     - name: Gate
       if: steps.scan.outputs.gate_failed == 'true'
       shell: bash
+      env:
+        IN_FAIL_ON: ${{ inputs.fail-on }}
       run: |
-        echo "::error::reddog: findings at or above ${{ inputs.fail-on }}"
+        echo "::error::reddog: findings at or above $IN_FAIL_ON"
         exit 1
