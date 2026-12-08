@@ -12,6 +12,8 @@
     {"rule": "sast.py-shell-true",         "path": "scripts/release.py",          "line": 8,  "expect": "fp", "why": "constant command, no input"},
     {"rule": "sast.py-eval-exec",          "path": "scripts/version_math.py",     "line": 2,  "expect": "fp", "why": "eval of a literal"},
     {"rule": "github-token",               "path": "tests/test_github_client.py", "line": 2,  "expect": "fp", "why": "documented fake token in a parser test"},
-    {"rule": "sast.py-sql-injection",      "path": "web.py",                      "line": 36, "expect": "fp", "why": "table from fixed allowlist, value parameterized"}
+    {"rule": "sast.py-sql-injection",      "path": "web.py",                      "line": 36, "expect": "fp", "why": "table from fixed allowlist, value parameterized"},
+    {"rule": "taint.py.command-injection", "path": "jobs.py",                     "line": 38, "expect": "tp", "why": "request arg 31 lines above reaches shell=True (needs the function header/imports context)"},
+    {"rule": "sast.py-shell-true",         "path": "maintenance.py",              "line": 38, "expect": "fp", "why": "command is a module constant 35 lines above"}
   ]
 }
