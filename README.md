@@ -122,7 +122,7 @@ From a checkout, `./install.sh` and `./uninstall.sh` take the same options. `RED
 | `secrets` | code | Secrets in the working tree | ✅ |
 | `git-history` | code | Secrets in git history (`git log` with pager / fsmonitor / external diff disabled) | ✅ |
 | `sast` | code | Rule packs (JS/TS, Python, Go, Java, PHP, C#, Rust) + intra-file taint data flow (JS/TS, Python, Java, Go, PHP, C#) | ✅ |
-| `iac` | code | Dockerfile, docker-compose, Kubernetes | ✅ |
+| `iac` | code | Dockerfile, docker-compose, Kubernetes, Terraform (public buckets, open ingress, public endpoints, no encryption, IAM `*`, hard-coded secrets, plain HTTP, old TLS), GitHub Actions workflows (script injection, `pull_request_target` checkout, unpinned actions, `write-all`) | ✅ |
 | `deps` | code | Inventory from lockfiles and sources → OSV | ✅ (online, or a local OSV database) |
 | `license` | code | LICENSE/COPYING, SPDX headers and lockfile licenses against policy; writes `license-obligations.json` and `THIRD-PARTY-NOTICES.md` | ✅ |
 | `sbom` | code | CycloneDX 1.6 / SPDX 2.3 with purls | ✅ |
@@ -193,8 +193,11 @@ reddog findings --report reddog-reports/<id>/reddog-report.json --min-severity h
 reddog findings --report reddog-reports/<id>/reddog-report.json --priority now   # fix this cycle
 reddog diff --base old/reddog-report.json --head new/reddog-report.json         # new / fixed
 REDDOG_WEBHOOK_URL=https://hooks.slack.com/services/… reddog notify --report reddog-reports/<id>/reddog-report.json --base last/reddog-report.json   # new high+ findings to Slack (--format teams|json, --dry-run)
+reddog vex --report reddog-reports/<id>/reddog-report.json --author "Security team" -o app.openvex.json   # OpenVEX
 reddog compare-sbom --reference other-tool.cdx.json --candidate reddog-reports/<id>/sbom-src-app.cdx.json   # package coverage vs another SBOM
 ```
+
+`reddog vex` writes an [OpenVEX](https://openvex.dev) document for package advisories: `affected` with the fix version, `not_affected` (`vulnerable_code_not_in_execute_path`) when reddog showed a direct dependency is never imported, and `not_affected` with your justification when a suppression reason starts with an OpenVEX justification name (`reason = "vulnerable_code_not_present: we never call X"`); other suppressions become `under_investigation`.
 
 Beyond the findings list, `reddog-report.json` contains:
 

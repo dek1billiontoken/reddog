@@ -12,6 +12,7 @@ mod report;
 mod runner;
 mod scanners;
 mod triage;
+mod vex;
 mod web;
 
 use std::io::{BufRead, IsTerminal, Write};
@@ -70,6 +71,17 @@ enum Command {
     AiReview(ai_review::AiReviewArgs),
     /// Post a report summary to Slack, Teams or a webhook (no source code).
     Notify(notify::NotifyArgs),
+    /// Export package findings of a saved report as an OpenVEX document.
+    Vex {
+        #[arg(long)]
+        report: PathBuf,
+        /// VEX author (person or organisation).
+        #[arg(long, default_value = "reddog")]
+        author: String,
+        /// Write to this file instead of stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Compare two JSON reports: new and fixed findings.
     Diff {
         #[arg(long)]
@@ -432,6 +444,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Notify(args) => {
             notify::run(&args).await?;
+        Command::Vex {
+            report: path,
+            author,
+            output,
+        } => {
+            let doc = serde_json::to_string_pretty(&vex::build(&report::load(&path)?, &author))?;
+            match output {
+                Some(o) => std::fs::write(&o, doc + "\n")?,
+                None => println!("{doc}"),
+            }
             Ok(ExitCode::Ok)
         }
         Command::Diff { base, head } => {
