@@ -1,7 +1,8 @@
 //! Built-in Infrastructure-as-Code (IaC) misconfiguration checks.
 //!
-//! Line- and regex-based checks for Dockerfiles, Docker Compose, and Kubernetes
-//! manifests so no third-party scanner binary (such as Trivy) is required.
+//! Line- and regex-based checks for Dockerfiles, Docker Compose, Kubernetes,
+//! Terraform (`iac_terraform`) and GitHub Actions workflows (`iac_workflow`)
+//! so no third-party scanner binary (such as Trivy) is required.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,8 @@ enum IacKind {
     Dockerfile,
     Compose,
     Kubernetes,
+    Terraform,
+    Workflow,
 }
 
 fn is_yaml_name(lower_name: &str) -> bool {
@@ -31,6 +34,12 @@ fn detect_kind(path: &str, text: &str) -> Option<IacKind> {
 
     if name.starts_with("dockerfile") || name.ends_with(".dockerfile") {
         return Some(IacKind::Dockerfile);
+    }
+    if name.ends_with(".tf") {
+        return Some(IacKind::Terraform);
+    }
+    if super::iac_workflow::is_workflow_path(path) {
+        return Some(IacKind::Workflow);
     }
     if is_yaml_name(&name) && (name.starts_with("docker-compose") || name.starts_with("compose")) {
         return Some(IacKind::Compose);
@@ -46,7 +55,10 @@ fn might_be_iac_path(path: &Path) -> bool {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("dockerfile") || lower.ends_with(".dockerfile") || is_yaml_name(&lower)
+    lower.starts_with("dockerfile")
+        || lower.ends_with(".dockerfile")
+        || lower.ends_with(".tf")
+        || is_yaml_name(&lower)
 }
 
 fn is_kubernetes_yaml(text: &str) -> bool {
@@ -57,7 +69,7 @@ fn is_kubernetes_yaml(text: &str) -> bool {
     API_VERSION_RE.is_match(text) && KIND_RE.is_match(text)
 }
 
-fn make_finding(
+pub(super) fn make_finding(
     path: &str,
     line: Option<u32>,
     rule_id: &str,
@@ -103,6 +115,8 @@ pub fn scan_text(path: &str, text: &str) -> Vec<Finding> {
         Some(IacKind::Dockerfile) => scan_dockerfile(path, text),
         Some(IacKind::Compose) => scan_compose(path, text),
         Some(IacKind::Kubernetes) => scan_kubernetes(path, text),
+        Some(IacKind::Terraform) => super::iac_terraform::scan(path, text),
+        Some(IacKind::Workflow) => super::iac_workflow::scan(path, text),
         None => Vec::new(),
     }
 }
