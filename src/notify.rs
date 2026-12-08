@@ -196,16 +196,9 @@ pub async fn run(args: &NotifyArgs) -> Result<()> {
     else {
         bail!("no webhook: pass --webhook or set REDDOG_WEBHOOK_URL (or use --dry-run)");
     };
-    if !url.starts_with("https://") {
-        bail!("webhook must be an https:// URL");
-    }
+    let host = webhook_host(url)?;
     let client = HttpClient::new(Duration::from_secs(30))?;
-    // Errors may echo the URL; report only the host.
-    let host = url
-        .trim_start_matches("https://")
-        .split(['/', '?'])
-        .next()
-        .unwrap_or("");
+    // Never echo the URL; client errors are redacted below.
     client
         .post_json(url, &body)
         .await
@@ -219,14 +212,33 @@ pub async fn run(args: &NotifyArgs) -> Result<()> {
     Ok(())
 }
 
-fn redact(msg: &str, url: &str) -> String {
-    let path = url.trim_start_matches("https://");
-    let path = path.split_once('/').map(|(_, p)| p).unwrap_or("");
-    if path.is_empty() {
-        msg.to_string()
-    } else {
-        msg.replace(path, "[redacted]")
+/// Hostname for diagnostics. Rejects non-HTTPS URLs and URLs with
+/// userinfo without echoing them.
+fn webhook_host(url: &str) -> Result<String> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        bail!("webhook must be an https:// URL");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        bail!("webhook URL must not contain user:password@");
     }
+    let host = authority.split(':').next().unwrap_or("");
+    if host.is_empty() {
+        bail!("webhook URL has no host");
+    }
+    Ok(host.to_string())
+}
+
+/// Remove the URL, and everything after its host, from an error message.
+fn redact(msg: &str, url: &str) -> String {
+    let mut out = msg.replace(url, "[webhook]");
+    let rest = url.trim_start_matches("https://");
+    if let Some((_, tail)) = rest.split_once(['/', '?', '#'])
+        && !tail.is_empty()
+    {
+        out = out.replace(tail, "[redacted]");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -318,12 +330,33 @@ mod tests {
     }
 
     #[test]
+    fn webhook_host_never_includes_credentials() {
+        assert_eq!(
+            webhook_host("https://hooks.slack.com/services/T/B/X").unwrap(),
+            "hooks.slack.com"
+        );
+        assert_eq!(
+            webhook_host("https://example.com:8443/h").unwrap(),
+            "example.com"
+        );
+        let e = webhook_host("https://user:s3cr3t@example.com/hook")
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("s3cr3t"), "{e}");
+        let e = webhook_host("http://example.com/s3cr3t")
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("s3cr3t"));
+    }
+
+    #[test]
     fn redacts_webhook_path() {
         let url = "https://hooks.slack.com/services/T000/B000/XXXX";
         let m = redact(
             "error for https://hooks.slack.com/services/T000/B000/XXXX",
             url,
         );
-        assert!(!m.contains("XXXX") && m.contains("[redacted]"));
+        assert!(!m.contains("XXXX"), "{m}");
+        assert!(!redact("path services/T000/B000/XXXX", url).contains("XXXX"));
     }
 }

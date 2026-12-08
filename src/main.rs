@@ -444,6 +444,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Notify(args) => {
             notify::run(&args).await?;
+            Ok(ExitCode::Ok)
+        }
         Command::Vex {
             report: path,
             author,
