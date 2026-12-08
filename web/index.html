@@ -1,101 +1,70 @@
 <!doctype html>
 <html lang="th">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>reddog · ผลสแกน</title>
-<link rel="icon" href="../assets/reddog.png">
-<style>
-  :root { color-scheme: light; font-family: system-ui, sans-serif; color: #231b18; background: #f6efe1; }
-  * { box-sizing: border-box; }
-  body { margin: 0; }
-  header { background: #211a18; color: #fff5e7; border-bottom: 6px solid #c63a2b; }
-  .bar, main { max-width: 1080px; margin: auto; padding: 1rem clamp(1rem, 4vw, 3rem); }
-  .bar { display: flex; align-items: center; gap: .8rem; }
-  .bar img { width: 62px; height: 62px; object-fit: contain; }
-  .brand { font: 900 2.4rem/1 Georgia, serif; letter-spacing: -.06em; }
-  h1 { margin: 1.1rem 0 .4rem; font-size: clamp(1.8rem, 5vw, 3rem); }
-  h2 { margin-bottom: .5rem; }
-  p { line-height: 1.55; }
-  .muted { color: #5d4e47; }
-  .panel { background: #fffaf0; padding: clamp(1rem, 3vw, 1.5rem); border: 1px solid #bcae9b; border-radius: 12px; margin-block: 1rem; }
-  label { display: grid; gap: .4rem; font-weight: 650; min-width: 0; }
-  input, select { max-width: 100%; padding: .65rem; font: inherit; color: inherit; background: #fffdf8; border: 1px solid #8c7e71; border-radius: 6px; }
-  button, input::file-selector-button { font: inherit; font-weight: 650; background: #952d22; color: white; border: 0; padding: .55rem .85rem; border-radius: 4px; cursor: pointer; }
-  input::file-selector-button { margin-right: .65rem; }
-  button:disabled { background: #5d4e47; cursor: wait; }
-  :focus-visible { outline: 3px solid #982b22; outline-offset: 3px; }
-  .filters { display: grid; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); gap: .8rem; }
-  .counts { display: flex; flex-wrap: wrap; gap: .5rem; padding: 0; list-style: none; }
-  .badge { display: inline-block; white-space: nowrap; font-size: .82rem; font-weight: 750; padding: .2rem .54rem; border-radius: 4px; background: #e8ded1; }
-  .badge.critical { background: #81231d; color: white; }
-  .badge.high { background: #f5d7cb; color: #79251b; }
-  .badge.medium { background: #f7e4ba; color: #614100; }
-  .badge.low { background: #e3e8d6; color: #3c4c25; }
-  .badge.now { background: #81231d; color: white; }
-  .badge.soon { background: #f5d7cb; color: #79251b; }
-  .badge.track { background: #ede0cc; color: #5d4e47; }
-  summary .badge + .badge { margin-inline-start: .4rem; }
-  .check { display: flex; align-items: center; gap: .5rem; font-weight: 650; }
-  input[type="checkbox"] { width: auto; }
-  details { border-top: 1px solid #d8cbbb; padding: .8rem 0; overflow-wrap: anywhere; }
-  summary { cursor: pointer; line-height: 1.65; font-weight: 650; }
-  summary .badge { margin-inline-end: .6rem; }
-  .detail-text { white-space: pre-wrap; }
-  code { overflow-wrap: anywhere; }
-  #report-heading, #metadata, #scan-output, #message { overflow-wrap: anywhere; }
-  [data-error="true"] { color: #81231d; font-weight: 650; }
-  .import { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: .8rem; }
-  .portfolio-head { display: flex; align-items: baseline; justify-content: space-between; gap: .8rem; flex-wrap: wrap; }
-  .portfolio-head h2 { margin-top: 0; }
-  .secondary { background: #ede0cc; color: #59251b; }
-  .portfolio-metrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 1px; margin: 1rem 0; padding: 0; background: #f8edda; border: 1px solid #ccbcaa; border-radius: 8px; overflow: hidden; }
-  .portfolio-metrics li { list-style: none; background: #f8edda; padding: .8rem; box-shadow: 0 0 0 1px #ccbcaa; }
-  .portfolio-metrics strong { display: block; color: #752419; font-size: 1.65rem; }
-  .portfolio-columns { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1.5rem; }
-  .portfolio-columns h3 { margin-top: .25rem; }
-  .portfolio-list { list-style: none; margin: 0; padding: 0; }
-  .portfolio-list li { padding: .65rem 0; border-top: 1px solid #d8cbbb; overflow-wrap: anywhere; }
-  .portfolio-list p { margin: .25rem 0; }
-  .text-button { background: transparent; color: #862920; text-align: left; padding: .15rem 0; text-decoration: underline; }
-  .risk-bars { display: grid; gap: .32rem; list-style: none; padding: 0; margin: .85rem 0 1.1rem; }
-  .risk-bars li { display: grid; grid-template-columns: 68px minmax(80px, 1fr) 45px; align-items: center; gap: .6rem; }
-  .risk-bars progress { width: 100%; accent-color: #952d22; }
-  .policy-list { margin: .8rem 0 0; }
-  .table-wrap { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: .92rem; }
-  th, td { text-align: left; padding: .45rem .5rem; border-top: 1px solid #d8cbbb; vertical-align: top; overflow-wrap: anywhere; }
-  th { font-weight: 700; color: #5d4e47; }
-  .nowrap { white-space: nowrap; }
-  td ul { margin: 0; padding-inline-start: 1.1rem; }
-  .badge.forbidden { background: #81231d; color: white; }
-  .badge.restricted { background: #f5d7cb; color: #79251b; }
-  .badge.reciprocal { background: #f7e4ba; color: #614100; }
-  .badge.unknown { background: #ede0cc; color: #5d4e47; }
-  @media (max-width: 620px) {
-    .filters, .import, .portfolio-columns { grid-template-columns: 1fr; }
-  }
-</style>
-<header><div class="bar"><img src="../assets/reddog.png" alt=""><span class="brand">reddog</span></div></header>
-<main>
-  <h1>ภาพรวมความเสี่ยง</h1>
-  <p class="muted">เปิดรายงาน reddog หลายไฟล์เพื่อดูว่าควรตรวจรายการไหนก่อน ไฟล์จะถูกอ่านในเบราว์เซอร์ของคุณ</p>
-  <section id="console" class="panel" hidden aria-labelledby="scan-heading">
-    <h2 id="scan-heading">สแกนซอร์สโค้ด</h2>
-    <p><code id="source-path"></code></p>
-    <button id="scan" type="button">เริ่มสแกน</button>
-    <p id="scan-status" role="status"></p>
-    <ul id="scan-output"></ul>
-  </section>
-  <section class="panel" aria-label="เปิดรายงาน">
-    <div class="import">
-      <label>ไฟล์รายงาน <input id="file" type="file" accept=".json,application/json" multiple></label>
-      <label>ชื่อโปรเจกต์สำหรับไฟล์ชุดนี้ <input id="project-label" type="text" maxlength="100" placeholder="ไม่บังคับ"></label>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>reddog · ภาพรวมความเสี่ยง</title>
+  <link rel="icon" href="../assets/reddog.png">
+  <link rel="stylesheet" href="style.css">
+  <script src="report.js" defer></script>
+</head>
+<body id="top">
+<header class="site-header">
+  <div class="shell header-inner">
+    <a class="brand" href="#top" aria-label="reddog หน้าหลัก">
+      <img src="../assets/reddog.png" alt="" width="42" height="40">
+      <span>reddog<span class="brand-dot">.</span></span>
+    </a>
+    <a class="header-link" href="#import">เปิดรายงาน <span class="chevron down" aria-hidden="true"></span></a>
+  </div>
+</header>
+<main class="shell">
+  <section class="hero" aria-labelledby="page-heading">
+    <div class="hero-copy">
+      <h1 id="page-heading">ภาพรวม<span>ความเสี่ยง</span></h1>
+      <p>รวมผลสแกนจากหลายโปรเจกต์ ค้นหาสิ่งที่ตรวจพบ และจัดลำดับรายการที่ควรแก้ก่อน</p>
+      <!-- example action -->
     </div>
-    <p id="message" role="status">เลือกไฟล์ <code>reddog-report.json</code> เพื่อดูผล</p>
+    <div class="hero-art" aria-hidden="true">
+      <div class="hero-orbit"></div>
+      <img src="../assets/reddog.png" alt="" width="300" height="274">
+    </div>
   </section>
+  <!-- scan console -->
+  <div class="workspace">
+    <section id="import" class="panel import-panel" aria-labelledby="import-heading">
+      <div class="panel-head">
+        <span class="file-icon" aria-hidden="true">{ }</span>
+        <div>
+          <h2 id="import-heading">เปิดไฟล์รายงาน</h2>
+          <p class="muted">เลือกไฟล์ <code>reddog-report.json</code> ได้หลายไฟล์ ไฟล์จะถูกอ่านในเบราว์เซอร์ของคุณ</p>
+        </div>
+      </div>
+      <div class="import">
+        <label>ชื่อโปรเจกต์ <span class="optional">ไม่บังคับ</span>
+          <input id="project-label" type="text" maxlength="100" placeholder="เช่น storefront">
+        </label>
+        <div class="file-picker">
+          <input id="file" class="file-input" type="file" accept=".json,application/json" multiple aria-describedby="message">
+          <label for="file" class="file-button">เลือกไฟล์ JSON <span aria-hidden="true">↑</span></label>
+        </div>
+      </div>
+      <p id="message" role="status" class="import-status"></p>
+    </section>
+    <aside class="panel severity-panel" aria-labelledby="severity-heading">
+      <h2 id="severity-heading">ระดับความรุนแรง</h2>
+      <ul class="legend">
+        <li><span class="dot critical"></span> Critical</li>
+        <li><span class="dot high"></span> High</li>
+        <li><span class="dot medium"></span> Medium</li>
+        <li><span class="dot low"></span> Low</li>
+        <li><span class="dot info"></span> Info</li>
+      </ul>
+    </aside>
+  </div>
   <section id="portfolio" class="panel" hidden aria-labelledby="portfolio-heading">
     <div class="portfolio-head">
-      <h2 id="portfolio-heading">ผลสแกนล่าสุดตามขอบเขต</h2>
+      <h2 id="portfolio-heading" tabindex="-1">ผลสแกนล่าสุดตามขอบเขต</h2>
       <button id="clear-portfolio" type="button" class="secondary">ล้างรายงานทั้งหมด</button>
     </div>
     <ul id="portfolio-metrics" class="portfolio-metrics" aria-label="จำนวนรายงานและผลตรวจ"></ul>
@@ -155,7 +124,7 @@
       <h2>รายการที่ตรวจพบ</h2>
       <div class="filters">
         <label>ค้นหา <input id="search" type="search" placeholder="ชื่อ, CVE, กฎ หรือไฟล์"></label>
-        <label>ความรุนแรง <select id="severity"><option value="">ทุกระดับ</option></select></label>
+        <label>ความรุนแรง <select id="severity"><option value="">ทุกระดับ</option><!-- severity options --></select></label>
         <label>สถานะ <select id="status">
           <option value="">ทั้งหมด</option><option value="active">Active</option>
           <option value="baseline">Baseline</option><option value="suppressed">Suppressed</option>
@@ -170,5 +139,6 @@
     </div>
   </section>
 </main>
-<script src="report.js" defer></script>
+<!-- example report -->
+</body>
 </html>

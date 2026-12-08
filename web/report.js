@@ -7,6 +7,7 @@ const filters = ["search", "severity", "status", "priority"].map(get);
 let findings = [];
 let currentReport = null;
 let loadId = 0;
+let exampleEntry = null;
 const quietRisks = ["notice", "unencumbered"];
 const riskOrder = ["forbidden", "restricted", "reciprocal", "unknown", "notice", "unencumbered"];
 const latestReports = new Map();
@@ -293,6 +294,8 @@ function entryButton(text, entry, search = "") {
 function renderPortfolio() {
   const entries = [...latestReports.values()];
   get("portfolio").hidden = entries.length === 0;
+  const example = get("example");
+  if (example) example.hidden = entries.length > 0;
   if (!entries.length) return;
 
   const counts = Object.fromEntries(levels.map((level) => [level, 0]));
@@ -465,13 +468,33 @@ function renderPortfolio() {
   ]));
 }
 
-for (const level of levels) {
-  const option = element("option", level);
-  option.value = level;
-  get("severity").append(option);
+if (get("severity").options.length === 1) {
+  for (const level of levels) {
+    const option = element("option", level);
+    option.value = level;
+    get("severity").append(option);
+  }
 }
 filters.forEach((input) => input.addEventListener("input", renderFindings));
 get("obligations-all").addEventListener("change", renderObligations);
+
+get("example")?.addEventListener("click", () => {
+  const report = JSON.parse(get("example-report").content.textContent);
+  exampleEntry = rememberReport(report, "รายงานตัวอย่าง", "example.json");
+  renderPortfolio();
+  loadReport(report);
+  get("report-heading").textContent = "รายละเอียดรายงาน · รายงานตัวอย่าง";
+  get("message").dataset.error = "false";
+  get("message").textContent = "กำลังแสดงข้อมูลสมมติจากรายงานตัวอย่าง";
+  get("portfolio-heading").focus();
+});
+
+function removeExample() {
+  if (exampleEntry && latestReports.get(exampleEntry.key) === exampleEntry) {
+    latestReports.delete(exampleEntry.key);
+  }
+  exampleEntry = null;
+}
 
 get("file").addEventListener("change", async (event) => {
   const files = [...event.target.files];
@@ -489,6 +512,7 @@ get("file").addEventListener("change", async (event) => {
       const raw = await file.text();
       if (id !== loadId) return;
       last = rememberReport(JSON.parse(raw.replace(/^\uFEFF/, "")), label, file.name);
+      removeExample();
       loaded++;
     } catch (error) {
       errors.push(`${file.name} · ${error instanceof SyntaxError ? "ไฟล์นี้ไม่ใช่ JSON ที่อ่านได้" : error.message}`);
@@ -508,6 +532,7 @@ get("file").addEventListener("change", async (event) => {
 get("clear-portfolio").addEventListener("click", () => {
   ++loadId;
   latestReports.clear();
+  exampleEntry = null;
   findings = [];
   currentReport = null;
   get("report").hidden = true;
@@ -517,22 +542,6 @@ get("clear-portfolio").addEventListener("click", () => {
   renderPortfolio();
   get("file").focus();
 });
-
-async function activateConsole() {
-  if (!["http:", "https:"].includes(window.location.protocol) || window.location.hostname !== "127.0.0.1") return;
-  let session;
-  try {
-    const response = await fetch("/api/session");
-    if (!response.ok) return;
-    session = await response.json();
-  } catch {
-    return;
-  }
-  if (typeof session?.path !== "string") return;
-  get("source-path").textContent = session.path;
-  get("console").hidden = false;
-  get("scan").addEventListener("click", scan);
-}
 
 async function scan() {
   const button = get("scan");
@@ -554,6 +563,7 @@ async function scan() {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "สแกนไม่สำเร็จ");
     const entry = rememberReport(result.report, get("source-path").textContent, "ผลสแกนล่าสุด");
+    removeExample();
     renderPortfolio();
     loadReport(entry.report);
     get("report-heading").textContent = `รายละเอียดรายงาน · ${entry.name}`;
@@ -575,4 +585,4 @@ async function scan() {
   }
 }
 
-activateConsole();
+get("scan")?.addEventListener("click", scan);

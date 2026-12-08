@@ -285,8 +285,8 @@ reddog fix --report reddog-reports/<id>/reddog-report.json --path . --only-verif
 
 ## Web UI
 
-**View existing reports:** open [web/index.html](web/index.html) and pick one or more `reddog-report.json` files. Files are read locally and it works offline.
-Reports are stored in the browser and can be cleared from the page. The latest result per scope and mode is used; for reports with relative paths such as `.`, give a project name on import to keep history together.
+**View existing reports:** run `reddog web` and open `http://127.0.0.1:3000`. The Rust server renders the dashboard and includes a sample report. Pick one or more `reddog-report.json` files to see your own results. The browser reads those files locally and keeps them until you clear the page or reload it.
+For offline viewing without a server, open [web/index.html](web/index.html). The dashboard uses the latest result per scope and mode. For reports with relative paths such as `.`, give a project name on import to keep history together.
 
 - **Overview**: components to upgrade (KEV and severity first) and components with license obligations to review (forbidden / restricted / reciprocal / unknown), across all scopes.
 - **Scope detail**: results, scanner status, the CI gate computed at scan time, and the "Upgrade plan" and "License obligations" tables.

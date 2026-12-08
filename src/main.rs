@@ -11,6 +11,7 @@ mod report;
 mod runner;
 mod scanners;
 mod triage;
+mod web;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -47,6 +48,8 @@ enum Command {
     Bench(bench::BenchArgs),
     /// Serve the local source-code scan console on loopback.
     Console(console::ConsoleArgs),
+    /// Serve the read-only web dashboard for saved JSON reports.
+    Web(web::WebArgs),
     /// Show which scanners can run on this machine (local binary or Docker).
     Doctor {
         #[arg(long)]
@@ -311,6 +314,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Console(args) => {
             console::serve(args).await?;
+            Ok(ExitCode::Ok)
+        }
+        Command::Web(args) => {
+            console::serve_web(args).await?;
             Ok(ExitCode::Ok)
         }
         Command::Doctor { json } => {

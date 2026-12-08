@@ -1,4 +1,4 @@
-//! Loopback-only console for an explicitly approved local source directory.
+//! HTTP server shared by the report viewer and the loopback-only scan console.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -18,12 +18,10 @@ use crate::config::Config;
 use crate::engine::{self, ScanRequest};
 use crate::runner::DockerMode;
 use crate::scanners::{Mode, ScannerId};
+use crate::web::{self, WebArgs};
 
 const HEADER_LIMIT: usize = 8192;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const INDEX: &[u8] = include_bytes!("../web/index.html");
-const SCRIPT: &[u8] = include_bytes!("../web/report.js");
-const LOGO: &[u8] = include_bytes!("../assets/reddog.png");
 
 #[derive(Args)]
 pub struct ConsoleArgs {
@@ -47,9 +45,19 @@ pub struct ConsoleArgs {
 struct Console {
     authority: String,
     origin: String,
+    page: String,
     request: ScanRequest,
     config: Config,
     scan_slot: Semaphore,
+}
+
+pub async fn serve_web(args: WebArgs) -> Result<()> {
+    let listener = TcpListener::bind(args.bind)
+        .await
+        .context("bind read-only report dashboard")?;
+    let page = web::render(None);
+    eprintln!("reddog web: http://{}", listener.local_addr()?);
+    serve_http(listener, &page, None).await
 }
 
 pub async fn serve(args: ConsoleArgs) -> Result<()> {
@@ -85,17 +93,22 @@ pub async fn serve(args: ConsoleArgs) -> Result<()> {
     let state = Console {
         origin: format!("http://{authority}"),
         authority,
+        page: web::render(Some(&request.paths[0])),
         request,
         config,
         scan_slot: Semaphore::new(1),
     };
     eprintln!("reddog console: {}", state.origin);
+    serve_http(listener, &state.page, Some(&state)).await
+}
+
+async fn serve_http(listener: TcpListener, page: &str, console: Option<&Console>) -> Result<()> {
     let mut connections = FuturesUnordered::new();
     loop {
         tokio::select! {
             accepted = listener.accept(), if connections.len() < 16 => {
                 let (stream, _) = accepted?;
-                connections.push(handle(stream, &state));
+                connections.push(handle(stream, page, console));
             }
             _ = connections.next(), if !connections.is_empty() => {}
         }
@@ -175,7 +188,7 @@ async fn response(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8])
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
          Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
-         Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
+         Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; \
          img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n",
         body.len()
     );
@@ -202,7 +215,7 @@ async fn json_response(
     .await
 }
 
-async fn handle(mut stream: TcpStream, state: &Console) -> Result<()> {
+async fn handle(mut stream: TcpStream, page: &str, console: Option<&Console>) -> Result<()> {
     let bytes = timeout(IO_TIMEOUT, read_head(&mut stream)).await?;
     let request = bytes
         .as_ref()
@@ -217,7 +230,7 @@ async fn handle(mut stream: TcpStream, state: &Console) -> Result<()> {
         )
         .await;
     };
-    if request.headers.get("host") != Some(&state.authority.as_str()) {
+    if console.is_some_and(|state| request.headers.get("host") != Some(&state.authority.as_str())) {
         return json_response(
             &mut stream,
             "403 Forbidden",
@@ -225,23 +238,26 @@ async fn handle(mut stream: TcpStream, state: &Console) -> Result<()> {
         )
         .await;
     }
-    match (request.method, request.path) {
-        ("GET", "/") => response(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX).await,
-        ("GET", "/report.js") => {
-            response(
+    if request.method == "GET" {
+        if request.path == "/" {
+            return response(
                 &mut stream,
                 "200 OK",
-                "text/javascript; charset=utf-8",
-                SCRIPT,
+                "text/html; charset=utf-8",
+                page.as_bytes(),
             )
-            .await
+            .await;
         }
-        ("GET", "/assets/reddog.png") => response(&mut stream, "200 OK", "image/png", LOGO).await,
-        ("GET", "/api/session") => {
+        if let Some((kind, bytes)) = web::asset(request.path) {
+            return response(&mut stream, "200 OK", kind, bytes).await;
+        }
+    }
+    match (request.method, request.path, console) {
+        ("GET", "/api/session", Some(state)) => {
             let path = state.request.paths[0].display().to_string();
             json_response(&mut stream, "200 OK", json!({ "path": path })).await
         }
-        ("POST", "/api/scan") => {
+        ("POST", "/api/scan", Some(state)) => {
             if request.headers.get("origin") != Some(&state.origin.as_str())
                 || request.headers.get("x-reddog-console") != Some(&"1")
             {
