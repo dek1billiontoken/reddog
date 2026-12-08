@@ -97,6 +97,11 @@ curl -fsSL https://raw.githubusercontent.com/dek1billiontoken/reddog/main/instal
 curl -fsSL https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.sh | sh -s -- --version v0.1.1
 ```
 
+```bash
+# Container (linux/amd64, linux/arm64): built-in scanners, no Rust needed
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" ghcr.io/dek1billiontoken/reddog scan -m code -p /src --no-external -o /src/reddog-reports
+```
+
 ```powershell
 # Windows: latest release, SHA-256 verified, into %LOCALAPPDATA%\Programs\reddog\bin (added to user PATH)
 irm https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.ps1 | iex
