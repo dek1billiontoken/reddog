@@ -16,7 +16,7 @@ inputs:
     description: Directory to scan.
     default: .
   fail-on:
-    description: Fail the step at or above this severity (critical, high, medium, low, info, none).
+    description: Fail the step at or above this severity (critical, high, medium, low, info), or none to never fail on findings.
     default: high
   config:
     description: Path to a reddog.toml. Empty uses ./reddog.toml when present.
@@ -74,7 +74,8 @@ runs:
         IN_OUTPUT: ${{ inputs.output }}
       run: |
         set -u
-        set -- scan -m "$IN_MODE" -o "$IN_OUTPUT" --fail-on "$IN_FAIL_ON" --json
+        set -- scan -m "$IN_MODE" -o "$IN_OUTPUT" --json
+        [ "$IN_FAIL_ON" != none ] && [ -n "$IN_FAIL_ON" ] && set -- "$@" --fail-on "$IN_FAIL_ON"
         case "$IN_MODE" in code|all) set -- "$@" -p "$IN_PATH" ;; esac
         [ -n "$IN_CONFIG" ] && set -- "$@" --config "$IN_CONFIG"
         [ "$IN_EXTERNAL" = "false" ] && set -- "$@" --no-external
