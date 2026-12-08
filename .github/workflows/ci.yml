@@ -49,6 +49,42 @@ jobs:
       - run: cargo build --release
       - run: ./target/release/reddog scan -m code -p . --config .github/reddog-self-scan.toml --docker always --fail-on high -o out --json
 
+  # The composite action in action.yml, as a user's workflow would call it.
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: action (gate off)
+        id: pass
+        uses: ./
+        with:
+          path: tests/fixtures/ai-review-bench
+          fail-on: none
+          external: "false"
+          upload-sarif: "false"
+      - name: action (gate on)
+        id: gate
+        continue-on-error: true
+        uses: ./
+        with:
+          path: tests/fixtures/ai-review-bench
+          fail-on: low
+          external: "false"
+          upload-sarif: "false"
+          output: gated
+      - name: check outputs
+        env:
+          REPORT: ${{ steps.pass.outputs.report }}
+          SARIF: ${{ steps.pass.outputs.sarif }}
+          PASS_FAILED: ${{ steps.pass.outputs.gate-failed }}
+          GATE_FAILED: ${{ steps.gate.outputs.gate-failed }}
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+        run: |
+          test -s "$REPORT" && test -s "$SARIF"
+          test "$(jq '.findings | length' "$REPORT")" -gt 0
+          test "$PASS_FAILED" = false
+          test "$GATE_FAILED" = true && test "$GATE_OUTCOME" = failure
+
   # The agent skill's installers against the latest published release, so a
   # change to them is tested before it ships (release.yml runs them only when
   # it publishes).

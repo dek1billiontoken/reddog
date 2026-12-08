@@ -105,6 +105,27 @@ irm https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.ps1 |
 
 From a checkout, `./install.sh` and `./uninstall.sh` take the same options. `REDDOG_VERSION` and `REDDOG_INSTALL_DIR` set the defaults.
 
+## GitHub Action
+
+```yaml
+# .github/workflows/reddog.yml
+on: [push, pull_request]
+permissions:
+  contents: read
+  security-events: write   # SARIF upload to code scanning
+jobs:
+  reddog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dek1billiontoken/reddog@v0.3.0   # or a commit SHA
+        with:
+          fail-on: high          # critical | high | medium | low | info | none
+          # path: .   mode: code   config: reddog.toml   external: "false"   args: --fail-on-kev
+```
+
+Findings appear under **Security → Code scanning**, a severity table goes to the job summary, and outputs `report`, `sarif` and `gate-failed` are available to later steps. Linux and macOS runners.
+
 ## What it scans
 
 | mode | coverage |
