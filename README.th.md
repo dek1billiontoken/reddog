@@ -89,6 +89,15 @@ irm https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.ps1 |
 
 ไบนารีสำเร็จรูปสำหรับ Linux, macOS และ Windows อยู่ที่หน้า [Releases](https://github.com/dek1billiontoken/reddog/releases)
 
+## หน้าเว็บสแกน
+
+```bash
+reddog console --path . --authorized                 # สแกนโค้ด
+reddog console --path . --authorized -t 10.0.0.5     # อนุญาตให้สแกนเครื่องนี้จากหน้าเว็บด้วย
+```
+
+เปิด URL ที่พิมพ์ออกมา แล้วกดเลือกโหมด ตัวสแกน และตัวเลือกต่างๆ ได้เหมือน CLI หน้าเว็บแสดงคำสั่ง `reddog scan` ที่เทียบเท่าให้ด้วย รายงานที่บันทึกไว้เปิดดู เทียบ (diff) ดูแนวโน้ม/MTTR และดาวน์โหลด OpenVEX ได้ หน้าเว็บสแกนได้เฉพาะ `--path` และ `--target` ที่ให้ไว้ตอนเปิดเท่านั้น
+
 ## GitHub Action
 
 ```yaml

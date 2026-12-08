@@ -322,8 +322,7 @@ For offline viewing without a server, open [web/index.html](web/index.html). The
 - **Scope detail**: results, scanner status, the CI gate computed at scan time, and the "Upgrade plan" and "License obligations" tables.
   Search by CVE or file name, filter by severity and status, open details and remediation. Reports from older versions still open.
 
-**Scan code from the browser:** run `reddog console --path . --authorized` and open the URL it prints. The page runs offline code scanners on folders under `--path`
-and saves reports to `reddog-reports/`. Stop with Ctrl+C.
+**Scan from the browser:** run `reddog console --path . --authorized [--target 10.0.0.0/24 ...]` and open the loopback URL it prints. The page is a form with the CLI's scan options: mode (code, network, and host / all for the `--target`s you authorized at start), scanners, online intel, third-party engines, `.gitignore`d files, fail-on / KEV gate, git depth, SBOM format and a baseline picked from saved reports. It shows the equivalent `reddog scan` command as you choose. Saved reports in `reddog-reports/` can be opened, compared (diff), followed over time (trend / MTTR) and exported as OpenVEX. The console never scans anything outside the `--path` and `--target`s given on the command line. Stop with Ctrl+C.
 
 ## External data and offline mode
 
