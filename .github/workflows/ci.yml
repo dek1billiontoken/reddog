@@ -82,3 +82,25 @@ jobs:
           if ($out -notmatch 'installed release binary') { throw 'not installed from the release' }
           & "$env:REDDOG_BIN_DIR\reddog.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: install.sh (curl | sh path)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          d="$RUNNER_TEMP/root-bin"
+          sh install.sh --dir "$d" | tee "$RUNNER_TEMP/root.log"
+          grep -q "sha256 verified" "$RUNNER_TEMP/root.log"
+          "$d/reddog" --version
+          sh uninstall.sh --dir "$d"
+          test ! -e "$d/reddog"
+      - name: install.ps1 (irm | iex path)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'root-bin'
+          $out = ./install.ps1 -Dir $d -NoPathUpdate 6>&1 | Out-String
+          $out
+          if ($out -notmatch 'sha256 verified') { throw 'not installed from the release' }
+          & "$d\reddog.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./uninstall.ps1 -Dir $d
+          if (Test-Path "$d\reddog.exe") { throw 'uninstall left reddog.exe' }

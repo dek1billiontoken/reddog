@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Quick uninstaller for reddog on Windows.
+  Remove reddog on Windows.
 
 .EXAMPLES
   .\uninstall.ps1
@@ -14,9 +14,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Installer = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "install.ps1"
 $params = @{ Uninstall = $true }
-if (-not [string]::IsNullOrWhiteSpace($Dir)) { $params.Dir = $Dir }
+if ($Dir) { $params.Dir = $Dir }
 if ($Purge) { $params.Purge = $true }
-& $Installer @params
-exit $LASTEXITCODE
+$local = if ($PSScriptRoot) { Join-Path $PSScriptRoot "install.ps1" } else { "" }
+if ($local -and (Test-Path $local)) {
+    & $local @params
+} else {
+    $script = Invoke-RestMethod "https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.ps1"
+    & ([scriptblock]::Create($script)) @params
+}

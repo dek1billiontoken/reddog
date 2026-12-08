@@ -91,20 +91,19 @@ Reports land in `reddog-reports/<scan-id>/` as **JSON, SARIF 2.1.0 and HTML**. E
 ## Install
 
 ```bash
-# Linux / macOS (POSIX sh)
-./install.sh                       # release build into ~/.cargo/bin (or ~/.local/bin)
-./install.sh --offline             # build without network
-./install.sh --prebuilt ./reddog   # air-gapped machine without Rust/Cargo
-./uninstall.sh                     # remove (--purge also clears caches)
+# Linux / macOS: latest release, SHA-256 verified, into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.sh | sh
+# pin a version / other options: --version v0.1.1  --dir DIR  --from-source [--offline]  --prebuilt ./reddog  --uninstall [--purge]
+curl -fsSL https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.sh | sh -s -- --version v0.1.1
 ```
 
 ```powershell
-# Windows (PowerShell)
-.\install.ps1                                     # release build into %USERPROFILE%\.cargo\bin
-.\install.ps1 -Offline                            # local Cargo cache only
-.\install.ps1 -Prebuilt .\reddog.exe -AddToPath   # air-gapped machine without Rust/Cargo
-.\uninstall.ps1                                   # remove (-Purge also clears caches)
+# Windows: latest release, SHA-256 verified, into %LOCALAPPDATA%\Programs\reddog\bin (added to user PATH)
+irm https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.ps1 | iex
+# from a checkout: .\install.ps1 -Version v0.1.1 | -FromSource [-Offline] | -Prebuilt .\reddog.exe | -Uninstall [-Purge]
 ```
+
+From a checkout, `./install.sh` and `./uninstall.sh` take the same options. `REDDOG_VERSION` and `REDDOG_INSTALL_DIR` set the defaults.
 
 ## What it scans
 
