@@ -192,8 +192,11 @@ reddog scan -m all -p . -t app.corp.local --authorized --ports top
 reddog findings --report reddog-reports/<id>/reddog-report.json --min-severity high
 reddog findings --report reddog-reports/<id>/reddog-report.json --priority now   # fix this cycle
 reddog diff --base old/reddog-report.json --head new/reddog-report.json         # new / fixed
+reddog vex --report reddog-reports/<id>/reddog-report.json --author "Security team" -o app.openvex.json   # OpenVEX
 reddog compare-sbom --reference other-tool.cdx.json --candidate reddog-reports/<id>/sbom-src-app.cdx.json   # package coverage vs another SBOM
 ```
+
+`reddog vex` writes an [OpenVEX](https://openvex.dev) document for package advisories: `affected` with the fix version, `not_affected` (`vulnerable_code_not_in_execute_path`) when reddog showed a direct dependency is never imported, and `not_affected` with your justification when a suppression reason starts with an OpenVEX justification name (`reason = "vulnerable_code_not_present: we never call X"`); other suppressions become `under_investigation`.
 
 Beyond the findings list, `reddog-report.json` contains:
 
