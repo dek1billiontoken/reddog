@@ -122,7 +122,7 @@ From a checkout, `./install.sh` and `./uninstall.sh` take the same options. `RED
 | `secrets` | code | Secrets in the working tree | ✅ |
 | `git-history` | code | Secrets in git history (`git log` with pager / fsmonitor / external diff disabled) | ✅ |
 | `sast` | code | Rule packs (JS/TS, Python, Go, Java, PHP, C#, Rust) + intra-file taint data flow (JS/TS, Python, Java, Go, PHP, C#) | ✅ |
-| `iac` | code | Dockerfile, docker-compose, Kubernetes | ✅ |
+| `iac` | code | Dockerfile, docker-compose, Kubernetes, Terraform (public buckets, open ingress, public endpoints, no encryption, IAM `*`, hard-coded secrets, plain HTTP, old TLS), GitHub Actions workflows (script injection, `pull_request_target` checkout, unpinned actions, `write-all`) | ✅ |
 | `deps` | code | Inventory from lockfiles and sources → OSV | ✅ (online, or a local OSV database) |
 | `license` | code | LICENSE/COPYING, SPDX headers and lockfile licenses against policy; writes `license-obligations.json` and `THIRD-PARTY-NOTICES.md` | ✅ |
 | `sbom` | code | CycloneDX 1.6 / SPDX 2.3 with purls | ✅ |
