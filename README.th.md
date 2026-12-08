@@ -122,7 +122,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dek1billiontoken/reddog@v0.3.0
+      - uses: dek1billiontoken/reddog@v0.4.0
         with:
           fail-on: high
 ```
