@@ -76,6 +76,11 @@ curl -fsSL https://raw.githubusercontent.com/dek1billiontoken/reddog/main/instal
 curl -fsSL https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.sh | sh -s -- --version v0.1.1
 ```
 
+```bash
+# Docker (linux/amd64, linux/arm64)
+docker run --rm -v "$PWD:/src" ghcr.io/dek1billiontoken/reddog scan -m code -p /src --no-external -o /src/reddog-reports
+```
+
 ```powershell
 # Windows: ติดตั้งลง %LOCALAPPDATA%\Programs\reddog\bin และเพิ่มใน PATH ของผู้ใช้
 irm https://raw.githubusercontent.com/dek1billiontoken/reddog/main/install.ps1 | iex

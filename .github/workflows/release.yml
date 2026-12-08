@@ -111,6 +111,56 @@ jobs:
           for i in 1 2 3 4 5; do gh release upload "$TAG" dist/* --clobber && exit 0; sleep $((i * 5)); done
           exit 1
 
+  # Multi-arch image on GHCR from the just-published Linux binaries.
+  docker:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch release binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p dist
+          for pair in amd64:x86_64 arm64:aarch64; do
+            arch=${pair%%:*}; triple=${pair#*:}-unknown-linux-musl
+            gh release download "$TAG" -p "reddog-$triple.tar.gz" -p "reddog-$triple.tar.gz.sha256" -D "$RUNNER_TEMP/$arch"
+            (cd "$RUNNER_TEMP/$arch" && sha256sum -c "reddog-$triple.tar.gz.sha256" && tar xzf "reddog-$triple.tar.gz")
+            install -m 0755 "$(find "$RUNNER_TEMP/$arch" -type f -name reddog | head -1)" "dist/reddog-$arch"
+          done
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: name
+        shell: bash
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.name.outputs.image }}:${{ needs.prepare.outputs.tag }}
+            ${{ steps.name.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.tag }}
+            org.opencontainers.image.licenses=MIT
+      - name: Smoke test
+        shell: bash
+        run: docker run --rm "${{ steps.name.outputs.image }}:${{ needs.prepare.outputs.tag }}" --version
+
   # Install the just-published binaries the way an agent would, on each OS.
   verify-install:
     needs: [prepare, build]

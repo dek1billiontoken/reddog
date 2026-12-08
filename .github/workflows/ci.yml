@@ -49,6 +49,28 @@ jobs:
       - run: cargo build --release
       - run: ./target/release/reddog scan -m code -p . --config .github/reddog-self-scan.toml --docker always --fail-on high -o out --json
 
+  # docker/Dockerfile with the latest release binary (release.yml builds the
+  # real multi-arch image from the binaries it just published).
+  docker-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: build and run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist "$RUNNER_TEMP/rel"
+          gh release download -R "$GITHUB_REPOSITORY" -p 'reddog-x86_64-unknown-linux-musl.tar.gz*' -D "$RUNNER_TEMP/rel"
+          (cd "$RUNNER_TEMP/rel" && sha256sum -c reddog-x86_64-unknown-linux-musl.tar.gz.sha256 && tar xzf reddog-x86_64-unknown-linux-musl.tar.gz)
+          install -m 0755 "$RUNNER_TEMP/rel/reddog" dist/reddog-amd64
+          docker build -f docker/Dockerfile --build-arg TARGETARCH=amd64 -t reddog:ci .
+          docker run --rm reddog:ci --version
+          status=0
+          docker run --rm -v "$PWD/tests/fixtures/ai-review-bench:/src:ro" reddog:ci \
+            scan -m code -p /src --no-external --offline -q -o /tmp/out --fail-on low || status=$?
+          test "$status" -eq 2   # findings present, gate failed as expected
+
   # The agent skill's installers against the latest published release, so a
   # change to them is tested before it ships (release.yml runs them only when
   # it publishes).
