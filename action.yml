@@ -28,7 +28,7 @@ inputs:
     description: Extra arguments appended to `reddog scan` (space separated).
     default: ""
   upload-sarif:
-    description: Upload the SARIF report to GitHub code scanning (needs `security-events: write`).
+    description: "Upload the SARIF report to GitHub code scanning (needs `security-events: write`)."
     default: "true"
   output:
     description: Directory for the reports.
