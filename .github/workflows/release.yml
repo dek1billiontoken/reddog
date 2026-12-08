@@ -16,15 +16,12 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: release
-  cancel-in-progress: false
-
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.v.outputs.tag }}
+      sha: ${{ steps.v.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: v
@@ -33,6 +30,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
             exit 0
@@ -40,9 +38,19 @@ jobs:
           ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
           [ -n "$ver" ] || { echo "no version in Cargo.toml"; exit 1; }
           tag="v$ver"
+          # 5 targets, each an archive plus its .sha256.
+          expected=10
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
-            echo "$tag already exists; nothing to release"
-            echo "tag=" >> "$GITHUB_OUTPUT"
+            have=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets | length' 2>/dev/null || echo 0)
+            if [ "$have" -ge "$expected" ]; then
+              echo "$tag already released with $have assets; nothing to do"
+              echo "tag=" >> "$GITHUB_OUTPUT"
+            else
+              echo "$tag has $have of $expected assets; rebuilding it to fill the gap"
+              # Build the tagged commit, not the newer main.
+              echo "sha=$(git rev-list -n1 "refs/tags/$tag" 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" >> "$GITHUB_OUTPUT"
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "releasing $tag from $GITHUB_SHA"
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -58,11 +66,14 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, ext: tar.gz }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, ext: tar.gz }
           - { os: macos-latest, target: aarch64-apple-darwin, ext: tar.gz }
-          - { os: macos-13, target: x86_64-apple-darwin, ext: tar.gz }
+          # No Intel macOS runners any more: cross-compile on Apple silicon.
+          - { os: macos-latest, target: x86_64-apple-darwin, ext: tar.gz, cross: true }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: zip }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
@@ -86,6 +97,7 @@ jobs:
           if command -v sha256sum >/dev/null; then sha256sum "$f" > "$f.sha256"; else shasum -a 256 "$f" > "$f.sha256"; fi
           cat "$f.sha256"
       - name: Smoke test
+        if: ${{ !matrix.cross }}
         shell: bash
         run: target/${{ matrix.target }}/release/reddog --version
       - name: Attach to release
@@ -95,7 +107,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           # Matrix jobs race to create the release; whoever loses just uploads.
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes || true
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "${{ needs.prepare.outputs.sha }}" --generate-notes || true
           for i in 1 2 3 4 5; do gh release upload "$TAG" dist/* --clobber && exit 0; sleep $((i * 5)); done
           exit 1
 
