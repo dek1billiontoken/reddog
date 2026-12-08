@@ -6,6 +6,7 @@ mod engine;
 mod fix;
 mod intel;
 mod model;
+mod notify;
 mod reachability;
 mod report;
 mod runner;
@@ -67,6 +68,8 @@ enum Command {
     /// Ask Claude whether code findings (SAST, secrets, IaC) are false positives.
     /// Sends masked source snippets to the Claude API; never run by `scan`.
     AiReview(ai_review::AiReviewArgs),
+    /// Post a report summary to Slack, Teams or a webhook (no source code).
+    Notify(notify::NotifyArgs),
     /// Compare two JSON reports: new and fixed findings.
     Diff {
         #[arg(long)]
@@ -425,6 +428,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     eprintln!("no unreviewed sast/secrets/iac findings with a line in the report");
                 }
             }
+            Ok(ExitCode::Ok)
+        }
+        Command::Notify(args) => {
+            notify::run(&args).await?;
             Ok(ExitCode::Ok)
         }
         Command::Diff { base, head } => {
