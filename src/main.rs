@@ -58,6 +58,7 @@ enum Command {
     /// Score the scanners against labelled fixtures.
     Bench(bench::BenchArgs),
     /// Serve the local source-code scan console on loopback.
+    #[command(visible_alias = "ui")]
     Console(console::ConsoleArgs),
     /// Serve the read-only web dashboard for saved JSON reports.
     Web(web::WebArgs),
