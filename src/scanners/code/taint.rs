@@ -396,6 +396,8 @@ struct JavaAliases {
     writer_vars: BTreeSet<String>,
     session_vars: BTreeSet<String>,
     dirctx_vars: BTreeSet<String>,
+    has_js_child_process: bool,
+    js_regex_vars: BTreeSet<String>,
 }
 
 impl JavaAliases {
@@ -530,7 +532,13 @@ fn analyze_statements_core(
     let mut const_strs: BTreeMap<String, String> = BTreeMap::new();
     let mut lists: BTreeMap<String, Vec<Option<Taint>>> = BTreeMap::new();
     let mut maps: BTreeMap<String, BTreeMap<String, Option<Taint>>> = BTreeMap::new();
-    let mut aliases = JavaAliases::default();
+    let mut aliases = JavaAliases {
+        has_js_child_process: lang == Lang::Js
+            && statements
+                .iter()
+                .any(|(_, raw, _)| raw.contains("child_process")),
+        ..Default::default()
+    };
     let mut findings = Vec::new();
     let mut brace_depth = 0isize;
     let mut py_indent = 0usize;
@@ -858,6 +866,18 @@ fn analyze_statements_core(
             }
             if code.contains("DirContext ") || effective_rhs.contains("DirContext") {
                 aliases.dirctx_vars.insert(name.clone());
+            }
+        }
+        if lang == Lang::Js
+            && let Some(ref name) = assigned
+        {
+            let rhs_t = effective_rhs.trim_start();
+            let is_regex_lit =
+                rhs_t.starts_with('/') && !rhs_t.starts_with("//") && rhs_t[1..].contains('/');
+            if is_regex_lit || rhs_t.contains("RegExp(") {
+                aliases.js_regex_vars.insert(name.clone());
+            } else {
+                aliases.js_regex_vars.remove(name);
             }
         }
 
@@ -1735,7 +1755,7 @@ fn regex_receiver(s: &str, name_start: usize) -> bool {
 /// JS command sink check per call: a bare `exec` is skipped only when its own
 /// receiver is a regex; qualified names (`child_process.exec`, `cp.exec`) and
 /// the distinctive `execSync`/`spawn` family always count.
-fn js_command_call(s: &str) -> bool {
+fn js_command_call(s: &str, aliases: &JavaAliases) -> bool {
     FUNC.captures_iter(s).any(|c| {
         let Some(m) = c.get(1) else { return false };
         let name = m.as_str();
@@ -1747,8 +1767,14 @@ fn js_command_call(s: &str) -> bool {
         let tail_is_exec = name.len() >= 4
             && name[name.len() - 4..].eq_ignore_ascii_case("exec")
             && (name.len() == 4 || name.as_bytes()[name.len() - 5] == b'.');
-        if tail_is_exec && regex_receiver(s, m.end() - 4) {
-            return false;
+        if tail_is_exec {
+            let receiver_var = name.rsplit_once('.').map(|(recv, _)| recv);
+            let is_known_regex_var =
+                receiver_var.is_some_and(|recv| aliases.js_regex_vars.contains(recv));
+            if !aliases.has_js_child_process || regex_receiver(s, m.end() - 4) || is_known_regex_var
+            {
+                return false;
+            }
         }
         // execFile/spawn run a program directly unless `shell: true` is set.
         let tail = name.rsplit('.').next().unwrap_or(name);
@@ -1866,7 +1892,7 @@ fn sink_matches_with_aliases(k: &str, s: &str, l: Lang, aliases: &JavaAliases) -
                         })
                     })
             }
-            Lang::Js => js_command_call(s),
+            Lang::Js => js_command_call(s, aliases),
             Lang::Php => function(&["exec", "system", "shell_exec", "passthru"]) || s.contains('`'),
             Lang::Java => {
                 let runtime_exec = (s.contains("Runtime.getRuntime")
@@ -2514,6 +2540,26 @@ mod tests {
             let f = analyze("a.js", &wrap(line));
             assert!(f.is_empty(), "{line}: {f:?}");
         }
+        let reg_var = "const { exec } = require('child_process');
+const CREDENTIALS_REGEXP = /^Basic +(.+)$/;
+app.get('/x', (req, res) => {
+  const h = req.headers.get('Authorization');
+  CREDENTIALS_REGEXP.exec(h);
+});
+";
+        assert!(
+            analyze("a.ts", reg_var).is_empty(),
+            "{:?}",
+            analyze("a.ts", reg_var)
+        );
+        let no_cp = "const RE = /^Basic +(.+)$/;
+export const auth = (req) => RE.exec(req.headers.get('Authorization') || '');
+";
+        assert!(
+            analyze("a.ts", no_cp).is_empty(),
+            "{:?}",
+            analyze("a.ts", no_cp)
+        );
     }
 
     #[test]
