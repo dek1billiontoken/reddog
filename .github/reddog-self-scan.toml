@@ -67,3 +67,7 @@ reason = "Deliberately vulnerable ai-review benchmark fixture (labelled true/fal
 [[suppress]]
 location = "scripts/ai-review-bench.sh"
 reason = "Assembles fake credentials for the ai-review benchmark at run time."
+
+[[suppress]]
+location = "bench/heldout/"
+reason = "Deliberately vulnerable held-out validation fixtures measured by reddog bench."
