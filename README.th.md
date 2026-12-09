@@ -47,7 +47,7 @@ npx skills add dek1billiontoken/reddog --skill reddog
 
 ## จุดเด่น
 
-- **เครื่องมือเดียวครบสองฝั่ง** ฝั่งเครื่อง: พอร์ต, TLS, เว็บ, UDP, SSH audit ฝั่งโค้ด: secrets (รวมประวัติ git), SAST แบบ taint tracking, IaC, CVE ของ dependency, license, SBOM, container image, ไบนารี
+- **เครื่องมือเดียวครบสองฝั่ง** ฝั่งเครื่อง: พอร์ต, TLS, เว็บ, UDP, SSH audit ฝั่งโค้ด: secrets (รวมประวัติ git), SAST แบบ taint tracking, IaC, CVE ของ dependency (รวม Gradle catalog, Dart, Swift, Elixir, Conan), license conflict matrix + copyright notices, SBOM + continuous SBOM rescan, container image, ไบนารี (รวม C/C++ ELF/PE/Mach-O fingerprinting)
 - **scanner ที่เขียนด้วย Rust ใช้ได้ทันที** ส่วน Semgrep, Trivy, Gitleaks, nmap, Nuclei จะรันเสริมเมื่อมีไบนารีหรือ Docker image ปิดได้ด้วย `--no-external`
 - **บอกว่าต้องแก้อะไรก่อนและแก้ยังไง** ทุก CVE มี KEV/EPSS, ลำดับ `now` / `soon` / `track` และรวมรายการซ้ำข้าม scanner แผนอัปเกรดตรวจซ้ำกับ OSV และ `reddog fix` แก้ manifest ให้
 - **offline ได้จริง** `--offline` ไม่ส่ง request ออกนอกเครื่องเลย อ่านข้อมูลจาก Offline Intel Bundle
@@ -59,7 +59,8 @@ npx skills add dek1billiontoken/reddog --skill reddog
 cargo install --path . --locked          # หรือใช้สคริปต์ติดตั้งด้านล่าง
 reddog doctor                            # ดูว่า scanner ไหนพร้อมใช้
 
-reddog scan -m code -p ./my-service --fail-on high       # ซอร์สโค้ด
+reddog scan -m code -p ./my-service --fail-on high --distribution saas  # ซอร์สโค้ด + ตรวจ license conflict
+reddog rescan --sbom app.cdx.json --distribution saas --fail-on high    # รีสแกน SBOM เดิมโดยไม่ต้องมีซอร์สโค้ด
 reddog scan -m host -t 192.168.10.20 --authorized        # เครื่องที่คุณได้รับอนุญาตให้ทดสอบ
 reddog scan -m network --offline                         # ค่าเครือข่ายของเครื่องนี้
 reddog scan                                              # ไม่ใส่ --mode บน terminal จะเปิดเมนู
