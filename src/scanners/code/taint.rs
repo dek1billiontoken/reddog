@@ -1415,14 +1415,59 @@ fn in_string_literal(s: &str, at: usize) -> bool {
     }
     quote.is_some()
 }
+fn mask_non_interpolated_strings(s: &str, l: Lang) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let is_quote = c == b'"' || c == b'\'';
+        if is_quote {
+            let interpolated = match l {
+                Lang::Php => c == b'"',
+                Lang::Py => i > 0 && matches!(b[i - 1], b'f' | b'F'),
+                Lang::Cs => i > 0 && b[i - 1] == b'$',
+                _ => false,
+            };
+            out.push(c);
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    if interpolated {
+                        out.push(b[i]);
+                        out.push(b[i + 1]);
+                    } else {
+                        out.push(b' ');
+                        out.push(b' ');
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b[i] == c {
+                    out.push(c);
+                    i += 1;
+                    break;
+                }
+                out.push(if interpolated { b[i] } else { b' ' });
+                i += 1;
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn contains_identifier(s: &str, name: &str, l: Lang) -> bool {
     if name.is_empty() {
         return false;
     }
-    let bytes = s.as_bytes();
+    let masked = mask_non_interpolated_strings(s, l);
+    let bytes = masked.as_bytes();
     let n = name.as_bytes();
     let mut pos = 0;
-    while let Some(i) = s[pos..].find(name) {
+    while let Some(i) = masked[pos..].find(name) {
         let a = pos + i;
         let b = a + n.len();
         let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
@@ -1433,7 +1478,6 @@ fn contains_identifier(s: &str, name: &str, l: Lang) -> bool {
         }
         pos = b;
     }
-    let _ = l;
     false
 }
 fn apply_sanitizers(s: &str, t: &mut Taint) {
@@ -2852,6 +2896,25 @@ public class SafePingController {
         assert!(
             safe_found.is_empty(),
             "PreparedStatement and unannotated internal parameter must be safe, got {safe_found:?}"
+        );
+    }
+
+    #[test]
+    fn ignores_tainted_variable_names_inside_java_string_literals() {
+        let safe_literal = r#"
+public class Demo extends HttpServlet {
+    protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+        String input = req.getParameter("q");
+        if (input == null) {
+            resp.getWriter().println("This input source is missing.");
+            return;
+        }
+    }
+}
+"#;
+        assert!(
+            !ids("Demo.java", safe_literal).contains(&"taint.java.xss".to_string()),
+            "static string literal containing variable name must not trigger XSS"
         );
     }
 }

@@ -11,8 +11,8 @@
   },
   "scanners": {
     "reddog_native": {
-      "version": "0.6.2",
-      "binary_sha256": "561f3269c1e4dcbab1863ed191b1c31fb640ea8a8b0b870fd9952bb3fe52e6f7",
+      "version": "0.6.3",
+      "binary_sha256": "e397ce79ae710c2a8ea7f9aac7b193b7a3f8c0a16d59368e58564fa059c306c4",
       "mode": "code",
       "only": [
         "sast"

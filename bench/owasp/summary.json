@@ -11,19 +11,19 @@
     "micro": {
       "tp": 1090,
       "fn": 325,
-      "fp": 42,
-      "tn": 1283,
-      "precision": 0.9629,
+      "fp": 30,
+      "tn": 1295,
+      "precision": 0.9732,
       "recall": 0.7703,
-      "fpr": 0.0317,
-      "f1": 0.8559,
-      "owasp_score": 0.7386
+      "fpr": 0.0226,
+      "f1": 0.86,
+      "owasp_score": 0.7477
     },
     "macro_official": {
       "categories_count": 11,
       "tpr": 0.7626,
-      "fpr": 0.0183,
-      "owasp_score": 0.7443
+      "fpr": 0.013,
+      "owasp_score": 0.7495
     },
     "categories": {
       "cmdi": {
@@ -119,21 +119,21 @@
       "xss": {
         "tp": 192,
         "fn": 54,
-        "fp": 42,
-        "tn": 167,
+        "fp": 30,
+        "tn": 179,
         "tpr": 0.7805,
-        "fpr": 0.201,
-        "owasp_score": 0.5795
+        "fpr": 0.1435,
+        "owasp_score": 0.6369
       }
     },
     "rules": [
       {
         "rule_id": "taint.java.xss",
-        "files": 1194,
+        "files": 222,
         "cwe_tp": 192,
-        "cwe_mismatch": 483,
-        "fp": 519,
-        "cwe_precision": 0.1608
+        "cwe_mismatch": 0,
+        "fp": 30,
+        "cwe_precision": 0.8649
       },
       {
         "rule_id": "sast.java-weak-random",
