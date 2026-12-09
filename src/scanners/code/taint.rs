@@ -139,7 +139,7 @@ static SOURCE_PY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"request\.(?:args|form|json|values)|\binput\s*\(|sys\.argv").unwrap()
 });
 static SOURCE_JAVA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:getParameter|getHeader|getQueryString)\s*\(|@RequestParam").unwrap()
+    Regex::new(r"\b(?:getParameter(?:Values|Map|Names)?|getHeaders?|getCookies|getQueryString|getPathInfo)\s*\(|@RequestParam").unwrap()
 });
 static SOURCE_GO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"r\.URL\.Query\s*\(|\b(?:FormValue|PostFormValue)\s*\(").unwrap());

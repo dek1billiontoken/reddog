@@ -68,19 +68,33 @@ cargo run --locked -- bench --manifest bench/corpus.toml
 
 กลับไป [README](../README.md)
 
-## Independent Baseline: OWASP BenchmarkJava v1.2 (2,740 test cases)
+## Independent Benchmark: OWASP BenchmarkJava v1.2 (2,740 test cases)
 
-Measured with `reddog scan --mode code --offline` (Native Rust SAST + Taint engine only, `by_origin.native = 174`) against the official [OWASP BenchmarkJava v1.2](https://github.com/OWASP-Benchmark/BenchmarkJava) `expectedresults-1.2.csv` on 2026-12-09:
+Measured with `reddog scan --mode code --offline` (Native Rust SAST + Taint engine only) against the official [OWASP BenchmarkJava v1.2](https://github.com/OWASP-Benchmark/BenchmarkJava) `expectedresults-1.2.csv` on 2026-12-09.
+
+### Progress: Baseline vs. Upgraded Native Java Rules & Servlet Taint Sources
+
+| Metric | Initial Baseline | After Upgrade | Delta |
+| --- | ---: | ---: | ---: |
+| True Positives (TP) | 125 | **616** | +491 |
+| False Positives (FP) | 49 | 125 | +76 |
+| True Positive Rate (TPR / Recall) | 8.8% | **43.5%** | +34.7% |
+| False Positive Rate (FPR) | 3.7% | 9.4% | +5.7% |
+| Precision | 71.8% | **83.1%** | +11.3% |
+| F1 Score | 0.157 | **0.571** | +0.414 |
+| **OWASP Score (Youden's J = TPR − FPR)** | **5.1%** | **34.1%** | **+29.0%** |
+
+### Breakdown by OWASP Category (After Upgrade)
 
 | Category | CWE | TP | FN | FP | TN | TPR | FPR | Youden (TPR − FPR) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `hash` | 328 | 28 | 101 | 0 | 107 | 21.7% | 0.0% | 21.7% |
-| `xss` | 79 | 37 | 209 | 13 | 196 | 15.0% | 6.2% | 8.8% |
-| `pathtraver` | 22 | 20 | 113 | 14 | 121 | 15.0% | 10.4% | 4.7% |
-| `sqli` | 89 | 36 | 236 | 22 | 210 | 13.2% | 9.5% | 3.8% |
-| `cmdi` | 78 | 4 | 122 | 0 | 125 | 3.2% | 0.0% | 3.2% |
-| `crypto` / `weakrand` / `ldapi` / `xpathi` / `securecookie` / `trustbound` | — | 0 | 509 | 0 | 517 | 0.0% | 0.0% | 0.0% |
-| **Overall** | — | **125** | **1290** | **49** | **1276** | **8.8%** | **3.7%** | **5.1%** |
-
-- **Precision:** `71.8%` (`125 / 174`), **FPR:** `3.7%`, **F1:** `0.157`, **OWASP Score (Youden's J):** `5.1%`.
-- **Takeaway:** False positive rate is already low (`3.7%`), while recall on Java benchmark patterns (`8.8%`) is the primary gap to close via Tree-sitter AST/CFG analysis and additional Java CWE rules (`CWE-327`, `CWE-330`, `CWE-614`, `CWE-90`, `CWE-643`).
+| `securecookie` | 614 | 36 | 0 | 0 | 31 | 100.0% | 0.0% | **100.0%** |
+| `weakrand` | 330 | 218 | 0 | 0 | 275 | 100.0% | 0.0% | **100.0%** |
+| `hash` | 328 | 89 | 40 | 0 | 107 | 69.0% | 0.0% | **69.0%** |
+| `crypto` | 327 | 72 | 58 | 0 | 116 | 55.4% | 0.0% | **55.4%** |
+| `xss` | 79 | 74 | 172 | 42 | 167 | 30.1% | 20.1% | 10.0% |
+| `sqli` | 89 | 78 | 194 | 48 | 184 | 28.7% | 20.7% | 8.0% |
+| `pathtraver` | 22 | 42 | 91 | 35 | 100 | 31.6% | 25.9% | 5.7% |
+| `cmdi` | 78 | 7 | 119 | 0 | 125 | 5.6% | 0.0% | 5.6% |
+| `ldapi` / `xpathi` / `trustbound` | — | 0 | 125 | 0 | 95 | 0.0% | 0.0% | 0.0% |
+| **Overall** | — | **616** | **799** | **125** | **1200** | **43.5%** | **9.4%** | **34.1%** |
