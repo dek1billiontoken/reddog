@@ -72,31 +72,31 @@ cargo run --locked -- bench --manifest bench/corpus.toml
 
 Measured with `reddog scan --mode code --offline` (Native Rust SAST + Taint engine only) against the official [OWASP BenchmarkJava v1.2](https://github.com/OWASP-Benchmark/BenchmarkJava) `expectedresults-1.2.csv` on 2026-12-09.
 
-### Progress: Baseline vs. v0.5.1 (All 11 OWASP Categories Active)
+### Progress: Baseline vs. v0.5.1 vs. v0.6.0 (All 11 OWASP Categories Active)
 
-| Metric | Initial Baseline | v0.5.1 | Delta |
-| --- | ---: | ---: | ---: |
-| True Positives (TP) | 125 | **672** | +547 |
-| False Positives (FP) | 49 | 156 | +107 |
-| True Positive Rate (TPR / Recall) | 8.8% | **47.5%** | +38.7% |
-| False Positive Rate (FPR) | 3.7% | 11.8% | +8.1% |
-| Precision | 71.8% | **81.2%** | +9.4% |
-| F1 Score | 0.157 | **0.599** | +0.442 |
-| **OWASP Score (Youden's J = TPR − FPR)** | **5.1%** | **35.7%** | **+30.6%** |
+| Metric | Initial Baseline | v0.5.1 | v0.6.0 | Delta (vs. v0.5.1) |
+| --- | ---: | ---: | ---: | ---: |
+| True Positives (TP) | 125 | 672 | **1,090** | +418 |
+| False Positives (FP) | 49 | 156 | **42** | -114 |
+| True Positive Rate (TPR / Recall) | 8.8% | 47.5% | **77.0%** | +29.5% |
+| False Positive Rate (FPR) | 3.7% | 11.8% | **3.2%** | -8.6% |
+| Precision | 71.8% | 81.2% | **96.3%** | +15.1% |
+| F1 Score | 0.157 | 0.599 | **0.856** | +0.257 |
+| **OWASP Score (Youden's J = TPR − FPR)** | **5.1%** | **35.7%** | **73.9%** | **+38.2%** |
 
-### Breakdown by OWASP Category (v0.5.1)
+### Breakdown by OWASP Category (v0.6.0)
 
 | Category | CWE | TP | FN | FP | TN | TPR | FPR | Youden (TPR − FPR) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `securecookie` | 614 | 36 | 0 | 0 | 31 | 100.0% | 0.0% | **100.0%** |
 | `weakrand` | 330 | 218 | 0 | 0 | 275 | 100.0% | 0.0% | **100.0%** |
+| `xpathi` | 643 | 14 | 1 | 0 | 20 | 93.3% | 0.0% | **93.3%** |
+| `cmdi` | 78 | 103 | 23 | 0 | 125 | 81.7% | 0.0% | **81.7%** |
+| `sqli` | 89 | 215 | 57 | 0 | 232 | 79.0% | 0.0% | **79.0%** |
+| `pathtraver` | 22 | 104 | 29 | 0 | 135 | 78.2% | 0.0% | **78.2%** |
+| `ldapi` | 90 | 19 | 8 | 0 | 32 | 70.4% | 0.0% | **70.4%** |
 | `hash` | 328 | 89 | 40 | 0 | 107 | 69.0% | 0.0% | **69.0%** |
+| `xss` | 79 | 192 | 54 | 42 | 167 | 78.0% | 20.1% | **58.0%** |
 | `crypto` | 327 | 72 | 58 | 0 | 116 | 55.4% | 0.0% | **55.4%** |
-| `xpathi` | 643 | 11 | 4 | 8 | 12 | 73.3% | 40.0% | **33.3%** |
-| `trustbound` | 501 | 26 | 57 | 6 | 37 | 31.3% | 14.0% | **17.4%** |
-| `ldapi` | 90 | 19 | 8 | 17 | 15 | 70.4% | 53.1% | **17.2%** |
-| `xss` | 79 | 74 | 172 | 42 | 167 | 30.1% | 20.1% | 10.0% |
-| `sqli` | 89 | 78 | 194 | 48 | 184 | 28.7% | 20.7% | 8.0% |
-| `pathtraver` | 22 | 42 | 91 | 35 | 100 | 31.6% | 25.9% | 5.7% |
-| `cmdi` | 78 | 7 | 119 | 0 | 125 | 5.6% | 0.0% | 5.6% |
-| **Overall** | — | **672** | **743** | **156** | **1169** | **47.5%** | **11.8%** | **35.7%** |
+| `trustbound` | 501 | 28 | 55 | 0 | 43 | 33.7% | 0.0% | **33.7%** |
+| **Overall** | — | **1,090** | **325** | **42** | **1,283** | **77.0%** | **3.2%** | **73.9%** |
