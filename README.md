@@ -165,7 +165,7 @@ Findings appear under **Security → Code scanning**, a severity table goes to t
 | `license` | code | LICENSE/COPYING, SPDX headers and lockfile licenses against policy; writes `license-obligations.json` and `THIRD-PARTY-NOTICES.md` | ✅ |
 | `sbom` | code | CycloneDX 1.6 / SPDX 2.3 with purls | ✅ |
 | `image` | code | Anonymous pull (sha256 checked on every layer) or a `docker save` / OCI archive → dpkg / apk / rpm (`rpmdb.sqlite` and Berkeley DB) + lockfiles inside the image → OSV | ✅ with `--image` / `--image-archive` |
-| `binaries` | code | Go buildinfo, cargo-auditable, JAR/WAR/EAR (pom.properties, nested JARs), .NET `*.deps.json` → OSV | ✅ |
+| `binaries` | code | Go buildinfo, cargo-auditable, stripped C/C++ ELF/PE/Mach-O version fingerprints (OpenSSL, zlib, curl, SQLite, libpng, libxml2, BusyBox, expat, PCRE2, nghttp2, OpenSSH, mbed TLS, libjpeg-turbo, libssh2, c-ares), JAR/WAR/EAR, .NET `*.deps.json` → OSV | ✅ |
 | `ai-models` | code | Model files (pickle imports such as `os.system` / `eval`, unsafe formats) and Hugging Face references (`trust_remote_code=True`, no pinned `revision`); writes `ai-models.json`, adds `machine-learning-model` components to CycloneDX | ✅ (offline) |
 | `component-risk` | code | Components with no release in 2+ years, or a used version 3+ years old and behind latest (deps.dev); writes `component-risk.json` | ✅ (online only; skipped with `--offline`) |
 | `ports` | host | TCP ports, risky services, unauthenticated-service probes | ✅ |
@@ -184,7 +184,7 @@ Findings appear under **Security → Code scanning**, a severity table goes to t
 
 **Lockfiles:** `Cargo.lock`, `package-lock.json` / `npm-shrinkwrap.json` (v1–v3), `yarn.lock` (v1 / berry), `pnpm-lock.yaml`,
 `requirements*.txt` (`==`), `poetry.lock`, `Pipfile.lock`, `uv.lock`, `go.mod`, `composer.lock`, `Gemfile.lock`,
-`gradle.lockfile`, `packages.lock.json` (NuGet). Manifests with only version ranges (`package.json`) are not guessed.
+`gradle.lockfile`, `libs.versions.toml` (Gradle version catalog), `packages.lock.json` (NuGet), `pubspec.lock` (Dart/Flutter), `Package.resolved` (Swift), `mix.lock` (Elixir), `conan.lock` (Conan v2). Manifests with only version ranges (`package.json`) are not guessed.
 
 **Manifests without a lockfile:** `pom.xml`, `build.gradle`, `build.gradle.kts` are read only when the directory has no lockfile, and only for exact versions
 (including `${property}` / `$var` that resolve to a constant). Ranges, `1.+`, `-SNAPSHOT` and versions inherited from a parent/BOM are skipped; no transitive dependencies.
@@ -200,6 +200,7 @@ CMSIS-Pack `*.pdsc`), Git submodules, and exact versions in `vcpkg.json` / `cona
 reddog scan -m code -p . --fail-on high
 reddog scan -m code -p . --fail-on-kev --fail-on critical    # keep exploited CVEs out of main
 reddog scan -m code -p . --offline --only sbom               # SBOM only, no network
+reddog rescan --sbom app.cdx.json --distribution saas        # continuous SBOM re-scan (no source/build needed)
 ```
 
 ### Container images
@@ -378,7 +379,7 @@ See [`reddog.example.toml`](reddog.example.toml).
 - **Suppressions with a reason and expiry** (match by fingerprint / rule_id / location prefix). Expired ones count again and warn.
 - **Baseline** (`--baseline report.json`): existing findings don't count toward the gate; you see only new ones.
 - **`allowed_networks`** limits target scope (or env `REDDOG_ALLOWED_NETWORKS`).
-- **License policy** (`[license]` deny / allow / min_severity), e.g. flag GPL / AGPL / SSPL per company policy.
+- **License policy & conflicts** (`[license]` deny / allow / min_severity / `distribution = "internal"|"saas"|"binary"|"embedded"`), detecting pairwise incompatibilities (e.g. GPL-2.0-only + Apache-2.0) and distribution conflicts, plus extracting local `LICENSE`/`NOTICE` copyright excerpts into `THIRD-PARTY-NOTICES.md`.
 - **Image mirrors** for internal registries.
 
 ## AI agents and CI

@@ -268,6 +268,8 @@ pub struct ScanContext {
     pub container_images: Vec<String>,
     /// Local `docker save` / OCI layout archives (validated existing files).
     pub image_archives: Vec<PathBuf>,
+    /// Existing CycloneDX/SPDX JSON SBOM files to re-scan without source/build.
+    pub sboms: Vec<PathBuf>,
     pub license: LicensePolicy,
     pub sbom_format: SbomFormat,
     /// Where scanners may write artifacts (the per-scan report directory).

@@ -783,6 +783,7 @@ mod tests {
             deny: vec!["GPL-3.0".into()],
             allow: vec!["MIT".into()],
             min_severity: Severity::Medium,
+            ..LicensePolicy::default()
         };
         let severity = |e: &str| assess(&parse(e), &policy).map(|h| h.severity);
         assert_eq!(severity("MIT AND GPL-3.0-only"), Some(Severity::High));
