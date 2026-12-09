@@ -435,11 +435,11 @@ How to run it, how it scores and what the numbers do and don't say: [docs/benchm
   `referenced` is stronger evidence than absence. Go and Rust only.
 - **`ai-review`**: verdicts come from a language model reading 41 lines of context, so they can be wrong in both directions. Hosted providers bill per request; small local models are noticeably weaker judges than Claude, so on their own they are capped at medium confidence and cannot lower priorities; use `--provider both` for that.
 - **`ai-models`**: detects models by file extension and by `from_pretrained` / `pipeline` / `hf_hub_download` / `SentenceTransformer` calls with a literal `org/name`; model licenses and cards are not fetched. The pickle walk reads imports, not behaviour, so an unusual module it doesn't list is not flagged.
-- **`binaries`**: embedded metadata only (Go ≥ 1.18, Rust built with cargo-auditable, JARs with pom.properties / MANIFEST, `.deps.json`).
+- **`binaries`**: embedded metadata (Go ≥ 1.18, Rust built with cargo-auditable, JARs with pom.properties / MANIFEST, `.deps.json`) plus version-banner fingerprinting in stripped ELF/PE/Mach-O binaries for 15 common C/C++ libraries (OpenSSL, zlib, curl, SQLite, libpng, libxml2, BusyBox, expat, PCRE2, nghttp2, OpenSSH, mbed TLS, libjpeg-turbo, libssh2, c-ares); other stripped C/C++ libraries without version banners are not detected.
   Files ignored by `.gitignore` (e.g. `target/`, `dist/`) are skipped unless `--include-ignored`.
 - **`deps`**: online, only OSV-supported ecosystems are queried; with a local OSV database the whole inventory is used. Exact versions required.
-- **`license`**: uses LICENSE files, SPDX headers and local inventory license data. Obligations are summarized per license family (for OR, the least restrictive).
-  It's a checklist, not legal advice, and `THIRD-PARTY-NOTICES.md` does not include full license texts.
+- **`license`**: uses LICENSE files, SPDX headers and local inventory license data. Obligations are summarized per license family (for OR, the least restrictive), with pairwise and `--distribution` (`internal`/`saas`/`binary`/`embedded`) conflict checks.
+  `THIRD-PARTY-NOTICES.md` includes copyright lines and excerpts (up to 1,200 chars/file) extracted from local `LICENSE`/`COPYING`/`NOTICE` files; it is a review checklist, not legal advice.
 - **Manifests (`pom.xml`, Gradle)**: direct dependencies with exact versions only. Maven/Gradle aren't run, so no transitive dependencies,
   no versions from parent POMs / BOMs / version catalogs (`libs.*`), and no Gradle plugins.
 - **Upgrade plan / `fix`**: picks each advisory's nearest fix and takes the highest; re-checked against OSV up to 3 rounds (not with `--offline` and no local OSV database).

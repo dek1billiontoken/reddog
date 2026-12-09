@@ -45,6 +45,7 @@ If `api.osv.dev` is blocked, build a bundle from the OSV export bucket with `red
 | source code / repo | `reddog scan -m code -p <dir> --json -q` (secrets + history, SAST, IaC, dependency CVEs, licenses, SBOM) |
 | container image | `reddog scan -m code --image <registry/name:tag> --json -q` (anonymous pull, built-in) |
 | private / offline image | `docker save <img> -o img.tar` then `reddog scan -m code --image-archive img.tar --json -q` |
+| re-scan existing SBOM | `reddog rescan --sbom <app.cdx.json\|spdx.json> --json -q` (no source/build needed; add `--distribution saas\|binary\|embedded` for license conflicts) |
 | machines / IPs / URLs | `reddog scan -m host -t <ip|cidr|host> --authorized --json -q` |
 | credentialed Linux audit | add `--ssh user@host` (key auth only; `--ssh-trivy` for package CVEs) |
 | everything | `reddog scan -m all -p <dir> -t <host> --authorized --json -q` |
@@ -54,6 +55,7 @@ Rules:
 - Prefer `--ports top` (default). Use `all` only when asked; it is slow and noisy.
 - Add `--fail-on high` when the result gates a decision; exit code 2 means the threshold was hit (not a tool error).
 - Add `--fail-on-kev` to block any finding whose CVE is in CISA KEV (actively exploited).
+- Add `--distribution internal|saas|binary|embedded` on `scan` or `rescan` when the user wants context-aware license conflict checks.
 - Scans reach only what the network allows from this machine; report unreachable hosts instead of guessing.
 
 ## 3. Triage
