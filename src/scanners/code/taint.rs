@@ -253,6 +253,7 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
         statements.push((ln, raw, code));
         i = j;
     }
+    let fn_summaries = collect_fn_summaries(&statements, lang);
     let mut vars: BTreeMap<String, Taint> = BTreeMap::new();
     let mut findings = Vec::new();
     let mut brace_depth = 0isize;
@@ -378,9 +379,200 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
             f.fingerprint = fingerprint(&[path, &rule_id, &sink_expr, &t.source]);
             findings.push(f);
         }
+        // Interprocedural pass: check calls to helper functions whose parameters reach sinks.
+        if !fn_summaries.is_empty() && parse_fn_signature(trim, lang).is_none() {
+            for (fname, param_sinks) in &fn_summaries {
+                let needle = format!("{fname}(");
+                let Some(open) = call_open(&code, &needle) else {
+                    continue;
+                };
+                let args_str = balanced_args(&code, open);
+                let call_args = split_call_args(&args_str);
+                for (pidx, sink) in param_sinks {
+                    let Some(arg_expr) = call_args.get(*pidx) else {
+                        continue;
+                    };
+                    let taint = vars
+                        .iter()
+                        .find(|(n, t)| {
+                            !t.safe_for.contains(sink.key) && contains_identifier(arg_expr, n, lang)
+                        })
+                        .map(|(_, t)| t)
+                        .or_else(|| {
+                            flow.as_ref().filter(|t| {
+                                !t.safe_for.contains(sink.key) && arg_expr.contains(&t.source)
+                            })
+                        });
+                    let Some(t) = taint else { continue };
+                    let rule_id = format!("taint.{}.{}", lang.name(), sink.rule);
+                    let sink_expr = format!("{fname}(arg#{pidx})");
+                    let mut f = Finding::new(
+                        "sast",
+                        rule_id.clone(),
+                        Category::CodeWeakness,
+                        sink.severity,
+                        sink.title,
+                        Location::File {
+                            path: path.to_string(),
+                            line: Some(line_no as u32),
+                        },
+                    )
+                    .description(format!(
+                        "{}; interprocedural {} data flow: {} (line {}) -> {}",
+                        sink.cwe, sink.key, t.source, t.source_line, sink_expr
+                    ))
+                    .remediation(sink.remediation);
+                    f.fingerprint = fingerprint(&[path, &rule_id, &sink_expr, &t.source]);
+                    if !findings.iter().any(|e| e.fingerprint == f.fingerprint) {
+                        findings.push(f);
+                    }
+                }
+            }
+        }
         brace_depth = (brace_depth + brace_delta(&code)).max(0);
     }
     findings
+}
+
+/// Extracts `(function_name, parameter_names)` from a function declaration line.
+fn parse_fn_signature(trim: &str, lang: Lang) -> Option<(String, Vec<String>)> {
+    let open = trim.find('(')?;
+    let close = close_paren(trim, open)?;
+    let params_str = &trim[open + 1..close];
+    let prefix = trim[..open].trim();
+    let name = match lang {
+        Lang::Py => prefix.strip_prefix("def ")?.trim(),
+        Lang::Js => {
+            if let Some(rest) = prefix.strip_prefix("async function ") {
+                rest.trim()
+            } else if let Some(rest) = prefix.strip_prefix("function ") {
+                rest.trim()
+            } else if trim[close..].contains("=>") {
+                prefix.split('=').next()?.split_whitespace().last()?.trim()
+            } else {
+                return None;
+            }
+        }
+        Lang::Go => {
+            let rest = prefix.strip_prefix("func ")?.trim();
+            // Skip method receiver `(r *Repo) Name`
+            let rest = if rest.starts_with('(') {
+                rest.split_once(')')?.1.trim()
+            } else {
+                rest
+            };
+            rest.split_whitespace().last()?
+        }
+        _ => prefix.split_whitespace().last()?,
+    };
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let mut params = Vec::new();
+    for raw_p in params_str.split(',') {
+        let p = raw_p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        // Strip default value `= ...` and type annotations `: Type`
+        let p = p.split('=').next().unwrap_or(p).trim();
+        let p = p.split(':').next().unwrap_or(p).trim();
+        let ident = match lang {
+            Lang::Go | Lang::Py | Lang::Js => p.split_whitespace().next().unwrap_or(""),
+            _ => p.split_whitespace().last().unwrap_or(""),
+        }
+        .trim_start_matches(['*', '&', '$']);
+        if ident == "self" || ident == "cls" || ident.is_empty() {
+            continue;
+        }
+        if ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            params.push(ident.to_string());
+        }
+    }
+    if params.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), params))
+}
+
+/// Splits top-level comma-separated call arguments.
+fn split_call_args(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes = args.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(args[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = args[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Pass 1: summarizes intra-file helper functions whose parameters flow directly into a sink.
+fn collect_fn_summaries(
+    statements: &[(usize, String, String)],
+    lang: Lang,
+) -> BTreeMap<String, Vec<(usize, &'static Sink)>> {
+    let mut summaries: BTreeMap<String, Vec<(usize, &'static Sink)>> = BTreeMap::new();
+    let mut current_fn: Option<(String, Vec<String>)> = None;
+    let mut brace_depth = 0isize;
+    let mut fn_indent = 0usize;
+
+    for (_ln, _raw, code) in statements {
+        let trim = code.trim();
+        let indent = code.len() - code.trim_start().len();
+        if let Some((fname, params)) = parse_fn_signature(trim, lang) {
+            let is_top = match lang {
+                Lang::Py => true,
+                _ => brace_depth <= 1,
+            };
+            if is_top {
+                current_fn = Some((fname, params));
+                fn_indent = indent;
+                brace_depth = (brace_depth + brace_delta(code)).max(0);
+                continue;
+            }
+        }
+        if lang == Lang::Py && !trim.is_empty() && indent <= fn_indent && !trim.starts_with("def ")
+        {
+            current_fn = None;
+        }
+        if let Some((ref fname, ref params)) = current_fn {
+            for sink in SINKS {
+                if !sink_matches(sink.key, code, lang) {
+                    continue;
+                }
+                let args = sink_arguments(sink.key, code, lang);
+                if args.is_empty() || (sink.key == "sqli" && parameterized(code, &args, lang)) {
+                    continue;
+                }
+                for (pidx, pname) in params.iter().enumerate() {
+                    if tainted_use(&args, pname, sink.key, lang) {
+                        let entry = summaries.entry(fname.clone()).or_default();
+                        if !entry.iter().any(|(i, s)| *i == pidx && s.key == sink.key) {
+                            entry.push((pidx, sink));
+                        }
+                    }
+                }
+            }
+        }
+        brace_depth = (brace_depth + brace_delta(code)).max(0);
+        if lang != Lang::Py && brace_depth == 0 {
+            current_fn = None;
+        }
+    }
+    summaries
 }
 
 fn is_decl(s: &str, l: Lang) -> bool {
@@ -1598,5 +1790,56 @@ mod tests {
                 "{guard}"
             );
         }
+    }
+
+    #[test]
+    fn tracks_interprocedural_taint_across_helper_functions() {
+        let js_tp = r#"
+function runUserQuery(userInput) {
+    return db.query("SELECT * FROM users WHERE name = '" + userInput + "'");
+}
+function handle(req, res) {
+    const q = req.query.name;
+    return runUserQuery(q);
+}
+"#;
+        let findings = analyze("app.js", js_tp);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_id == "taint.js.sqli" && f.description.contains("interprocedural")),
+            "expected interprocedural sqli finding, got: {findings:?}"
+        );
+
+        let py_tp = r#"
+def exec_helper(cmd_arg):
+    os.system("ping -c 1 " + cmd_arg)
+
+def route():
+    host = request.args.get("host")
+    exec_helper(host)
+"#;
+        let py_findings = analyze("app.py", py_tp);
+        assert!(
+            py_findings
+                .iter()
+                .any(|f| f.rule_id == "taint.py.command-injection"
+                    && f.description.contains("interprocedural")),
+            "expected interprocedural command-injection finding, got: {py_findings:?}"
+        );
+
+        let js_tn = r#"
+function runSafeQuery(userInput) {
+    return db.query("SELECT * FROM users WHERE name = $1", [userInput]);
+}
+function handle(req, res) {
+    const q = req.query.name;
+    return runSafeQuery(q);
+}
+"#;
+        assert!(
+            analyze("safe.js", js_tn).is_empty(),
+            "parameterized helper must not trigger false positive"
+        );
     }
 }
