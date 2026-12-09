@@ -49,6 +49,8 @@ struct Cli {
 enum Command {
     /// Run a vulnerability assessment.
     Scan(Box<ScanArgs>),
+    /// Re-scan existing CycloneDX or SPDX JSON SBOMs against current vulnerability intelligence (no source or build needed).
+    Rescan(RescanArgs),
     /// Score the scanners against labelled fixtures.
     Bench(bench::BenchArgs),
     /// Serve the local source-code scan console on loopback.
@@ -170,6 +172,46 @@ struct IntelSyncArgs {
 }
 
 #[derive(Args)]
+struct RescanArgs {
+    /// CycloneDX or SPDX JSON SBOM file to re-scan (repeatable).
+    #[arg(long = "sbom", required = true)]
+    sboms: Vec<PathBuf>,
+    /// Policy file (default: ./reddog.toml when present).
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+    /// Prior JSON report: findings already in it are marked baseline.
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    /// Output directory (a per-scan folder is created inside).
+    #[arg(short, long, default_value = "reddog-reports")]
+    out: PathBuf,
+    /// Report formats to write.
+    #[arg(short, long = "format", value_delimiter = ',', value_enum, default_values_t = vec![Format::Json, Format::Sarif, Format::Html])]
+    formats: Vec<Format>,
+    /// Exit with code 2 when any active finding is at or above this severity.
+    #[arg(long, value_enum)]
+    fail_on: Option<Severity>,
+    /// Exit with code 2 when any active finding is in CISA KEV.
+    #[arg(long)]
+    fail_on_kev: bool,
+    /// Do not make outbound OSV/KEV/EPSS lookups (use local --intel-dir).
+    #[arg(long)]
+    offline: bool,
+    /// Directory containing offline vulnerability intelligence (kev.json, epss.*, osv/).
+    #[arg(long)]
+    intel_dir: Option<PathBuf>,
+    /// Distribution model for license conflict checks (internal, saas, binary, embedded).
+    #[arg(long, value_enum)]
+    distribution: Option<config::DistributionModel>,
+    /// Print a JSON summary on stdout.
+    #[arg(long)]
+    json: bool,
+    /// Suppress human-readable summary on stderr.
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
 struct ScanArgs {
     /// host = machines, code = source code, network = local network inventory, all = everything. Prompted when omitted on a terminal.
     #[arg(short, long, value_enum)]
@@ -194,9 +236,16 @@ struct ScanArgs {
     /// (repeatable; code/all mode). Works offline and for private images.
     #[arg(long = "image-archive")]
     image_archives: Vec<PathBuf>,
+    /// Existing CycloneDX or SPDX JSON SBOM file to re-scan against OSV/KEV/EPSS
+    /// and license policy (repeatable; code/all mode).
+    #[arg(long = "sbom")]
+    sboms: Vec<PathBuf>,
     /// SBOM document format written by the `sbom` scanner.
     #[arg(long, value_enum, default_value = "cyclonedx")]
     sbom_format: scanners::SbomFormat,
+    /// Distribution model for license conflict checks (internal, saas, binary, embedded).
+    #[arg(long, value_enum)]
+    distribution: Option<config::DistributionModel>,
     /// Ports: `top`, `all`, or a list like `22,80,8000-8100`.
     #[arg(long)]
     ports: Option<String>,
@@ -329,6 +378,7 @@ fn main() -> std::process::ExitCode {
 async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Scan(args) => scan(*args).await,
+        Command::Rescan(args) => rescan(args).await,
         Command::Bench(args) => {
             let config = args
                 .config
@@ -631,6 +681,48 @@ fn read_targets_file(p: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+async fn rescan(a: RescanArgs) -> Result<ExitCode> {
+    let cfg = load_config(a.config.as_deref())?;
+    let mut req = ScanRequest::defaults(Mode::Code);
+    req.sboms = a.sboms;
+    req.distribution = a.distribution;
+    req.no_external = true;
+    req.only = vec![ScannerId::Deps, ScannerId::License];
+    req.baseline = a.baseline;
+    req.out_dir = a.out;
+    req.formats = a.formats;
+    req.fail_on = a.fail_on.or(cfg.fail_on);
+    req.fail_on_kev = a.fail_on_kev;
+    req.offline = a.offline || cfg.offline;
+    req.intel_dir = a.intel_dir;
+    req.distribution = a.distribution;
+    req.quiet = a.quiet;
+
+    let out = engine::execute(req, &cfg).await?;
+    for w in &out.warnings {
+        eprintln!("warning: {w}");
+    }
+    if a.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&engine::agent_summary(&out, 25))?
+        );
+    }
+    if !a.quiet {
+        eprintln!("{}", report::console_summary(&out.report));
+        for p in &out.written {
+            eprintln!("report: {}", p.display());
+        }
+        if out.gate.failed {
+            eprintln!(
+                "gate: FAILED (active findings at or above {})",
+                out.gate.fail_on.map(|s| s.as_str()).unwrap_or("-")
+            );
+        }
+    }
+    Ok(out.exit_code())
+}
+
 async fn scan(a: ScanArgs) -> Result<ExitCode> {
     let cfg = load_config(a.config.as_deref())?;
     let mode = match (a.mode, cfg.mode.as_deref()) {
@@ -648,7 +740,8 @@ async fn scan(a: ScanArgs) -> Result<ExitCode> {
             || a.ports.is_some()
             || !a.paths.is_empty()
             || !a.images.is_empty()
-            || !a.image_archives.is_empty())
+            || !a.image_archives.is_empty()
+            || !a.sboms.is_empty())
     {
         bail!("network mode reads the local machine and takes no scan targets or paths");
     }
@@ -661,7 +754,10 @@ async fn scan(a: ScanArgs) -> Result<ExitCode> {
         a.paths
     } else if !cfg.paths.is_empty() {
         cfg.paths.iter().map(PathBuf::from).collect()
-    } else if a.images.is_empty() && a.image_archives.is_empty() && cfg.container_images.is_empty()
+    } else if a.images.is_empty()
+        && a.image_archives.is_empty()
+        && a.sboms.is_empty()
+        && cfg.container_images.is_empty()
     {
         vec![PathBuf::from(".")]
     } else {
@@ -691,6 +787,7 @@ async fn scan(a: ScanArgs) -> Result<ExitCode> {
         a.images
     };
     req.image_archives = a.image_archives;
+    req.sboms = a.sboms;
     req.sbom_format = a.sbom_format;
     req.ports = a
         .ports

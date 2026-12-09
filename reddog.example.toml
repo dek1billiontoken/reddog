@@ -58,6 +58,7 @@ allowed_networks = ["192.168.0.0/16"]
 # Open-source license compliance (built-in license scanner; Trivy when external).
 # SPDX ids, case-insensitive prefix match: "GPL-3.0" covers GPL-3.0-only / -or-later, not LGPL.
 [license]
+# distribution = "saas"   # internal | saas | binary | embedded (enables conflict checks)
 deny = ["AGPL-3.0", "GPL-3.0", "SSPL"]     # always reported as high
 allow = ["MIT", "Apache-2.0", "BSD", "ISC"] # never reported
 min_severity = "medium"                    # built-in: restricted (GPL/LGPL) and stricter

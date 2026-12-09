@@ -115,15 +115,49 @@ async fn collect_inventory(
         .map_err(|e| ScanError::Fail(e.into()))
 }
 
+async fn collect_sbom_packages(sboms: Vec<PathBuf>) -> Result<Vec<inventory::Package>, ScanError> {
+    if sboms.is_empty() {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<inventory::Package>> {
+        let mut set = std::collections::BTreeSet::new();
+        for path in &sboms {
+            for pkg in crate::intel::sync::packages_from_sbom(path)? {
+                set.insert(pkg);
+            }
+        }
+        Ok(set.into_iter().collect())
+    })
+    .await
+    .map_err(|e| ScanError::Fail(e.into()))?
+    .map_err(ScanError::Fail)
+}
+
 pub async fn run_deps(ctx: &ScanContext) -> ScanResult {
-    require_paths(ctx)?;
-    let inv = collect_inventory(ctx.paths.clone(), ctx.include_ignored).await?;
-    if inv.lockfiles.is_empty() && inv.packages.is_empty() {
+    if ctx.paths.is_empty() && ctx.sboms.is_empty() {
+        return Err(ScanError::Skip("no --path or --sbom provided".into()));
+    }
+    let mut packages = std::collections::BTreeSet::new();
+    let mut had_lockfiles = false;
+    if !ctx.paths.is_empty() {
+        let inv = collect_inventory(ctx.paths.clone(), ctx.include_ignored).await?;
+        had_lockfiles = !inv.lockfiles.is_empty();
+        packages.extend(inv.packages);
+    }
+    if !ctx.sboms.is_empty() {
+        packages.extend(collect_sbom_packages(ctx.sboms.clone()).await?);
+    }
+    if !had_lockfiles && packages.is_empty() {
         return Err(ScanError::Skip(
             "no supported dependency evidence found".into(),
         ));
     }
-    match_osv(ctx, deps::SCANNER, inv.packages, "builtin").await
+    let label = if ctx.paths.is_empty() {
+        "sbom-rescan"
+    } else {
+        "builtin"
+    };
+    match_osv(ctx, deps::SCANNER, packages.into_iter().collect(), label).await
 }
 
 /// OSV matching shared by `deps`, `image` and `binaries`: the OSV API, or
@@ -291,7 +325,7 @@ pub async fn run_binaries(ctx: &ScanContext) -> ScanResult {
         .map_err(|e| ScanError::Fail(e.into()))?;
     if inv.packages.is_empty() {
         return Err(ScanError::Skip(
-            "no binaries with embedded component metadata (Go, cargo-auditable, JAR, .deps.json)"
+            "no binaries with embedded metadata or C/C++ version fingerprints (Go, cargo-auditable, ELF/PE/Mach-O, JAR, .deps.json)"
                 .into(),
         ));
     }
@@ -301,25 +335,51 @@ pub async fn run_binaries(ctx: &ScanContext) -> ScanResult {
 }
 
 pub async fn run_license(ctx: &ScanContext) -> ScanResult {
-    require_paths(ctx)?;
-    let inv = collect_inventory(ctx.paths.clone(), ctx.include_ignored).await?;
+    if ctx.paths.is_empty() && ctx.sboms.is_empty() {
+        return Err(ScanError::Skip("no --path or --sbom provided".into()));
+    }
+    let mut pkg_set = std::collections::BTreeSet::new();
+    if !ctx.paths.is_empty() {
+        let inv = collect_inventory(ctx.paths.clone(), ctx.include_ignored).await?;
+        pkg_set.extend(inv.packages);
+    }
+    if !ctx.sboms.is_empty() {
+        pkg_set.extend(collect_sbom_packages(ctx.sboms.clone()).await?);
+    }
+    let all_packages: Vec<inventory::Package> = pkg_set.into_iter().collect();
     let roots = ctx.paths.clone();
     let include_ignored = ctx.include_ignored;
     let policy = ctx.license.clone();
-    let packages = inv.packages.clone();
+    let packages = all_packages.clone();
     let findings = tokio::task::spawn_blocking(move || {
         license::scan(&roots, include_ignored, &packages, &policy)
     })
     .await
     .map_err(|e| ScanError::Fail(e.into()))??;
     let mut outcome = Outcome::new("builtin", findings);
-    if !inv.packages.is_empty() {
-        let report = obligations::build(&inv.packages);
+    if !all_packages.is_empty() {
+        let dist = ctx.license.distribution;
+        let roots_ob = ctx.paths.clone();
+        let ii_ob = ctx.include_ignored;
+        let pkgs_ob = all_packages.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            obligations::build_full(&pkgs_ob, dist, &roots_ob, ii_ob)
+        })
+        .await
+        .map_err(|e| ScanError::Fail(e.into()))?;
+        outcome
+            .findings
+            .extend(obligations::conflict_findings(&report.conflicts));
         let project = ctx
             .paths
             .first()
             .and_then(|p| p.canonicalize().ok())
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .or_else(|| {
+                ctx.sboms
+                    .first()
+                    .and_then(|p| p.file_stem().map(|n| n.to_string_lossy().into_owned()))
+            })
             .unwrap_or_else(|| "source".into());
         std::fs::create_dir_all(&ctx.artifact_dir).map_err(anyhow::Error::from)?;
         let json = ctx.artifact_dir.join("license-obligations.json");
@@ -616,7 +676,16 @@ pub async fn run_sbom(ctx: &ScanContext) -> ScanResult {
     let mut outcome = Outcome::new("builtin", Vec::new());
 
     for (i, root) in ctx.paths.iter().enumerate() {
-        let inv = collect_inventory(vec![root.clone()], ctx.include_ignored).await?;
+        let mut inv = collect_inventory(vec![root.clone()], ctx.include_ignored).await?;
+        let (r_bin, ii_bin) = (root.clone(), ctx.include_ignored);
+        let bin_inv = tokio::task::spawn_blocking(move || binaries::collect(&[r_bin], ii_bin))
+            .await
+            .map_err(|e| ScanError::Fail(e.into()))?;
+        if !bin_inv.packages.is_empty() {
+            let mut merged: std::collections::BTreeSet<_> = inv.packages.into_iter().collect();
+            merged.extend(bin_inv.packages);
+            inv.packages = merged.into_iter().collect();
+        }
         let dir_name = root
             .canonicalize()
             .ok()

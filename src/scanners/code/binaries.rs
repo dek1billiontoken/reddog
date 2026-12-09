@@ -3,6 +3,9 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde_json::Value;
@@ -108,6 +111,9 @@ fn parse_artifact(bytes: &[u8], source: &str) -> Vec<Package> {
     let mut out = Vec::new();
     out.extend(parse_go(bytes, source));
     out.extend(parse_auditable(bytes, source));
+    if binary_magic(bytes) {
+        out.extend(parse_native_strings(bytes, source));
+    }
     if source.to_ascii_lowercase().ends_with(".deps.json") {
         out.extend(parse_deps_json(bytes, source));
     }
@@ -653,6 +659,187 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
     h.windows(n.len()).position(|w| w == n)
 }
 
+struct NativeSig {
+    name: &'static str,
+    re: Regex,
+    license: fn(&str) -> &'static str,
+}
+
+fn native_sigs() -> &'static [NativeSig] {
+    static SIGS: OnceLock<Vec<NativeSig>> = OnceLock::new();
+    SIGS.get_or_init(|| {
+        vec![
+            NativeSig {
+                name: "openssl",
+                re: Regex::new(r"\bOpenSSL ([0-9]+\.[0-9]+\.[0-9]+[a-z]?)(?:\s|$)").unwrap(),
+                license: |v| {
+                    if v.starts_with("3.") || v.starts_with("4.") {
+                        "Apache-2.0"
+                    } else {
+                        "OpenSSL"
+                    }
+                },
+            },
+            NativeSig {
+                name: "zlib",
+                re: Regex::new(
+                    r"\b(?:in|de)flate ([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?) Copyright 1995-",
+                )
+                .unwrap(),
+                license: |_| "Zlib",
+            },
+            NativeSig {
+                name: "curl",
+                re: Regex::new(r"\blibcurl/([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "curl",
+            },
+            NativeSig {
+                name: "libpng",
+                re: Regex::new(r"\blibpng version ([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "libpng-2.0",
+            },
+            NativeSig {
+                name: "libxml2",
+                re: Regex::new(r"\blibxml2[- ]([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "MIT",
+            },
+            NativeSig {
+                name: "busybox",
+                re: Regex::new(r"\bBusyBox v([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "GPL-2.0-only",
+            },
+            NativeSig {
+                name: "expat",
+                re: Regex::new(r"\bexpat_([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "MIT",
+            },
+            NativeSig {
+                name: "pcre2",
+                re: Regex::new(r"\bPCRE2 ([0-9]+\.[0-9]+(?:\.[0-9]+)?)\b").unwrap(),
+                license: |_| "BSD-3-Clause",
+            },
+            NativeSig {
+                name: "nghttp2",
+                re: Regex::new(r"\bnghttp2/([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "MIT",
+            },
+            NativeSig {
+                name: "openssh",
+                re: Regex::new(r"\bOpenSSH_([0-9]+\.[0-9]+p[0-9]+)\b").unwrap(),
+                license: |_| "ISC",
+            },
+            NativeSig {
+                name: "libjpeg-turbo",
+                re: Regex::new(r"\blibjpeg-turbo version ([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "IJG",
+            },
+            NativeSig {
+                name: "mbedtls",
+                re: Regex::new(r"\b[Mm]bed TLS ([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "Apache-2.0 OR GPL-2.0-or-later",
+            },
+            NativeSig {
+                name: "libssh2",
+                re: Regex::new(r"\blibssh2/([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "BSD-3-Clause",
+            },
+            NativeSig {
+                name: "c-ares",
+                re: Regex::new(r"\bc-ares ([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "MIT",
+            },
+            NativeSig {
+                name: "sqlite",
+                re: Regex::new(r"\bSQLite ([0-9]+\.[0-9]+\.[0-9]+)\b").unwrap(),
+                license: |_| "blessing",
+            },
+        ]
+    })
+}
+
+fn sqlite_source_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(3\.[0-9]+\.[0-9]+) [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\b")
+            .unwrap()
+    })
+}
+
+/// Iterate contiguous printable ASCII runs of length >= `min_len` without
+/// allocating.
+fn ascii_strings(bytes: &[u8], min_len: usize) -> impl Iterator<Item = &str> {
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            while i < bytes.len() && !(0x20..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && (0x20..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i - start >= min_len
+                && let Ok(s) = std::str::from_utf8(&bytes[start..i])
+            {
+                return Some(s);
+            }
+        }
+        None
+    })
+}
+
+/// Fingerprint statically or dynamically embedded C/C++ libraries inside
+/// native ELF, PE, and Mach-O binaries (including stripped binaries) via
+/// high-confidence version banners in read-only string tables.
+pub(crate) fn parse_native_strings(bytes: &[u8], source: &str) -> Vec<Package> {
+    let sigs = native_sigs();
+    let sqlite_re = sqlite_source_id_re();
+    let mut found: BTreeSet<(&'static str, String, &'static str)> = BTreeSet::new();
+    let mut has_sqlite_marker = false;
+    let mut sqlite_candidate: Option<String> = None;
+
+    for s in ascii_strings(bytes, 8) {
+        if !has_sqlite_marker
+            && (s.contains("SQLite format 3")
+                || s.contains("sqlite3_")
+                || s.contains("sqlite_master"))
+        {
+            has_sqlite_marker = true;
+        }
+        if sqlite_candidate.is_none()
+            && let Some(c) = sqlite_re.captures(s)
+        {
+            sqlite_candidate = Some(c[1].to_string());
+        }
+        for sig in sigs {
+            if let Some(c) = sig.re.captures(s) {
+                let ver = c[1].to_string();
+                let lic = (sig.license)(&ver);
+                found.insert((sig.name, ver, lic));
+            }
+        }
+    }
+
+    if has_sqlite_marker
+        && let Some(ver) = sqlite_candidate
+        && !found.iter().any(|(n, _, _)| *n == "sqlite")
+    {
+        found.insert(("sqlite", ver, "blessing"));
+    }
+
+    found
+        .into_iter()
+        .map(|(name, version, lic)| Package {
+            ecosystem: "generic",
+            name: name.to_string(),
+            version,
+            source: source.to_string(),
+            license: Some(lic.to_string()),
+            purl_qualifiers: Some("evidence=binary-strings".to_string()),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,5 +1037,71 @@ dep\tlocal.example/x\tv0.1.0\th1:sum\n=>\t../x\t\t\nmod\texample/app\t(devel)\t\
         b.extend_from_slice(&co.to_le_bytes());
         b.extend_from_slice(&0u16.to_le_bytes());
         b
+    }
+
+    #[test]
+    fn native_binary_strings_detects_stripped_c_libraries() {
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.extend_from_slice(b"\0OpenSSL 3.0.13 30 Jan 2024\0");
+        elf.extend_from_slice(b"\0inflate 1.2.13 Copyright 1995-2022 Mark Adler\0");
+        elf.extend_from_slice(b"\0libcurl/8.5.0\0");
+        elf.extend_from_slice(b"\0BusyBox v1.36.1 (2024-01-01)\0");
+        elf.extend_from_slice(b"\0SQLite format 3\0");
+        elf.extend_from_slice(b"\x003.45.1 2024-01-30 16:01:20 e876e51a\0");
+        elf.extend_from_slice(b"\0libpng version 1.6.43 - February 23, 2024\0");
+        elf.extend_from_slice(b"\0expat_2.6.2\0");
+
+        let pkgs = parse_artifact(&elf, "firmware/app.bin");
+        let names: Vec<(&str, &str, Option<&str>)> = pkgs
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str(), p.license.as_deref()))
+            .collect();
+        assert!(
+            names.contains(&("openssl", "3.0.13", Some("Apache-2.0"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("zlib", "1.2.13", Some("Zlib"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("curl", "8.5.0", Some("curl"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("busybox", "1.36.1", Some("GPL-2.0-only"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("sqlite", "3.45.1", Some("blessing"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("libpng", "1.6.43", Some("libpng-2.0"))),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("expat", "2.6.2", Some("MIT"))),
+            "{names:?}"
+        );
+        assert!(
+            pkgs.iter()
+                .all(|p| p.purl_qualifiers.as_deref() == Some("evidence=binary-strings"))
+        );
+    }
+
+    #[test]
+    fn native_binary_strings_distinguishes_openssl_1x_license_and_ignores_plain_text() {
+        let mut pe = b"MZ\x90\x00\x00".to_vec();
+        pe.extend_from_slice(b"\0OpenSSL 1.1.1w  11 Sep 2023\0");
+        let pkgs = parse_artifact(&pe, "tool.exe");
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].name, "openssl");
+        assert_eq!(pkgs[0].version, "1.1.1w");
+        assert_eq!(pkgs[0].license.as_deref(), Some("OpenSSL"));
+
+        // Plain text without ELF/PE/Mach-O magic is not fingerprinted as a native binary.
+        let plain = b"OpenSSL 3.0.13 30 Jan 2024\nlibcurl/8.5.0\n";
+        assert!(parse_artifact(plain, "notes.txt").is_empty());
     }
 }

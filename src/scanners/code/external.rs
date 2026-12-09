@@ -458,6 +458,7 @@ mod tests {
             deny: vec!["AGPL".into()],
             allow: vec!["MPL-2.0".into()],
             min_severity: Severity::Medium,
+            ..LicensePolicy::default()
         };
         let f = parse_trivy(json, "trivy-image", "app:1.0 ", Some(&policy)).unwrap();
         let ids: Vec<_> = f.iter().map(|f| f.rule_id.as_str()).collect();

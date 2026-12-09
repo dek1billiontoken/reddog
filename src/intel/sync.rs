@@ -307,6 +307,63 @@ pub async fn sync(req: SyncRequest) -> Result<IntelManifest> {
     Ok(manifest)
 }
 
+fn cdx_license(component: &Value) -> Option<String> {
+    let items = component.get("licenses")?.as_array()?;
+    let mut labels = Vec::new();
+    for item in items {
+        let raw = item
+            .get("expression")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                item.get("license")
+                    .and_then(|l| l.get("id"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                item.get("license")
+                    .and_then(|l| l.get("name"))
+                    .and_then(Value::as_str)
+            });
+        if let Some(s) = raw.map(str::trim)
+            && !s.is_empty()
+            && !matches!(s, "NOASSERTION" | "NONE")
+        {
+            labels.push(s.to_string());
+        }
+    }
+    if labels.is_empty() {
+        None
+    } else {
+        Some(labels.join(" AND "))
+    }
+}
+
+fn spdx_license(pkg: &Value) -> Option<String> {
+    for key in ["licenseConcluded", "licenseDeclared"] {
+        if let Some(s) = pkg.get(key).and_then(Value::as_str).map(str::trim)
+            && !s.is_empty()
+            && !matches!(s, "NOASSERTION" | "NONE")
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn walk_cdx_components(components: &[Value], source: &str, out: &mut Vec<Package>) {
+    for c in components {
+        if let Some(purl) = c.get("purl").and_then(Value::as_str)
+            && let Some(mut pkg) = parse_purl(purl, source)
+        {
+            pkg.license = cdx_license(c);
+            out.push(pkg);
+        }
+        if let Some(children) = c.get("components").and_then(Value::as_array) {
+            walk_cdx_components(children, source, out);
+        }
+    }
+}
+
 /// Extracts `Package` items from CycloneDX or SPDX JSON SBOMs via `purl` references.
 pub fn packages_from_sbom(path: &Path) -> Result<Vec<Package>> {
     let raw = std::fs::read_to_string(path)
@@ -317,22 +374,18 @@ pub fn packages_from_sbom(path: &Path) -> Result<Vec<Package>> {
     let mut out = Vec::new();
 
     if let Some(components) = doc.get("components").and_then(Value::as_array) {
-        for c in components {
-            if let Some(purl) = c.get("purl").and_then(Value::as_str)
-                && let Some(pkg) = parse_purl(purl, &source)
-            {
-                out.push(pkg);
-            }
-        }
+        walk_cdx_components(components, &source, &mut out);
     }
     if let Some(packages) = doc.get("packages").and_then(Value::as_array) {
         for p in packages {
+            let lic = spdx_license(p);
             if let Some(refs) = p.get("externalRefs").and_then(Value::as_array) {
                 for r in refs {
                     if r.get("referenceType").and_then(Value::as_str) == Some("purl")
                         && let Some(purl) = r.get("referenceLocator").and_then(Value::as_str)
-                        && let Some(pkg) = parse_purl(purl, &source)
+                        && let Some(mut pkg) = parse_purl(purl, &source)
                     {
+                        pkg.license = lic.clone();
                         out.push(pkg);
                     }
                 }
@@ -402,7 +455,10 @@ pub fn parse_purl(raw: &str, source: &str) -> Option<Package> {
         "nuget" => ("NuGet", decoded_name),
         "github" => ("github", decoded_name),
         "generic" => ("generic", decoded_name),
-        "conan" => ("conan", decoded_name),
+        "pub" => ("Pub", decoded_name),
+        "hex" => ("Hex", decoded_name),
+        "swift" => ("SwiftURL", decoded_name),
+        "conan" => ("ConanCenter", decoded_name),
         "vcpkg" => ("vcpkg", decoded_name),
         _ => return None,
     };
@@ -413,7 +469,7 @@ pub fn parse_purl(raw: &str, source: &str) -> Option<Package> {
         source: source.to_string(),
         license: None,
         purl_qualifiers: qualifiers
-            .filter(|_| matches!(ecosystem, "conan" | "vcpkg"))
+            .filter(|_| matches!(ecosystem, "ConanCenter" | "conan" | "vcpkg"))
             .map(str::to_owned),
     })
 }
@@ -474,5 +530,40 @@ mod tests {
             ("Maven", "org.apache.logging.log4j:log4j-core")
         );
         assert_eq!(pkgs[2].name, "@types/node");
+    }
+
+    #[test]
+    fn packages_from_sbom_extracts_nested_and_licenses() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdx = dir.path().join("app.cdx.json");
+        std::fs::write(
+            &cdx,
+            r#"{
+                "bomFormat": "CycloneDX",
+                "components": [
+                    {
+                        "name": "serde",
+                        "version": "1.0.200",
+                        "purl": "pkg:cargo/serde@1.0.200",
+                        "licenses": [{"expression": "MIT OR Apache-2.0"}],
+                        "components": [
+                            {
+                                "name": "gpl-lib",
+                                "version": "2.0.0",
+                                "purl": "pkg:npm/gpl-lib@2.0.0",
+                                "licenses": [{"license": {"id": "GPL-3.0-only"}}]
+                            }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let pkgs = packages_from_sbom(&cdx).unwrap();
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0].name, "serde");
+        assert_eq!(pkgs[0].license.as_deref(), Some("MIT OR Apache-2.0"));
+        assert_eq!(pkgs[1].name, "gpl-lib");
+        assert_eq!(pkgs[1].license.as_deref(), Some("GPL-3.0-only"));
     }
 }

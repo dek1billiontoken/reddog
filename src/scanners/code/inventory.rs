@@ -28,7 +28,18 @@ impl Package {
     pub fn is_osv_supported(&self) -> bool {
         matches!(
             self.ecosystem,
-            "crates.io" | "npm" | "PyPI" | "Go" | "Packagist" | "RubyGems" | "Maven" | "NuGet"
+            "crates.io"
+                | "npm"
+                | "PyPI"
+                | "Go"
+                | "Packagist"
+                | "RubyGems"
+                | "Maven"
+                | "NuGet"
+                | "Pub"
+                | "Hex"
+                | "SwiftURL"
+                | "ConanCenter"
         ) || self.os_distro().is_some()
     }
 
@@ -87,6 +98,10 @@ impl Package {
             "RubyGems" => ("gem", self.name.clone()),
             "Maven" => ("maven", self.name.replacen(':', "/", 1)),
             "NuGet" => ("nuget", self.name.clone()),
+            "Pub" => ("pub", self.name.clone()),
+            "Hex" => ("hex", self.name.clone()),
+            "SwiftURL" => ("swift", self.name.clone()),
+            "ConanCenter" => ("conan", self.name.clone()),
             "github" => ("github", self.name.clone()),
             other => (other, self.name.clone()),
         };
@@ -130,7 +145,12 @@ fn lockfile_kind(lower: &str) -> Option<LockfileParser> {
         "composer.lock" => composer_lock,
         "gemfile.lock" => gemfile_lock,
         "gradle.lockfile" => gradle_lock,
+        "libs.versions.toml" => gradle_version_catalog,
         "packages.lock.json" => nuget_lock,
+        "pubspec.lock" => pubspec_lock,
+        "package.resolved" => swift_package_resolved,
+        "mix.lock" => mix_lock,
+        "conan.lock" => conan_lock,
         n if n.starts_with("requirements") && n.ends_with(".txt") => requirements,
         _ => return None,
     })
@@ -483,6 +503,238 @@ pub fn collect(roots: &[PathBuf], include_ignored: bool) -> Inventory {
     }
 }
 
+/// Gradle version catalog (`libs.versions.toml`): exact Maven coordinates only.
+fn gradle_version_catalog(text: &str, source: &str) -> Vec<Package> {
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let versions: std::collections::HashMap<&str, &str> = doc
+        .get("versions")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| {
+            let s = v
+                .as_str()
+                .or_else(|| v.as_table()?.get("strictly").and_then(toml::Value::as_str))
+                .or_else(|| v.as_table()?.get("require").and_then(toml::Value::as_str))?;
+            Some((k.as_str(), s.trim()))
+        })
+        .collect();
+
+    let Some(libs) = doc.get("libraries").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in libs.values() {
+        let (coord, ver_raw) = if let Some(s) = entry.as_str() {
+            let mut parts = s.split(':');
+            let (Some(g), Some(a), Some(v)) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            (format!("{g}:{a}"), v.trim().to_string())
+        } else if let Some(t) = entry.as_table() {
+            let coord = if let Some(m) = t.get("module").and_then(toml::Value::as_str) {
+                m.trim().to_string()
+            } else if let (Some(g), Some(n)) = (
+                t.get("group").and_then(toml::Value::as_str),
+                t.get("name").and_then(toml::Value::as_str),
+            ) {
+                format!("{}:{}", g.trim(), n.trim())
+            } else {
+                continue;
+            };
+            let ver = if let Some(v) = t.get("version").and_then(toml::Value::as_str) {
+                v.trim().to_string()
+            } else if let Some(vt) = t.get("version").and_then(toml::Value::as_table) {
+                if let Some(r) = vt.get("ref").and_then(toml::Value::as_str) {
+                    let Some(resolved) = versions.get(r) else {
+                        continue;
+                    };
+                    (*resolved).to_string()
+                } else if let Some(s) = vt
+                    .get("strictly")
+                    .or_else(|| vt.get("require"))
+                    .and_then(toml::Value::as_str)
+                {
+                    s.trim().to_string()
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            (coord, ver)
+        } else {
+            continue;
+        };
+        if !coord.contains(':')
+            || ver_raw.is_empty()
+            || ver_raw.contains(['[', ']', '(', ')', ',', '+', '$', ' '])
+            || ver_raw.ends_with("-SNAPSHOT")
+        {
+            continue;
+        }
+        out.push(pkg("Maven", &coord, &ver_raw, source));
+    }
+    out
+}
+
+/// Dart / Flutter `pubspec.lock` (YAML): extracts hosted packages with exact versions.
+fn pubspec_lock(text: &str, source: &str) -> Vec<Package> {
+    let mut out = Vec::new();
+    let mut in_packages = false;
+    let mut current: Option<String> = None;
+    let mut is_hosted = false;
+    let mut version: Option<String> = None;
+
+    let flush = |out: &mut Vec<Package>,
+                 current: &mut Option<String>,
+                 is_hosted: &mut bool,
+                 version: &mut Option<String>| {
+        if let (Some(name), Some(ver)) = (current.take(), version.take())
+            && *is_hosted
+            && !ver.is_empty()
+        {
+            out.push(pkg("Pub", &name, &ver, source));
+        }
+        *is_hosted = false;
+    };
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start_matches(' ').len();
+        if indent == 0 {
+            flush(&mut out, &mut current, &mut is_hosted, &mut version);
+            in_packages = trimmed == "packages:";
+            continue;
+        }
+        if !in_packages {
+            continue;
+        }
+        if indent == 2 && trimmed.ends_with(':') {
+            flush(&mut out, &mut current, &mut is_hosted, &mut version);
+            let name = trimmed
+                .trim_end_matches(':')
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !name.is_empty() {
+                current = Some(name.to_string());
+            }
+        } else if indent >= 4 && current.is_some() {
+            if let Some(rest) = trimmed.strip_prefix("source:") {
+                let s = rest.trim().trim_matches('"').trim_matches('\'');
+                is_hosted = s == "hosted";
+            } else if let Some(rest) = trimmed.strip_prefix("version:") {
+                let v = rest.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty() {
+                    version = Some(v.to_string());
+                }
+            }
+        }
+    }
+    flush(&mut out, &mut current, &mut is_hosted, &mut version);
+    out
+}
+
+/// Swift Package Manager `Package.resolved` (v1, v2, and v3 JSON).
+fn swift_package_resolved(text: &str, source: &str) -> Vec<Package> {
+    let Ok(doc) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let pins = doc.get("pins").and_then(Value::as_array).or_else(|| {
+        doc.get("object")
+            .and_then(|o| o.get("pins"))
+            .and_then(Value::as_array)
+    });
+    let Some(pins) = pins else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pin in pins {
+        let Some(ver) = pin
+            .get("state")
+            .and_then(|s| s.get("version"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        let raw_loc = pin
+            .get("location")
+            .or_else(|| pin.get("repositoryURL"))
+            .and_then(Value::as_str)
+            .or_else(|| pin.get("identity").and_then(Value::as_str));
+        let Some(loc) = raw_loc else {
+            continue;
+        };
+        let norm = loc
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .trim_end_matches(".git");
+        if !norm.is_empty() {
+            out.push(pkg("SwiftURL", norm, ver, source));
+        }
+    }
+    out
+}
+
+/// Elixir `mix.lock` (`"name": {:hex, :pkg, "1.2.3", ...}`).
+fn mix_lock(text: &str, source: &str) -> Vec<Package> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((_, inner)) = line.split_once("{:hex,") else {
+            continue;
+        };
+        let mut parts = inner.splitn(4, ',').map(str::trim);
+        let Some(pkg_atom) = parts.next() else {
+            continue;
+        };
+        let Some(ver_raw) = parts.next() else {
+            continue;
+        };
+        let name = pkg_atom.trim_start_matches(':').trim_matches('"');
+        let ver = ver_raw.trim_matches('"');
+        if !name.is_empty() && !ver.is_empty() {
+            out.push(pkg("Hex", name, ver, source));
+        }
+    }
+    out
+}
+
+/// Conan v2 `conan.lock` (JSON `requires` / `build_requires` / `python_requires`).
+fn conan_lock(text: &str, source: &str) -> Vec<Package> {
+    let Ok(doc) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in ["requires", "build_requires", "python_requires"] {
+        let Some(arr) = doc.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                continue;
+            };
+            // Format: `name/version[#rrev][@user/channel][%timestamp]`
+            let base = raw.split(['#', '@', '%']).next().unwrap_or("");
+            let Some((name, ver)) = base.split_once('/') else {
+                continue;
+            };
+            if !name.is_empty() && !ver.is_empty() {
+                out.push(pkg("ConanCenter", name, ver, source));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +895,82 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     #[test]
     fn unsupported_files_are_ignored() {
         assert!(parse_lockfile("package.json", "x", "{}").is_none());
+    }
+
+    #[test]
+    fn parses_gradle_version_catalog() {
+        let toml = r#"
+[versions]
+jackson = "2.17.1"
+spring = { strictly = "6.1.8" }
+
+[libraries]
+jackson-databind = { group = "com.fasterxml.jackson.core", name = "jackson-databind", version.ref = "jackson" }
+spring-web = { module = "org.springframework:spring-web", version.ref = "spring" }
+guava = "com.google.guava:guava:33.2.0-jre"
+snap = "com.example:dev:1.0.0-SNAPSHOT"
+"#;
+        let pkgs = gradle_version_catalog(toml, "gradle/libs.versions.toml");
+        assert_eq!(pkgs.len(), 3);
+        assert!(
+            pkgs.iter()
+                .any(|p| p.name == "com.fasterxml.jackson.core:jackson-databind"
+                    && p.version == "2.17.1")
+        );
+        assert!(
+            pkgs.iter()
+                .any(|p| p.name == "org.springframework:spring-web" && p.version == "6.1.8")
+        );
+        assert!(
+            pkgs.iter()
+                .any(|p| p.name == "com.google.guava:guava" && p.version == "33.2.0-jre")
+        );
+    }
+
+    #[test]
+    fn parses_pubspec_swift_mix_and_conan_locks() {
+        let pub_yaml = r#"
+packages:
+  http:
+    dependency: "direct main"
+    source: hosted
+    version: "1.2.1"
+  local_pkg:
+    source: path
+    version: "0.0.1"
+"#;
+        let pub_pkgs = pubspec_lock(pub_yaml, "pubspec.lock");
+        assert_eq!(pub_pkgs.len(), 1);
+        assert_eq!(pub_pkgs[0].ecosystem, "Pub");
+        assert_eq!(pub_pkgs[0].name, "http");
+        assert_eq!(pub_pkgs[0].version, "1.2.1");
+        assert!(pub_pkgs[0].is_osv_supported());
+        assert_eq!(pub_pkgs[0].purl(), "pkg:pub/http@1.2.1");
+
+        let swift_json = r#"{"pins":[{"identity":"swift-nio","location":"https://github.com/apple/swift-nio.git","state":{"version":"2.65.0"}}],"version":2}"#;
+        let swift_pkgs = swift_package_resolved(swift_json, "Package.resolved");
+        assert_eq!(swift_pkgs.len(), 1);
+        assert_eq!(swift_pkgs[0].ecosystem, "SwiftURL");
+        assert_eq!(swift_pkgs[0].name, "github.com/apple/swift-nio");
+        assert_eq!(swift_pkgs[0].version, "2.65.0");
+        assert!(swift_pkgs[0].is_osv_supported());
+
+        let mix = r#"%{
+  "phoenix": {:hex, :phoenix, "1.7.12", "abc123", [:mix], [], "hexpm", "def456"},
+  "plug": {:hex, :plug, "1.15.3", "xyz", [:mix], [], "hexpm", "uvw"},
+}"#;
+        let mix_pkgs = mix_lock(mix, "mix.lock");
+        assert_eq!(mix_pkgs.len(), 2);
+        assert_eq!(mix_pkgs[0].ecosystem, "Hex");
+        assert_eq!(mix_pkgs[0].name, "phoenix");
+        assert_eq!(mix_pkgs[0].version, "1.7.12");
+
+        let conan =
+            r#"{"version":"0.5","requires":["openssl/3.2.1#abc123%1700000000","zlib/1.3.1"]}"#;
+        let conan_pkgs = conan_lock(conan, "conan.lock");
+        assert_eq!(conan_pkgs.len(), 2);
+        assert_eq!(conan_pkgs[0].ecosystem, "ConanCenter");
+        assert_eq!(conan_pkgs[0].name, "openssl");
+        assert_eq!(conan_pkgs[0].version, "3.2.1");
     }
 }

@@ -89,6 +89,33 @@ impl Default for Images {
 /// scanner and to Trivy license results when external engines are enabled.
 /// Names are SPDX identifiers matched case-insensitively by prefix, so
 /// `GPL-3.0` covers `GPL-3.0-only` and `GPL-3.0-or-later` (but not `LGPL-3.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum DistributionModel {
+    #[default]
+    Unspecified,
+    /// Internal use only (never distributed or exposed as a network service to third parties).
+    Internal,
+    /// Hosted / SaaS service accessed over a network by external users.
+    Saas,
+    /// Distributed binary, installer, container image or SDK.
+    Binary,
+    /// Embedded / firmware / hardware device distribution.
+    Embedded,
+}
+
+impl DistributionModel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DistributionModel::Unspecified => "unspecified",
+            DistributionModel::Internal => "internal",
+            DistributionModel::Saas => "saas",
+            DistributionModel::Binary => "binary",
+            DistributionModel::Embedded => "embedded",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LicensePolicy {
@@ -100,6 +127,8 @@ pub struct LicensePolicy {
     /// Built-in: forbidden=high, restricted=medium, reciprocal=low, notice=info.
     /// Trivy: forbidden=critical, restricted=high, reciprocal=medium, notice=low.
     pub min_severity: Severity,
+    /// How this software is distributed; enables context-aware license conflict detection.
+    pub distribution: DistributionModel,
 }
 
 impl Default for LicensePolicy {
@@ -108,6 +137,7 @@ impl Default for LicensePolicy {
             deny: Vec::new(),
             allow: Vec::new(),
             min_severity: Severity::Medium,
+            distribution: DistributionModel::Unspecified,
         }
     }
 }
@@ -272,6 +302,7 @@ mod tests {
             deny: vec!["AGPL-3.0".into(), "GPL-3.0".into()],
             allow: vec!["LGPL".into()],
             min_severity: Severity::Medium,
+            ..LicensePolicy::default()
         };
         assert_eq!(
             p.evaluate("AGPL-3.0-only", Severity::Low).unwrap().0,

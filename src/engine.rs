@@ -28,6 +28,8 @@ pub struct ScanRequest {
     pub images: Vec<String>,
     /// Local `docker save` / OCI layout archives (code/all modes).
     pub image_archives: Vec<PathBuf>,
+    /// Existing CycloneDX/SPDX JSON SBOM files to re-scan (code/all modes).
+    pub sboms: Vec<PathBuf>,
     pub sbom_format: SbomFormat,
     pub ports: String,
     pub authorized: bool,
@@ -60,6 +62,8 @@ pub struct ScanRequest {
     /// Skip third-party scanner engines and run only built-in Rust scanners.
     pub no_external: bool,
     pub git_depth: usize,
+    /// Distribution model override for license conflict analysis.
+    pub distribution: Option<config::DistributionModel>,
 }
 
 impl ScanRequest {
@@ -71,6 +75,7 @@ impl ScanRequest {
             ssh: Vec::new(),
             images: Vec::new(),
             image_archives: Vec::new(),
+            sboms: Vec::new(),
             sbom_format: SbomFormat::Cyclonedx,
             ports: "top".into(),
             authorized: false,
@@ -97,6 +102,7 @@ impl ScanRequest {
             with_external: false,
             no_external: false,
             git_depth: 1000,
+            distribution: None,
         }
     }
 }
@@ -164,8 +170,13 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
     if host_scan && req.targets.is_empty() && req.ssh.is_empty() {
         bail!("host mode needs at least one --target or --ssh");
     }
-    if code_scan && req.paths.is_empty() && req.images.is_empty() && req.image_archives.is_empty() {
-        bail!("code mode needs at least one --path, --image or --image-archive");
+    if code_scan
+        && req.paths.is_empty()
+        && req.images.is_empty()
+        && req.image_archives.is_empty()
+        && req.sboms.is_empty()
+    {
+        bail!("code mode needs at least one --path, --image, --image-archive or --sbom");
     }
     if req.mode != Mode::Network {
         for image in &req.images {
@@ -174,6 +185,11 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         for archive in &req.image_archives {
             if !archive.is_file() {
                 bail!("image archive {} is not a file", archive.display());
+            }
+        }
+        for sbom in &req.sboms {
+            if !sbom.is_file() {
+                bail!("SBOM {} is not a file", sbom.display());
             }
         }
         for p in &req.paths {
@@ -301,7 +317,18 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
         } else {
             Vec::new()
         },
-        license: cfg.license.clone(),
+        sboms: if code_scan {
+            req.sboms.clone()
+        } else {
+            Vec::new()
+        },
+        license: {
+            let mut lp = cfg.license.clone();
+            if let Some(d) = req.distribution {
+                lp.distribution = d;
+            }
+            lp
+        },
         sbom_format: req.sbom_format,
         artifact_dir: out_dir.clone(),
         offline,
@@ -362,6 +389,7 @@ pub async fn execute(req: ScanRequest, cfg: &Config) -> Result<ScanOutput> {
                 .iter()
                 .map(|p| format!("image-archive:{}", p.display())),
         );
+        scope.extend(req.sboms.iter().map(|p| format!("sbom:{}", p.display())));
     }
     if host_scan {
         scope.extend(req.targets.iter().cloned());
