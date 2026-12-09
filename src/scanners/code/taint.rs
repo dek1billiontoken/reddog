@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::taint_eval::{eval_const_bool, eval_const_int, eval_const_str, split_ternary};
 use crate::model::{Category, Finding, Location, Severity, fingerprint};
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -163,7 +164,7 @@ static SOURCE_PY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"request\.(?:args|form|json|values)|\binput\s*\(|sys\.argv").unwrap()
 });
 static SOURCE_JAVA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:getParameter(?:Values|Map|Names)?|getHeaders?|getCookies|getQueryString|getPathInfo)\s*\(|@RequestParam").unwrap()
+    Regex::new(r"\b(?:getParameter(?:Values|Map|Names)?|getHeaders?|getHeaderNames|getCookies|getQueryString|getPathInfo|getInputStream|getReader|getRequestURI|getRequestURL)\s*\(|@RequestParam").unwrap()
 });
 static SOURCE_GO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"r\.URL\.Query\s*\(|\b(?:FormValue|PostFormValue)\s*\(").unwrap());
@@ -172,7 +173,18 @@ static SOURCE_PHP: LazyLock<Regex> =
 static SOURCE_CS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Request\.(?:Query|Form|Headers|Cookies)|\bRequest\[").unwrap());
 static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:\b(?:const|let|var|String|int|auto|final)\s+)?(\$?[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*(?:=|:=|\.=)").unwrap()
+    Regex::new(r"(?:\b(?:const|let|var|auto|final)\s+)?(?:[A-Za-z_][\w$.]*(?:<[^>]+>)?(?:\[\])?\s+)?(\$?[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*(?:=|:=|\.=|\+=)").unwrap()
+});
+static ENHANCED_FOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*for\s*\(\s*(?:final\s+)?[A-Za-z_][\w$.]*(?:<[^>]+>)?(?:\[\])?\s+([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)\s*\)").unwrap()
+});
+static MUTATE_CALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([A-Za-z_]\w*)\.(add|addLast|push|append|put|remove|set)\s*\((.*)\)\s*;?$")
+        .unwrap()
+});
+static COLL_GET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\(\s*[A-Za-z_][\w$.<>\[\]]*\s*\)\s*)*([A-Za-z_]\w*)\.get\s*\(([^)]+)\)\s*;?$")
+        .unwrap()
 });
 static FUNC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^\w$])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(").unwrap()
@@ -185,7 +197,7 @@ static NUM_SAN: LazyLock<Regex> = LazyLock::new(|| {
 });
 static XSS_SAN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:^|[^\w$])(?:encodeURIComponent|htmlspecialchars|htmlentities|escapeHtml|escape|forHtml\w*|HtmlEncode|EscapeString|HTMLEscapeString)\s*\(",
+        r"(?i)(?:^|[^\w$])(?:encodeURIComponent|htmlspecialchars|htmlentities|escapeHtml\w*|htmlEscape|escape|forHtml\w*|encodeForHtml\w*|HtmlEncode|EscapeString|HTMLEscapeString)\s*\(",
     )
     .unwrap()
 });
@@ -302,9 +314,49 @@ fn build_statements(lines: &[(usize, String, String)], lang: Lang) -> Vec<(usize
         let mut depth = paren_delta(&code);
         let mut j = i + 1;
         let starts_sink = SINKS.iter().any(|sink| sink_matches(sink.key, &code, lang));
-        while starts_sink && depth > 0 && j < lines.len() && j - i < MAX_CONTINUATION_LINES {
+        let trim = code.trim();
+        let is_control_hdr = trim.starts_with("if ")
+            || trim.starts_with("if(")
+            || trim.starts_with("else")
+            || trim.starts_with("for ")
+            || trim.starts_with("for(")
+            || trim.starts_with("while ")
+            || trim.starts_with("while(")
+            || trim.starts_with("switch ")
+            || trim.starts_with("switch(")
+            || trim.starts_with("try")
+            || trim.starts_with("catch")
+            || trim.starts_with("finally");
+        let java_multiline = matches!(lang, Lang::Java | Lang::Cs)
+            && !trim.is_empty()
+            && !trim.starts_with('@')
+            && !trim.starts_with("case ")
+            && !trim.starts_with("default:")
+            && !is_decl(trim, lang)
+            && !is_control_hdr
+            && !trim.ends_with(';')
+            && !trim.ends_with('{')
+            && !trim.ends_with('}')
+            && !trim.ends_with(':');
+        while j < lines.len() && j - i < MAX_CONTINUATION_LINES {
+            let need_more = if java_multiline {
+                let ct = code.trim_end();
+                depth > 0 || (!ct.ends_with(';') && !ct.ends_with('{') && !ct.ends_with('}'))
+            } else if is_control_hdr && matches!(lang, Lang::Java | Lang::Cs) {
+                depth > 0
+            } else {
+                starts_sink && depth > 0
+            };
+            if !need_more {
+                break;
+            }
+            let next_t = lines[j].2.trim();
+            if java_multiline && (next_t.is_empty() || next_t == "}" || next_t.starts_with("case "))
+            {
+                break;
+            }
             code.push(' ');
-            code.push_str(&lines[j].2);
+            code.push_str(next_t);
             depth += paren_delta(&lines[j].2);
             j += 1;
         }
@@ -337,21 +389,164 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
     analyze_statements(path, lang, &statements, &fn_summaries)
 }
 
+#[derive(Default)]
+struct JavaAliases {
+    runtime_vars: BTreeSet<String>,
+    pb_vars: BTreeSet<String>,
+    writer_vars: BTreeSet<String>,
+    session_vars: BTreeSet<String>,
+    dirctx_vars: BTreeSet<String>,
+}
+
+impl JavaAliases {
+    fn clear(&mut self) {
+        self.runtime_vars.clear();
+        self.pb_vars.clear();
+        self.writer_vars.clear();
+        self.session_vars.clear();
+        self.dirctx_vars.clear();
+    }
+}
+
+fn find_taint_in_expr(
+    expr: &str,
+    lang: Lang,
+    line_no: usize,
+    vars: &BTreeMap<String, Taint>,
+) -> Option<Taint> {
+    let src = source_expr(expr, lang).map(|s| Taint {
+        source: s,
+        source_line: line_no,
+        safe_for: BTreeSet::new(),
+    });
+    let inherited = vars
+        .iter()
+        .find(|(name, _)| contains_identifier(expr, name, lang))
+        .map(|(_, t)| t.clone());
+    let mut flow = src.or(inherited);
+    if let Some(t) = flow.as_mut() {
+        apply_sanitizers(expr, t);
+    }
+    flow
+}
+
+/// Collect intra-file return-flow summaries: maps each helper function name to
+/// the set of parameter indices whose taint can flow to a live `return` statement.
+fn collect_return_summaries(
+    lang: Lang,
+    statements: &[(usize, String, String)],
+) -> BTreeMap<String, BTreeSet<usize>> {
+    let mut summaries: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let empty_fn = BTreeMap::new();
+    let empty_ret = BTreeMap::new();
+    let mut i = 0;
+    while i < statements.len() {
+        let trim = statements[i].2.trim();
+        if let Some((fname, params)) = parse_fn_signature(trim, lang)
+            && !params.is_empty()
+            && !matches!(
+                fname.as_str(),
+                "doGet" | "doPost" | "doPut" | "doDelete" | "service" | "main"
+            )
+        {
+            // Find the body slice `{ ... }` for this function.
+            let mut depth = brace_delta(&statements[i].2);
+            let mut j = i + 1;
+            while depth <= 0 && j < statements.len() && j - i < 5 {
+                depth += brace_delta(&statements[j].2);
+                j += 1;
+                if depth > 0 {
+                    break;
+                }
+            }
+            if depth > 0 {
+                let body_start = j;
+                while j < statements.len() && depth > 0 {
+                    depth += brace_delta(&statements[j].2);
+                    j += 1;
+                }
+                let body_end = j.saturating_sub(1);
+                if body_end >= body_start {
+                    let mut init_vars = BTreeMap::new();
+                    for (pidx, pname) in params.iter().enumerate() {
+                        init_vars.insert(
+                            pname.clone(),
+                            Taint {
+                                source: format!("__param_{pidx}"),
+                                source_line: statements[i].0,
+                                safe_for: BTreeSet::new(),
+                            },
+                        );
+                    }
+                    let mut ret_params = BTreeSet::new();
+                    let _ = analyze_statements_core(
+                        "",
+                        lang,
+                        &statements[body_start..body_end],
+                        &empty_fn,
+                        &empty_ret,
+                        init_vars,
+                        Some(&mut ret_params),
+                    );
+                    summaries.insert(fname, ret_params);
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    summaries
+}
+
 fn analyze_statements(
     path: &str,
     lang: Lang,
     statements: &[(usize, String, String)],
     fn_summaries: &BTreeMap<String, Vec<(usize, &'static Sink)>>,
 ) -> Vec<Finding> {
-    let mut vars: BTreeMap<String, Taint> = BTreeMap::new();
+    let return_summaries = collect_return_summaries(lang, statements);
+    analyze_statements_core(
+        path,
+        lang,
+        statements,
+        fn_summaries,
+        &return_summaries,
+        BTreeMap::new(),
+        None,
+    )
+}
+
+fn analyze_statements_core(
+    path: &str,
+    lang: Lang,
+    statements: &[(usize, String, String)],
+    fn_summaries: &BTreeMap<String, Vec<(usize, &'static Sink)>>,
+    return_summaries: &BTreeMap<String, BTreeSet<usize>>,
+    mut vars: BTreeMap<String, Taint>,
+    mut collect_returns: Option<&mut BTreeSet<usize>>,
+) -> Vec<Finding> {
+    let mut const_ints: BTreeMap<String, i64> = BTreeMap::new();
+    let mut const_strs: BTreeMap<String, String> = BTreeMap::new();
+    let mut lists: BTreeMap<String, Vec<Option<Taint>>> = BTreeMap::new();
+    let mut maps: BTreeMap<String, BTreeMap<String, Option<Taint>>> = BTreeMap::new();
+    let mut aliases = JavaAliases::default();
     let mut findings = Vec::new();
     let mut brace_depth = 0isize;
     let mut py_indent = 0usize;
+    // Dead-branch tracking for statically-known `if` / `else` and `switch`.
+    let mut skip_until_depth: Option<isize> = None;
+    let mut skip_next_stmt = false;
+    let mut pending_else_dead = false;
+    let mut pending_else_depth: Option<isize> = None;
+    // Active constant `switch`: (switch_brace_depth, target_val, matched_any, in_live_case)
+    let mut active_switch: Option<(isize, i64, bool, bool)> = None;
     // Variables last assigned from a canonicalizing call; a prefix check on
     // anything else is bypassable with `../`.
     let mut normalized: BTreeSet<String> = BTreeSet::new();
     for (idx, stmt) in statements.iter().enumerate() {
-        let (line_no, raw, code) = stmt.clone();
+        let (line_no, raw, orig_code) = stmt.clone();
+        let mut code = orig_code.clone();
         let trim = code.trim();
         let indent = code.len() - code.trim_start().len();
         let boundary = match lang {
@@ -361,46 +556,389 @@ fn analyze_statements(
         };
         if boundary {
             vars.clear();
+            const_ints.clear();
+            const_strs.clear();
+            lists.clear();
+            maps.clear();
+            aliases.clear();
             normalized.clear();
+            skip_until_depth = None;
+            skip_next_stmt = false;
+            pending_else_dead = false;
+            pending_else_depth = None;
+            active_switch = None;
         }
         if lang == Lang::Py && !trim.is_empty() {
             py_indent = indent;
         }
-        let src = source_expr(&code, lang).map(|s| Taint {
-            source: s,
-            source_line: line_no,
-            safe_for: BTreeSet::new(),
-        });
-        let assigned = assignment_target(&code, lang);
-        let inherited = vars
-            .iter()
-            .find(|(name, _)| contains_identifier(&code, name, lang))
-            .map(|(_, t)| t.clone());
-        let mut flow = src.or(inherited);
-        if let Some(t) = flow.as_mut() {
-            apply_sanitizers(&code, t);
+
+        // Handle active dead-branch block skipping.
+        if let Some(target_depth) = skip_until_depth {
+            let next_depth = (brace_depth + brace_delta(&code)).max(0);
+            if next_depth <= target_depth {
+                skip_until_depth = None;
+                // Check `} else {` or `} else stmt;` on the closing brace line
+                if let Some(else_pos) = trim.find("else") {
+                    let after_else = trim[else_pos + 4..].trim();
+                    if !after_else.is_empty() && !after_else.starts_with('{') {
+                        code = after_else.to_string();
+                        brace_depth = next_depth;
+                    } else {
+                        brace_depth = next_depth;
+                        continue;
+                    }
+                } else {
+                    brace_depth = next_depth;
+                    continue;
+                }
+            } else {
+                brace_depth = next_depth;
+                continue;
+            }
         }
+        let trim = code.trim();
+        if skip_next_stmt {
+            skip_next_stmt = false;
+            if trim.starts_with("else") {
+                // previous dead `if` had inline body; this `else` is LIVE
+                let after_else = trim.strip_prefix("else").unwrap_or("").trim();
+                if !after_else.is_empty() && !after_else.starts_with('{') {
+                    code = after_else.to_string();
+                } else {
+                    brace_depth = (brace_depth + brace_delta(&code)).max(0);
+                    continue;
+                }
+            } else {
+                brace_depth = (brace_depth + brace_delta(&code)).max(0);
+                continue;
+            }
+        }
+        let trim = code.trim();
+        // If the `if` branch was statically TRUE, its `else` branch is dead.
+        if pending_else_dead
+            && pending_else_depth.is_none_or(|d| brace_depth <= d)
+            && (trim.starts_with("else") || trim.starts_with("} else"))
+        {
+            pending_else_dead = false;
+            pending_else_depth = None;
+            let after_else = trim
+                .trim_start_matches('}')
+                .trim()
+                .strip_prefix("else")
+                .unwrap_or("")
+                .trim();
+            if after_else.starts_with('{') {
+                skip_until_depth = Some(brace_depth);
+            } else if after_else.is_empty() {
+                skip_next_stmt = true;
+            }
+            // If inline `else bar = param;`, simply skip this statement!
+            brace_depth = (brace_depth + brace_delta(&code)).max(0);
+            continue;
+        } else if pending_else_dead
+            && pending_else_depth.is_none_or(|d| brace_depth <= d)
+            && !trim.is_empty()
+            && !trim.starts_with('}')
+        {
+            pending_else_dead = false;
+            pending_else_depth = None;
+        }
+
+        // Constant `switch (expr)` dispatch
+        if let Some((sw_depth, sw_val, ref mut matched, ref mut live)) = active_switch {
+            let next_depth = (brace_depth + brace_delta(&code)).max(0);
+            if next_depth < sw_depth {
+                active_switch = None;
+            } else if trim.starts_with("case ") {
+                if let Some(colon) = trim.find(':') {
+                    let case_expr = trim[5..colon].trim();
+                    if eval_const_int(case_expr, &const_ints, &const_strs) == Some(sw_val) {
+                        *matched = true;
+                        *live = true;
+                    }
+                    let rest = trim[colon + 1..].trim();
+                    if !*live || rest.is_empty() {
+                        brace_depth = next_depth;
+                        continue;
+                    }
+                    code = rest.to_string();
+                }
+            } else if trim.starts_with("default:") {
+                if !*matched {
+                    *matched = true;
+                    *live = true;
+                }
+                let rest = trim.strip_prefix("default:").unwrap_or("").trim();
+                if !*live || rest.is_empty() {
+                    brace_depth = next_depth;
+                    continue;
+                }
+                code = rest.to_string();
+            } else if trim == "break;" || trim.starts_with("break;") {
+                if *live {
+                    *live = false;
+                }
+                brace_depth = next_depth;
+                continue;
+            } else if !*live {
+                brace_depth = next_depth;
+                continue;
+            }
+        }
+
+        let trim = code.trim();
+        // Check for statically-known `switch (expr) {`
+        if matches!(lang, Lang::Java | Lang::Cs | Lang::Js)
+            && (trim.starts_with("switch ") || trim.starts_with("switch("))
+            && let Some(open) = trim.find('(')
+            && let Some(close) = close_paren(trim, open)
+            && let Some(val) = eval_const_int(&trim[open + 1..close], &const_ints, &const_strs)
+        {
+            let next_depth = (brace_depth + brace_delta(&code)).max(0);
+            active_switch = Some((next_depth, val, false, false));
+            brace_depth = next_depth;
+            continue;
+        }
+
+        // Check for statically-known `if (cond)`
+        if matches!(lang, Lang::Java | Lang::Cs | Lang::Js)
+            && (trim.starts_with("if ") || trim.starts_with("if("))
+            && let Some(open) = trim.find('(')
+            && let Some(close) = close_paren(trim, open)
+            && let Some(cond_val) =
+                eval_const_bool(&trim[open + 1..close], &const_ints, &const_strs)
+        {
+            let after = trim[close + 1..].trim();
+            if cond_val {
+                // `if` branch is LIVE; mark following `else` as dead.
+                pending_else_dead = true;
+                pending_else_depth = Some(brace_depth);
+                if !after.is_empty() && !after.starts_with('{') {
+                    // Inline single-statement `if (cond) bar = "safe";`
+                    code = after.to_string();
+                } else {
+                    brace_depth = (brace_depth + brace_delta(&code)).max(0);
+                    continue;
+                }
+            } else {
+                // `if` branch is DEAD; skip it (and let any following `else` run).
+                if after.starts_with('{') {
+                    skip_until_depth = Some(brace_depth);
+                } else if after.is_empty() {
+                    skip_next_stmt = true;
+                }
+                brace_depth = (brace_depth + brace_delta(&code)).max(0);
+                continue;
+            }
+        }
+
+        let trim = code.trim();
+        // Enhanced-for loop taint propagation: `for (Cookie c : theCookies)`
+        if matches!(lang, Lang::Java)
+            && let Some(caps) = ENHANCED_FOR.captures(trim)
+        {
+            let item = &caps[1];
+            let coll = &caps[2];
+            if let Some(t) = vars.get(coll).cloned() {
+                vars.insert(item.to_string(), t);
+            }
+        }
+
+        // Mutating collection/builder calls: `list.add(x)`, `list.remove(0)`, `map.put("k", v)`, `sb.append(x)`
+        if matches!(lang, Lang::Java | Lang::Cs)
+            && let Some(caps) = MUTATE_CALL.captures(trim)
+        {
+            let recv = caps[1].to_string();
+            let method = &caps[2];
+            let arg_str = caps[3].trim();
+            match method {
+                "add" | "addLast" | "push" => {
+                    let item_taint = find_taint_in_expr(arg_str, lang, line_no, &vars);
+                    if let Some(t) = item_taint.clone() {
+                        vars.insert(recv.clone(), t);
+                    }
+                    lists.entry(recv).or_default().push(item_taint);
+                }
+                "remove" => {
+                    if let Some(i) = eval_const_int(arg_str, &const_ints, &const_strs)
+                        && i >= 0
+                        && let Some(v) = lists.get_mut(&recv)
+                        && (i as usize) < v.len()
+                    {
+                        v.remove(i as usize);
+                        if !v.iter().any(|x| x.is_some()) {
+                            vars.remove(&recv);
+                        }
+                    }
+                }
+                "put" => {
+                    let parts = split_call_args(arg_str);
+                    if parts.len() >= 2 {
+                        let val_taint = find_taint_in_expr(&parts[1], lang, line_no, &vars);
+                        if let Some(t) = val_taint.clone() {
+                            vars.insert(recv.clone(), t);
+                        }
+                        if let Some(key) = eval_const_str(&parts[0], &const_ints, &const_strs) {
+                            maps.entry(recv).or_default().insert(key, val_taint);
+                        }
+                    }
+                }
+                "append" => {
+                    if let Some(t) = find_taint_in_expr(arg_str, lang, line_no, &vars) {
+                        vars.insert(recv, t);
+                    }
+                }
+                "set" => {
+                    let parts = split_call_args(arg_str);
+                    if parts.len() >= 2
+                        && let Some(i) = eval_const_int(&parts[0], &const_ints, &const_strs)
+                        && i >= 0
+                    {
+                        let val_taint = find_taint_in_expr(&parts[1], lang, line_no, &vars);
+                        if let Some(t) = val_taint.clone() {
+                            vars.insert(recv.clone(), t);
+                        }
+                        if let Some(v) = lists.get_mut(&recv)
+                            && (i as usize) < v.len()
+                        {
+                            v[i as usize] = val_taint;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let assigned = assignment_target(&code, lang);
+        // Resolve effective RHS (evaluating constant ternary expressions if present).
+        let raw_rhs = assignment_rhs(&code)
+            .map(|r| r.split(';').next().unwrap_or(r).trim())
+            .unwrap_or("");
+        let effective_rhs: &str = if assigned.is_some() {
+            if let Some((cond, t_expr, f_expr)) = split_ternary(raw_rhs) {
+                match eval_const_bool(cond, &const_ints, &const_strs) {
+                    Some(true) => t_expr,
+                    Some(false) => f_expr,
+                    None => raw_rhs,
+                }
+            } else {
+                raw_rhs
+            }
+        } else {
+            &code
+        };
+
+        // Track Java receiver aliases (`Runtime r = Runtime.getRuntime()`, `PrintWriter out = response.getWriter()`, etc.)
+        if lang == Lang::Java
+            && let Some(ref name) = assigned
+        {
+            if effective_rhs.contains("Runtime.getRuntime()") {
+                aliases.runtime_vars.insert(name.clone());
+            }
+            if effective_rhs.contains("new ProcessBuilder") || code.contains("ProcessBuilder ") {
+                aliases.pb_vars.insert(name.clone());
+            }
+            if effective_rhs.contains("getWriter()") {
+                aliases.writer_vars.insert(name.clone());
+            }
+            if effective_rhs.contains("getSession()") {
+                aliases.session_vars.insert(name.clone());
+            }
+            if code.contains("DirContext ") || effective_rhs.contains("DirContext") {
+                aliases.dirctx_vars.insert(name.clone());
+            }
+        }
+
+        let mut flow = find_taint_in_expr(effective_rhs, lang, line_no, &vars);
+
+        // Intra-file return-value summary override: if RHS calls a summarized helper `fn(a0, a1)`,
+        // only propagate taint from argument positions that actually reach a live `return`.
+        let mut ret_summary_resolved = false;
+        if assigned.is_some() && !return_summaries.is_empty() {
+            for (fname, ret_params) in return_summaries {
+                let needle = format!("{fname}(");
+                if let Some(open) = call_open(effective_rhs, &needle) {
+                    let args_str = balanced_args(effective_rhs, open);
+                    let call_args = split_call_args(&args_str);
+                    let mut helper_taint = None;
+                    for &pidx in ret_params {
+                        if let Some(arg_expr) = call_args.get(pidx)
+                            && let Some(t) = find_taint_in_expr(arg_expr, lang, line_no, &vars)
+                        {
+                            helper_taint = Some(t);
+                            break;
+                        }
+                    }
+                    flow = helper_taint;
+                    ret_summary_resolved = true;
+                    break;
+                }
+            }
+        }
+
+        // Index/key-sensitive collection read override: `bar = valuesList.get(1)` or `bar = map.get("keyA")`
+        let mut coll_resolved = false;
+        if assigned.is_some()
+            && let Some(caps) = COLL_GET.captures(effective_rhs)
+        {
+            let coll = &caps[1];
+            let key_expr = caps[2].trim();
+            if let Some(v) = lists.get(coll)
+                && let Some(i) = eval_const_int(key_expr, &const_ints, &const_strs)
+                && i >= 0
+                && (i as usize) < v.len()
+            {
+                flow = v[i as usize].clone();
+                coll_resolved = true;
+            } else if let Some(m) = maps.get(coll)
+                && let Some(k) = eval_const_str(key_expr, &const_ints, &const_strs)
+                && let Some(entry) = m.get(&k)
+            {
+                flow = entry.clone();
+                coll_resolved = true;
+            }
+        }
+
         if let Some(name) = assigned {
+            // Update constant-propagation maps.
+            if let Some(iv) = eval_const_int(effective_rhs, &const_ints, &const_strs) {
+                const_ints.insert(name.clone(), iv);
+                const_strs.remove(&name);
+            } else if let Some(sv) = eval_const_str(effective_rhs, &const_ints, &const_strs) {
+                const_strs.insert(name.clone(), sv);
+                const_ints.remove(&name);
+            } else {
+                const_ints.remove(&name);
+                const_strs.remove(&name);
+            }
             // The result of a sink call (rows from a query, output of a command,
             // a deserialized object) is reported at the sink; it is data from
             // another system, not the request, so it does not carry the taint.
             // Likewise a value looked up in a fixed collection by a tainted key.
-            let rhs = assignment_rhs(&code)
-                .map(|rhs| rhs.split(';').next().unwrap_or(rhs))
-                .unwrap_or("");
-            // A source read such as Go's `r.URL.Query().Get("id")` can look like
-            // a sink call (`Query(`); reading the request is never laundering.
-            let laundered = (source_expr(rhs, lang).is_none()
-                && SINKS.iter().any(|sink| sink_matches(sink.key, rhs, lang)))
-                || lookup_rhs(&code, lang, &vars);
-            if NORMALIZE.is_match(rhs) {
+            let is_known_coll = COLL_GET
+                .captures(effective_rhs)
+                .is_some_and(|c| lists.contains_key(&c[1]) || maps.contains_key(&c[1]));
+            let laundered = !coll_resolved
+                && !ret_summary_resolved
+                && ((source_expr(effective_rhs, lang).is_none()
+                    && SINKS.iter().any(|sink| {
+                        sink_matches_with_aliases(sink.key, effective_rhs, lang, &aliases)
+                    }))
+                    || (!is_known_coll && lookup_rhs(&code, lang, &vars)));
+            if NORMALIZE.is_match(effective_rhs) {
                 normalized.insert(name.clone());
             } else {
                 normalized.remove(&name);
             }
+            let is_conditional_inline =
+                trim.starts_with("if ") || trim.starts_with("if(") || trim.starts_with("else if");
             match flow.clone() {
                 Some(t) if !laundered => {
                     vars.insert(name, t);
+                }
+                _ if is_conditional_inline => {
+                    // A non-constant `if (param == null) param = "";` only overwrites on one branch;
+                    // preserve taint from the other branch.
                 }
                 _ => {
                     vars.remove(&name);
@@ -418,12 +956,27 @@ fn analyze_statements(
                 t.safe_for.insert("path");
             }
         }
+        if let Some(ret_out) = collect_returns.as_deref_mut() {
+            if let Some(ret_expr) = trim.strip_prefix("return ") {
+                let ret_expr = ret_expr.trim_end_matches(';').trim();
+                for (vname, vt) in &vars {
+                    if contains_identifier(ret_expr, vname, lang)
+                        && let Some(idx_str) = vt.source.strip_prefix("__param_")
+                        && let Ok(pidx) = idx_str.parse::<usize>()
+                    {
+                        ret_out.insert(pidx);
+                    }
+                }
+            }
+            brace_depth = (brace_depth + brace_delta(&code)).max(0);
+            continue;
+        }
         if raw.contains("reddog:ignore") {
             brace_depth += brace_delta(&code);
             continue;
         }
         for sink in SINKS {
-            if !sink_matches(sink.key, &code, lang) {
+            if !sink_matches_with_aliases(sink.key, &code, lang, &aliases) {
                 continue;
             }
             let args = sink_arguments(sink.key, &code, lang);
@@ -1141,6 +1694,10 @@ const JS_COMMAND: &[&str] = &[
 ];
 
 fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
+    sink_matches_with_aliases(k, s, l, &JavaAliases::default())
+}
+
+fn sink_matches_with_aliases(k: &str, s: &str, l: Lang, aliases: &JavaAliases) -> bool {
     let function = |names: &[&str]| {
         FUNC.captures_iter(s).any(|c| {
             c.get(1).is_some_and(|m| {
@@ -1191,7 +1748,18 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
                 "executeQuery",
                 "executeUpdate",
                 "prepare",
-            ]) || s.contains("SqlCommand(")
+                "prepareCall",
+                "prepareStatement",
+                "addBatch",
+                "batchUpdate",
+                "queryForObject",
+                "queryForList",
+                "queryForMap",
+                "queryForRowSet",
+                "queryForInt",
+                "queryForLong",
+            ]) || (l == Lang::Java && s.contains("JDBCtemplate") && exact(&["update"]))
+                || s.contains("SqlCommand(")
         }
         "command" => match l {
             Lang::Py => {
@@ -1208,8 +1776,19 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
             Lang::Js => js_command_call(s),
             Lang::Php => function(&["exec", "system", "shell_exec", "passthru"]) || s.contains('`'),
             Lang::Java => {
-                (s.contains("Runtime.getRuntime") && !direct("exec("))
-                    || (s.contains("ProcessBuilder(") && !direct("ProcessBuilder("))
+                let runtime_exec = (s.contains("Runtime.getRuntime")
+                    || aliases
+                        .runtime_vars
+                        .iter()
+                        .any(|v| s.contains(&format!("{v}.exec("))))
+                    && !direct("exec(");
+                let pb_cmd = (s.contains("ProcessBuilder(") && !direct("ProcessBuilder("))
+                    || (aliases
+                        .pb_vars
+                        .iter()
+                        .any(|v| s.contains(&format!("{v}.command(")))
+                        && !direct("command("));
+                runtime_exec || pb_cmd
             }
             Lang::Cs => s.contains("Process.Start(") && !direct("Process.Start("),
             Lang::Go => s.contains("exec.Command(") && !direct("exec.Command("),
@@ -1220,11 +1799,23 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
                 "readFileSync",
                 "open",
                 "File",
+                "FileInputStream",
+                "FileOutputStream",
+                "FileReader",
+                "FileWriter",
+                "RandomAccessFile",
                 "createReadStream",
                 "ReadAllBytes",
                 "ReadAllText",
                 "OpenRead",
-            ]) || php_reader(&["file_get_contents", "readfile"]) == Some(true)
+            ]) || (l == Lang::Java
+                && (s.contains("Paths.get(")
+                    || s.contains("Path.of(")
+                    || s.contains("Files.read")
+                    || s.contains("Files.write")
+                    || s.contains("Files.newInputStream(")
+                    || s.contains("Files.newOutputStream(")))
+                || php_reader(&["file_get_contents", "readfile"]) == Some(true)
         }
         "ssrf" => {
             function(&[
@@ -1253,8 +1844,30 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
                 s.trim_start().starts_with("echo ") || s.trim_start().starts_with("print ")
             }
             Lang::Java => {
-                s.contains("response.getWriter().write(")
-                    || s.contains("response.getWriter().print(")
+                let gw = s.contains("getWriter()")
+                    && [
+                        ".write(",
+                        ".print(",
+                        ".println(",
+                        ".format(",
+                        ".printf(",
+                        ".append(",
+                    ]
+                    .iter()
+                    .any(|m| s.contains(m));
+                let wv = aliases.writer_vars.iter().any(|v| {
+                    [
+                        ".write(",
+                        ".print(",
+                        ".println(",
+                        ".format(",
+                        ".printf(",
+                        ".append(",
+                    ]
+                    .iter()
+                    .any(|m| s.contains(&format!("{v}{m}")))
+                });
+                gw || wv
             }
             Lang::Cs => s.contains("Response.Write("),
             Lang::Py => {
@@ -1305,15 +1918,29 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
         "ldap" => {
             l == Lang::Java
                 && s.contains(".search(")
-                && (s.contains("filter") || s.contains("uid=") || s.contains("cn="))
+                && (s.contains("filter")
+                    || s.contains("uid=")
+                    || s.contains("cn=")
+                    || s.contains("SearchControls")
+                    || aliases
+                        .dirctx_vars
+                        .iter()
+                        .any(|v| s.contains(&format!("{v}.search("))))
         }
         "xpath" => {
+            let sl = s.to_ascii_lowercase();
             l == Lang::Java
                 && (s.contains(".evaluate(") || s.contains(".compile("))
-                && (s.contains("xp") || s.contains("XPath") || s.contains("expression"))
+                && (sl.contains("xpath") || sl.contains("xp.") || sl.contains("expression"))
         }
         "trustbound" => {
-            l == Lang::Java && s.contains("getSession()") && s.contains(".setAttribute(")
+            l == Lang::Java
+                && s.contains(".setAttribute(")
+                && (s.contains("getSession()")
+                    || aliases
+                        .session_vars
+                        .iter()
+                        .any(|v| s.contains(&format!("{v}.setAttribute("))))
         }
         _ => false,
     }
@@ -1332,13 +1959,19 @@ fn sink_arguments(k: &str, s: &str, l: Lang) -> String {
     {
         return balanced_args(s, i + "Response.Write".len());
     }
-    if k == "xss"
-        && l == Lang::Java
-        && let Some(i) = s
-            .find("response.getWriter().write(")
-            .or_else(|| s.find("response.getWriter().print("))
-    {
-        return balanced_args(s, i + "response.getWriter().".len() + 5);
+    if k == "xss" && l == Lang::Java {
+        for call in [
+            ".println(",
+            ".printf(",
+            ".format(",
+            ".append(",
+            ".write(",
+            ".print(",
+        ] {
+            if let Some(i) = s.find(call) {
+                return balanced_args(s, i + call.len() - 1);
+            }
+        }
     }
     if k == "xss" && l == Lang::Py {
         return s.to_string();
@@ -1361,6 +1994,17 @@ fn sink_arguments(k: &str, s: &str, l: Lang) -> String {
             "executeQuery",
             "executeUpdate",
             "prepare",
+            "prepareCall",
+            "prepareStatement",
+            "addBatch",
+            "batchUpdate",
+            "queryForObject",
+            "queryForList",
+            "queryForMap",
+            "queryForRowSet",
+            "queryForInt",
+            "queryForLong",
+            "update",
             "SqlCommand",
         ][..],
         "command" => match l {
@@ -1368,6 +2012,7 @@ fn sink_arguments(k: &str, s: &str, l: Lang) -> String {
             Lang::Js => JS_COMMAND,
             _ => &[
                 "exec",
+                "command",
                 "system",
                 "shell_exec",
                 "passthru",
@@ -1381,6 +2026,17 @@ fn sink_arguments(k: &str, s: &str, l: Lang) -> String {
             "readFileSync",
             "open",
             "File",
+            "FileInputStream",
+            "FileOutputStream",
+            "FileReader",
+            "FileWriter",
+            "RandomAccessFile",
+            "Paths.get",
+            "Path.of",
+            "newInputStream",
+            "newOutputStream",
+            "readAllBytes",
+            "readString",
             "createReadStream",
             "ReadAllBytes",
             "ReadAllText",
@@ -1456,6 +2112,9 @@ fn close_paren(s: &str, open: usize) -> Option<usize> {
 }
 fn parameterized(full: &str, args: &str, l: Lang) -> bool {
     if l == Lang::Php && full.contains("prepare(") {
+        return plain_first_arg(args);
+    }
+    if l == Lang::Java && (full.contains("prepareStatement(") || full.contains("prepareCall(")) {
         return plain_first_arg(args);
     }
     // PDO: `$stmt->execute([$id])` binds values to an already prepared query.
@@ -1981,6 +2640,118 @@ function getUser(req, res) {
                 .iter()
                 .any(|f| f.rule_id == "taint.js.sqli" && f.description.contains("interprocedural")),
             "expected cross-file interprocedural sqli finding, got: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn prunes_dead_constant_branches_and_ternary() {
+        let safe_code = r#"
+class S {
+    void doPost(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String param = request.getParameter("q");
+        if (param == null) param = "";
+        int num = 86;
+        String bar;
+        if ((7 * 42) - num > 200) bar = "safe_const";
+        else bar = param;
+        Runtime r = Runtime.getRuntime();
+        r.exec("echo " + bar);
+    }
+}
+"#;
+        assert!(
+            ids("Safe.java", safe_code).is_empty(),
+            "dead else branch should not taint bar"
+        );
+
+        let vuln_code = r#"
+class V {
+    void doPost(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String param = request.getParameter("q");
+        if (param == null) param = "";
+        int num = 106;
+        String bar = (7 * 42) - num > 200 ? "safe" : param;
+        Runtime r = Runtime.getRuntime();
+        r.exec("echo " + bar);
+    }
+}
+"#;
+        // (7 * 42) - 106 == 188 <= 200 -> false branch (`param`) is live!
+        assert!(
+            ids("Vuln.java", vuln_code).contains(&"taint.java.command-injection".to_string()),
+            "false ternary branch should propagate taint"
+        );
+
+        let vuln_live = r#"
+class V2 {
+    void doPost(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String param = request.getParameter("q");
+        if (param == null) param = "";
+        int num = 106;
+        String bar = (7 * 18) + num < 200 ? "safe" : param;
+        Runtime r = Runtime.getRuntime();
+        r.exec("echo " + bar);
+    }
+}
+"#;
+        assert!(
+            ids("Vuln2.java", vuln_live).contains(&"taint.java.command-injection".to_string()),
+            "live ternary branch should propagate taint"
+        );
+    }
+
+    #[test]
+    fn tracks_index_sensitive_list_and_key_sensitive_map() {
+        let code = r#"
+class Coll {
+    void doPost(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String param = request.getParameter("q");
+        java.util.List<String> list = new java.util.ArrayList<String>();
+        list.add("safe");
+        list.add(param);
+        list.add("moresafe");
+        list.remove(0);
+        String safeItem = list.get(1);
+        response.getWriter().println(safeItem);
+
+        java.util.HashMap<String, Object> m = new java.util.HashMap<String, Object>();
+        m.put("a", "const");
+        m.put("b", param);
+        String safeVal = (String) m.get("a");
+        response.getWriter().println(safeVal);
+    }
+}
+"#;
+        assert!(
+            ids("Coll.java", code).is_empty(),
+            "safe list index and safe map key must not trigger XSS"
+        );
+    }
+
+    #[test]
+    fn summarizes_intra_file_helper_return_values() {
+        let code = r#"
+class HelperFlow {
+    void doPost(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String param = request.getParameter("q");
+        String bar = new Inner().sanitize(request, param);
+        java.sql.Statement st = db.createStatement();
+        st.executeUpdate("SELECT * FROM t WHERE x='" + bar + "'");
+    }
+    private class Inner {
+        public String sanitize(HttpServletRequest request, String param) {
+            int n = 86;
+            String out;
+            if ((7 * 42) - n > 200) out = "const";
+            else out = param;
+            return out;
+        }
+    }
+}
+"#;
+        assert!(
+            ids("HelperFlow.java", code).is_empty(),
+            "helper returning constant must not taint caller"
         );
     }
 }

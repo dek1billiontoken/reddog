@@ -17,6 +17,7 @@ pub mod sast;
 pub mod sbom;
 pub mod secrets;
 pub mod taint;
+mod taint_eval;
 mod vendored;
 pub mod walk;
 
