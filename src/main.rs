@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod ai_review;
 mod bench;
 mod callgraph;
@@ -13,6 +15,7 @@ mod reachability;
 mod report;
 mod runner;
 mod scanners;
+mod self_check;
 mod trend;
 mod triage;
 mod vex;
@@ -57,6 +60,17 @@ enum Command {
     Console(console::ConsoleArgs),
     /// Serve the read-only web dashboard for saved JSON reports.
     Web(web::WebArgs),
+    /// Verify reddog's own binary integrity (SHA-256) and file permissions.
+    SelfCheck {
+        /// Extra policy/config files to verify permissions and SHA-256 for (repeatable).
+        #[arg(long = "config", value_name = "PATH")]
+        configs: Vec<PathBuf>,
+        /// Expected SHA-256 hex digest of the reddog binary (or REDDOG_SELF_SHA256).
+        #[arg(long, value_name = "HEX")]
+        expect_sha256: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show which scanners can run on this machine (local binary or Docker).
     Doctor {
         #[arg(long)]
@@ -395,6 +409,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Web(args) => {
             console::serve_web(args).await?;
             Ok(ExitCode::Ok)
+        }
+        Command::SelfCheck {
+            configs,
+            expect_sha256,
+            json,
+        } => {
+            let exp = expect_sha256.or_else(|| std::env::var("REDDOG_SELF_SHA256").ok());
+            self_check::run(&configs, exp.as_deref(), json)
         }
         Command::Doctor { json } => {
             let report = doctor(DockerMode::Auto).await;
