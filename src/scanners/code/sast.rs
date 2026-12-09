@@ -518,9 +518,32 @@ pub fn scan_text(path: &str, text: &str) -> Vec<Finding> {
     }
 
     let mut out = Vec::new();
+    let mut in_py_docstring: Option<&'static str> = None;
     for (idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim_end_matches('\r');
         let trimmed = line.trim_start();
+        if lang == Language::Python {
+            if let Some(delim) = in_py_docstring {
+                if line.contains(delim) {
+                    in_py_docstring = None;
+                }
+                continue;
+            }
+            let doc_body = trimmed.strip_prefix('r').unwrap_or(trimmed);
+            let py_delim = if doc_body.starts_with("\"\"\"") {
+                Some("\"\"\"")
+            } else if doc_body.starts_with("'''") {
+                Some("'''")
+            } else {
+                None
+            };
+            if let Some(delim) = py_delim {
+                if doc_body.matches(delim).count() == 1 {
+                    in_py_docstring = Some(delim);
+                }
+                continue;
+            }
+        }
         if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
             continue;
         }
@@ -680,6 +703,23 @@ mod tests {
                 "$pdo->query(\"SELECT * FROM users WHERE id = $id\");\n"
             )
             .contains(&"sast.php-sql-injection".to_string())
+        );
+    }
+
+    #[test]
+    fn python_docstrings_do_not_trigger_django_debug() {
+        let doc = r#""""
+Example config:
+
+    DEBUG = True
+    SECRET_KEY = 'dev'
+"""
+DEBUG = False
+"#;
+        assert!(
+            scan_text("config.py", doc).is_empty(),
+            "{:?}",
+            scan_text("config.py", doc)
         );
     }
 
