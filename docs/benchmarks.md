@@ -67,3 +67,20 @@ cargo run --locked -- bench --manifest bench/corpus.toml
 - ค่าที่ได้จากการ lookup ในตารางหรือผลลัพธ์ของ sink ถือว่าไม่ปนเปื้อนแล้ว
 
 กลับไป [README](../README.md)
+
+## Independent Baseline: OWASP BenchmarkJava v1.2 (2,740 test cases)
+
+Measured with `reddog scan --mode code --offline` (Native Rust SAST + Taint engine only, `by_origin.native = 174`) against the official [OWASP BenchmarkJava v1.2](https://github.com/OWASP-Benchmark/BenchmarkJava) `expectedresults-1.2.csv` on 2026-12-09:
+
+| Category | CWE | TP | FN | FP | TN | TPR | FPR | Youden (TPR − FPR) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `hash` | 328 | 28 | 101 | 0 | 107 | 21.7% | 0.0% | 21.7% |
+| `xss` | 79 | 37 | 209 | 13 | 196 | 15.0% | 6.2% | 8.8% |
+| `pathtraver` | 22 | 20 | 113 | 14 | 121 | 15.0% | 10.4% | 4.7% |
+| `sqli` | 89 | 36 | 236 | 22 | 210 | 13.2% | 9.5% | 3.8% |
+| `cmdi` | 78 | 4 | 122 | 0 | 125 | 3.2% | 0.0% | 3.2% |
+| `crypto` / `weakrand` / `ldapi` / `xpathi` / `securecookie` / `trustbound` | — | 0 | 509 | 0 | 517 | 0.0% | 0.0% | 0.0% |
+| **Overall** | — | **125** | **1290** | **49** | **1276** | **8.8%** | **3.7%** | **5.1%** |
+
+- **Precision:** `71.8%` (`125 / 174`), **FPR:** `3.7%`, **F1:** `0.157`, **OWASP Score (Youden's J):** `5.1%`.
+- **Takeaway:** False positive rate is already low (`3.7%`), while recall on Java benchmark patterns (`8.8%`) is the primary gap to close via Tree-sitter AST/CFG analysis and additional Java CWE rules (`CWE-327`, `CWE-330`, `CWE-614`, `CWE-90`, `CWE-643`).
