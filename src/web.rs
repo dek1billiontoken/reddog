@@ -15,6 +15,9 @@ pub struct WebArgs {
     /// Address and port for the read-only report viewer.
     #[arg(long, default_value = "127.0.0.1:3000")]
     pub bind: SocketAddr,
+    /// Directory holding saved `<scan-id>/reddog-report.json` reports to list in the viewer.
+    #[arg(long, default_value = "reddog-reports")]
+    pub reports_dir: std::path::PathBuf,
 }
 
 pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {

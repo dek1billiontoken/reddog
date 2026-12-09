@@ -26,7 +26,7 @@ const BODY_LIMIT: usize = 16 * 1024;
 #[derive(Args)]
 pub struct ConsoleArgs {
     /// The source directory permitted for this console session.
-    #[arg(short, long)]
+    #[arg(short, long, default_value = ".")]
     path: PathBuf,
     /// Confirm that you are authorized to scan this directory.
     #[arg(long)]
@@ -61,7 +61,7 @@ pub async fn serve_web(args: WebArgs) -> Result<()> {
         .context("bind read-only report dashboard")?;
     let page = web::render(None);
     eprintln!("reddog web: http://{}", listener.local_addr()?);
-    serve_http(listener, &page, None).await
+    serve_http(listener, &page, None, Some(&args.reports_dir)).await
 }
 
 pub async fn serve(args: ConsoleArgs) -> Result<()> {
@@ -94,16 +94,21 @@ pub async fn serve(args: ConsoleArgs) -> Result<()> {
         scan_slot: Semaphore::new(1),
     };
     eprintln!("reddog console: {}", state.origin);
-    serve_http(listener, &state.page, Some(&state)).await
+    serve_http(listener, &state.page, Some(&state), None).await
 }
 
-async fn serve_http(listener: TcpListener, page: &str, console: Option<&Console>) -> Result<()> {
+async fn serve_http(
+    listener: TcpListener,
+    page: &str,
+    console: Option<&Console>,
+    reports_dir: Option<&std::path::Path>,
+) -> Result<()> {
     let mut connections = FuturesUnordered::new();
     loop {
         tokio::select! {
             accepted = listener.accept(), if connections.len() < 16 => {
                 let (stream, _) = accepted?;
-                connections.push(handle(stream, page, console));
+                connections.push(handle(stream, page, console, reports_dir));
             }
             _ = connections.next(), if !connections.is_empty() => {}
         }
@@ -220,7 +225,12 @@ async fn json_response(
     .await
 }
 
-async fn handle(mut stream: TcpStream, page: &str, console: Option<&Console>) -> Result<()> {
+async fn handle(
+    mut stream: TcpStream,
+    page: &str,
+    console: Option<&Console>,
+    reports_dir: Option<&std::path::Path>,
+) -> Result<()> {
     let read = timeout(IO_TIMEOUT, read_head(&mut stream)).await?;
     let (head, mut body) = read.unwrap_or_default();
     let request = std::str::from_utf8(&head)
@@ -279,6 +289,41 @@ async fn handle(mut stream: TcpStream, page: &str, console: Option<&Console>) ->
             .map(|(_, v)| *v)
             .unwrap_or("")
     };
+    let ro_dir = console.map(|c| c.session.out_dir.as_path()).or(reports_dir);
+    if request.method == "GET"
+        && console.is_none()
+        && let Some(dir) = ro_dir
+    {
+        match route {
+            "/api/reports" => {
+                return json_response(&mut stream, "200 OK", json!(console_api::list_reports(dir)))
+                    .await;
+            }
+            "/api/report" => {
+                return tool(
+                    &mut stream,
+                    console_api::load(dir, param("id")).map(|r| json!(r)),
+                )
+                .await;
+            }
+            "/api/vex" => {
+                return tool(
+                    &mut stream,
+                    console_api::load(dir, param("id"))
+                        .map(|r| crate::vex::build(&r, "reddog web")),
+                )
+                .await;
+            }
+            "/api/diff" => {
+                let result = console_api::load(dir, param("base")).and_then(|b| {
+                    let h = console_api::load(dir, param("head"))?;
+                    Ok(serde_json::to_value(engine::diff(&b, &h))?)
+                });
+                return tool(&mut stream, result).await;
+            }
+            _ => {}
+        }
+    }
     match (request.method, route, console) {
         ("GET", "/api/session", Some(state)) => {
             let s = &state.session;
