@@ -85,6 +85,9 @@ fn collect_report_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
 
 pub fn build_fleet(paths: &[PathBuf], fail_on: Option<Severity>) -> Result<FleetReport> {
     let files = collect_report_files(paths);
+    if files.is_empty() {
+        anyhow::bail!("no reddog-report.json files found in the given paths");
+    }
     let mut repos = Vec::with_capacity(files.len());
     let mut by_severity: BTreeMap<Severity, usize> = BTreeMap::new();
     let mut by_origin: BTreeMap<String, usize> = BTreeMap::new();
@@ -298,5 +301,15 @@ mod tests {
         assert_eq!(fleet.repos_failed, 1);
         assert_eq!(fleet.by_origin.get("native"), Some(&1));
         assert_eq!(fleet.by_origin.get("external"), Some(&1));
+    }
+
+    #[test]
+    fn fails_closed_when_no_reports_found() {
+        let dir = tempdir().unwrap();
+        let err = build_fleet(&[dir.path().to_path_buf()], Some(Severity::High)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no reddog-report.json files found")
+        );
     }
 }
