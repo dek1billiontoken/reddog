@@ -220,23 +220,57 @@ const SHELLS: &[&str] = &[
     "pwsh",
 ];
 
-/// Analyze one source file. Dotted assignment targets are tracked as full names (for example `obj.field`).
-pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
-    let Some(lang) = Lang::of(path) else {
-        return Vec::new();
-    };
-    if text.len() > MAX_FILE_BYTES {
-        return Vec::new();
+type Statement = (usize, String, String);
+type FnSummaries = BTreeMap<String, Vec<(usize, &'static Sink)>>;
+
+/// Analyze multiple source files together, sharing interprocedural function summaries across files of the same language.
+pub fn analyze_project(files: &[(String, String)]) -> Vec<Finding> {
+    let mut parsed: Vec<(&str, Lang, Vec<Statement>)> = Vec::new();
+    let mut by_lang: BTreeMap<&'static str, FnSummaries> = BTreeMap::new();
+
+    for (path, text) in files {
+        let Some(lang) = Lang::of(path) else {
+            continue;
+        };
+        if text.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let lines = lex_lines(text, lang);
+        if lines
+            .iter()
+            .map(|l| l.1.split_whitespace().count())
+            .sum::<usize>()
+            > MAX_TOKENS
+        {
+            continue;
+        }
+        let statements = build_statements(&lines, lang);
+        let file_summaries = collect_fn_summaries(&statements, lang);
+        let lang_map = by_lang.entry(lang.name()).or_default();
+        for (fname, sinks) in file_summaries {
+            let entry = lang_map.entry(fname).or_default();
+            for item in sinks {
+                if !entry
+                    .iter()
+                    .any(|(i, s)| *i == item.0 && s.key == item.1.key)
+                {
+                    entry.push(item);
+                }
+            }
+        }
+        parsed.push((path.as_str(), lang, statements));
     }
-    let lines = lex_lines(text, lang);
-    if lines
-        .iter()
-        .map(|l| l.1.split_whitespace().count())
-        .sum::<usize>()
-        > MAX_TOKENS
-    {
-        return Vec::new();
+
+    let empty = BTreeMap::new();
+    let mut findings = Vec::new();
+    for (path, lang, statements) in parsed {
+        let summaries = by_lang.get(lang.name()).unwrap_or(&empty);
+        findings.extend(analyze_statements(path, lang, &statements, summaries));
     }
+    findings
+}
+
+fn build_statements(lines: &[(usize, String, String)], lang: Lang) -> Vec<(usize, String, String)> {
     let mut statements = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -253,7 +287,38 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
         statements.push((ln, raw, code));
         i = j;
     }
+    statements
+}
+
+/// Analyze one source file. Dotted assignment targets are tracked as full names (for example `obj.field`).
+#[allow(dead_code)]
+pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
+    let Some(lang) = Lang::of(path) else {
+        return Vec::new();
+    };
+    if text.len() > MAX_FILE_BYTES {
+        return Vec::new();
+    }
+    let lines = lex_lines(text, lang);
+    if lines
+        .iter()
+        .map(|l| l.1.split_whitespace().count())
+        .sum::<usize>()
+        > MAX_TOKENS
+    {
+        return Vec::new();
+    }
+    let statements = build_statements(&lines, lang);
     let fn_summaries = collect_fn_summaries(&statements, lang);
+    analyze_statements(path, lang, &statements, &fn_summaries)
+}
+
+fn analyze_statements(
+    path: &str,
+    lang: Lang,
+    statements: &[(usize, String, String)],
+    fn_summaries: &BTreeMap<String, Vec<(usize, &'static Sink)>>,
+) -> Vec<Finding> {
     let mut vars: BTreeMap<String, Taint> = BTreeMap::new();
     let mut findings = Vec::new();
     let mut brace_depth = 0isize;
@@ -381,7 +446,7 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
         }
         // Interprocedural pass: check calls to helper functions whose parameters reach sinks.
         if !fn_summaries.is_empty() && parse_fn_signature(trim, lang).is_none() {
-            for (fname, param_sinks) in &fn_summaries {
+            for (fname, param_sinks) in fn_summaries {
                 let needle = format!("{fname}(");
                 let Some(open) = call_open(&code, &needle) else {
                     continue;
@@ -443,6 +508,10 @@ fn parse_fn_signature(trim: &str, lang: Lang) -> Option<(String, Vec<String>)> {
     let name = match lang {
         Lang::Py => prefix.strip_prefix("def ")?.trim(),
         Lang::Js => {
+            let prefix = prefix
+                .strip_prefix("export default ")
+                .or_else(|| prefix.strip_prefix("export "))
+                .unwrap_or(prefix);
             if let Some(rest) = prefix.strip_prefix("async function ") {
                 rest.trim()
             } else if let Some(rest) = prefix.strip_prefix("function ") {
@@ -1840,6 +1909,38 @@ function handle(req, res) {
         assert!(
             analyze("safe.js", js_tn).is_empty(),
             "parameterized helper must not trigger false positive"
+        );
+    }
+
+    #[test]
+    fn tracks_cross_file_interprocedural_taint() {
+        let files = vec![
+            (
+                "db.js".to_string(),
+                r#"
+export function runUserQuery(userInput) {
+    return db.query("SELECT * FROM users WHERE name = '" + userInput + "'");
+}
+"#
+                .to_string(),
+            ),
+            (
+                "handler.js".to_string(),
+                r#"
+function getUser(req, res) {
+    const q = req.query.name;
+    return runUserQuery(q);
+}
+"#
+                .to_string(),
+            ),
+        ];
+        let findings = analyze_project(&files);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_id == "taint.js.sqli" && f.description.contains("interprocedural")),
+            "expected cross-file interprocedural sqli finding, got: {findings:?}"
         );
     }
 }

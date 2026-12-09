@@ -476,7 +476,21 @@ pub struct Summary {
     pub actionable: usize,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_priority: BTreeMap<Priority, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_origin: BTreeMap<String, usize>,
     pub by_severity: BTreeMap<Severity, usize>,
+}
+
+/// Returns `"external"` for third-party engine adapters and `"native"` for RedDog's own Rust engines.
+pub fn scanner_origin(scanner: &str) -> &'static str {
+    if matches!(
+        scanner,
+        "semgrep" | "trivy" | "gitleaks" | "nmap" | "nuclei"
+    ) {
+        "external"
+    } else {
+        "native"
+    }
 }
 
 impl Summary {
@@ -504,6 +518,9 @@ impl Summary {
                         }
                     }
                     *s.by_severity.entry(f.severity).or_default() += 1;
+                    *s.by_origin
+                        .entry(scanner_origin(&f.scanner).to_string())
+                        .or_default() += 1;
                 }
                 Some(FindingStatus::Suppressed { .. }) => s.suppressed += 1,
                 Some(FindingStatus::Baseline) => s.baseline += 1,

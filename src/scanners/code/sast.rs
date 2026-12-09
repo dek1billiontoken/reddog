@@ -427,7 +427,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
 
 #[allow(dead_code)]
 pub fn scan(roots: &[PathBuf], include_ignored: bool) -> anyhow::Result<Vec<Finding>> {
-    let mut findings = Vec::new();
+    let mut source_files: Vec<(String, String)> = Vec::new();
     for root in roots {
         for path in walk::files(root, include_ignored) {
             let display = walk::display(root, &path);
@@ -435,13 +435,22 @@ pub fn scan(roots: &[PathBuf], include_ignored: bool) -> anyhow::Result<Vec<Find
                 continue;
             }
             if let Some(text) = walk::read_text(&path) {
-                // Source-to-sink data flow complements the line rules.
-                let flows = super::taint::analyze(&display, &text);
-                findings.extend(drop_confirmed(scan_text(&display, &text), &flows));
-                findings.extend(flows);
+                source_files.push((display, text));
             }
         }
     }
+    // Cross-file interprocedural source-to-sink data flow complements line rules.
+    let all_flows = super::taint::analyze_project(&source_files);
+    let mut findings = Vec::new();
+    for (display, text) in &source_files {
+        let file_flows: Vec<&Finding> = all_flows
+            .iter()
+            .filter(|f| matches!(&f.location, Location::File { path, .. } if path == display))
+            .collect();
+        let owned_flows: Vec<Finding> = file_flows.into_iter().cloned().collect();
+        findings.extend(drop_confirmed(scan_text(display, text), &owned_flows));
+    }
+    findings.extend(all_flows);
     Ok(findings)
 }
 
