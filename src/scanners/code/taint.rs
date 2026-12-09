@@ -567,6 +567,18 @@ fn analyze_statements_core(
             pending_else_dead = false;
             pending_else_depth = None;
             active_switch = None;
+            if lang == Lang::Java && collect_returns.is_none() {
+                for (pname, ann) in annotated_java_param_sources(trim) {
+                    vars.insert(
+                        pname,
+                        Taint {
+                            source: ann,
+                            source_line: line_no,
+                            safe_for: BTreeSet::new(),
+                        },
+                    );
+                }
+            }
         }
         if lang == Lang::Py && !trim.is_empty() {
             py_indent = indent;
@@ -1076,6 +1088,43 @@ fn analyze_statements_core(
     findings
 }
 
+const SPRING_TAINT_ANNOTATIONS: &[&str] = &[
+    "@RequestParam",
+    "@PathVariable",
+    "@RequestBody",
+    "@RequestHeader",
+    "@CookieValue",
+    "@MatrixVariable",
+];
+
+/// Extract `(param_name, annotation)` pairs for Spring MVC annotated parameters
+/// on a Java method declaration line.
+fn annotated_java_param_sources(trim: &str) -> Vec<(String, String)> {
+    let Some(open) = trim.find('(') else {
+        return Vec::new();
+    };
+    let Some(close) = close_paren(trim, open) else {
+        return Vec::new();
+    };
+    let params_str = &trim[open + 1..close];
+    let mut out = Vec::new();
+    for raw_p in split_call_args(params_str) {
+        let p = raw_p.trim();
+        let Some(ann) = SPRING_TAINT_ANNOTATIONS.iter().find(|&&a| p.contains(a)) else {
+            continue;
+        };
+        let ident = p
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .trim_end_matches(['[', ']']);
+        if !ident.is_empty() && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            out.push((ident.to_string(), (*ann).to_string()));
+        }
+    }
+    out
+}
+
 /// Extracts `(function_name, parameter_names)` from a function declaration line.
 fn parse_fn_signature(trim: &str, lang: Lang) -> Option<(String, Vec<String>)> {
     let open = trim.find('(')?;
@@ -1115,7 +1164,7 @@ fn parse_fn_signature(trim: &str, lang: Lang) -> Option<(String, Vec<String>)> {
         return None;
     }
     let mut params = Vec::new();
-    for raw_p in params_str.split(',') {
+    for raw_p in split_call_args(params_str) {
         let p = raw_p.trim();
         if p.is_empty() {
             continue;
@@ -2752,6 +2801,57 @@ class HelperFlow {
         assert!(
             ids("HelperFlow.java", code).is_empty(),
             "helper returning constant must not taint caller"
+        );
+    }
+
+    #[test]
+    fn tracks_spring_mvc_annotated_parameter_taint_sources() {
+        let vuln = r#"
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+public class PingController {
+    @GetMapping("/ping")
+    public void runTool(@RequestParam(value = "host", defaultValue = "localhost") String host) throws Exception {
+        Runtime.getRuntime().exec("sh -c ping " + host);
+    }
+
+    @GetMapping("/user/{id}")
+    public void getUser(@PathVariable String id, java.sql.Connection conn) throws Exception {
+        java.sql.Statement st = conn.createStatement();
+        st.executeQuery("SELECT * FROM users WHERE id = '" + id + "'");
+    }
+}
+"#;
+        let found = ids("PingController.java", vuln);
+        assert!(
+            found.contains(&"taint.java.command-injection".to_string()),
+            "@RequestParam should taint command sink, got {found:?}"
+        );
+        assert!(
+            found.contains(&"taint.java.sqli".to_string()),
+            "@PathVariable should taint SQL sink, got {found:?}"
+        );
+
+        let safe = r#"
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+public class SafePingController {
+    @GetMapping("/user/{id}")
+    public void getUser(@PathVariable String id, java.sql.Connection conn, String internalTag) throws Exception {
+        java.sql.PreparedStatement ps = conn.prepareStatement("SELECT * FROM users WHERE id = ?");
+        ps.setString(1, id);
+        ps.executeQuery();
+        java.sql.Statement st = conn.createStatement();
+        st.executeQuery("SELECT * FROM tags WHERE name = '" + internalTag + "'");
+    }
+}
+"#;
+        let safe_found = ids("SafePingController.java", safe);
+        assert!(
+            safe_found.is_empty(),
+            "PreparedStatement and unannotated internal parameter must be safe, got {safe_found:?}"
         );
     }
 }

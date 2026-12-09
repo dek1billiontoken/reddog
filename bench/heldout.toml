@@ -1,0 +1,60 @@
+[[fixture]]
+name = "heldout-java-vuln"
+path = "heldout/java-vuln"
+scanners = ["sast"]
+
+[[fixture.expect]]
+rule_id = "taint.java.sqli"
+path = "InvoiceController.java"
+
+[[fixture.expect]]
+rule_id = "taint.java.xss"
+path = "InvoiceController.java"
+
+[[fixture.expect]]
+rule_id = "taint.java.command-injection"
+path = "InvoiceController.java"
+
+[[fixture]]
+name = "heldout-java-safe"
+path = "heldout/java-safe"
+scanners = ["sast"]
+expect = []
+
+[[fixture]]
+name = "heldout-py-vuln"
+path = "heldout/py-vuln"
+scanners = ["sast"]
+
+[[fixture.expect]]
+rule_id = "taint.py.sqli"
+path = "app.py"
+
+[[fixture.expect]]
+rule_id = "taint.py.command-injection"
+path = "app.py"
+
+[[fixture]]
+name = "heldout-py-safe"
+path = "heldout/py-safe"
+scanners = ["sast"]
+expect = []
+
+[[fixture]]
+name = "heldout-js-vuln"
+path = "heldout/js-vuln"
+scanners = ["sast"]
+
+[[fixture.expect]]
+rule_id = "taint.js.sqli"
+path = "server.js"
+
+[[fixture.expect]]
+rule_id = "taint.js.path-traversal"
+path = "server.js"
+
+[[fixture]]
+name = "heldout-js-safe"
+path = "heldout/js-safe"
+scanners = ["sast"]
+expect = []
