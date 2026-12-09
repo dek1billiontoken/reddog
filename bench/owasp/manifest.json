@@ -3,27 +3,32 @@
     "name": "OWASP BenchmarkJava",
     "version": "1.2",
     "repository": "https://github.com/OWASP-Benchmark/BenchmarkJava",
+    "pinned_commit": "cf1a3e951c25e07dee587d5d6f5474f22f81928c",
+    "actual_commit": "cf1a3e951c25e07dee587d5d6f5474f22f81928c",
     "test_cases": 2740,
     "expected_results_file": "expectedresults-1.2.csv",
     "expected_results_sha256": "1809f6a690c6cf7dd6685df6ebe2eef8fe3ca93d19a7ca0ce45987ca4f5d78e1"
   },
   "scanners": {
     "reddog_native": {
-      "version": "0.6.1",
+      "version": "0.6.2",
+      "binary_sha256": "561f3269c1e4dcbab1863ed191b1c31fb640ea8a8b0b870fd9952bb3fe52e6f7",
       "mode": "code",
-      "only": ["sast"],
+      "only": [
+        "sast"
+      ],
       "offline": true,
       "external_engines": false
     },
     "semgrep_ce": {
       "version": "1.188.0",
       "ruleset": "p/java",
-      "rules_count": 60
+      "ruleset_sha256": "none"
     },
     "opengrep": {
-      "version": "2.1.0",
+      "version": "1.16.4",
       "ruleset": "p/java",
-      "rules_count": 60
+      "ruleset_sha256": "none"
     }
   }
 }

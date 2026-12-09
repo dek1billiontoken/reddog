@@ -1,239 +1,648 @@
 {
+  "dataset": {
+    "expected_file": "expectedresults-1.2.csv",
+    "expected_sha256": "1809f6a690c6cf7dd6685df6ebe2eef8fe3ca93d19a7ca0ce45987ca4f5d78e1",
+    "test_cases": 2740
+  },
   "reddog_native": {
-    "tp": 1090,
-    "fn": 325,
-    "fp": 42,
-    "tn": 1283,
-    "precision": 0.9629,
-    "recall": 0.7703,
-    "fpr": 0.0317,
-    "f1": 0.8559,
-    "owasp_score": 0.7386,
+    "validation": {
+      "scanner_failures": []
+    },
+    "micro": {
+      "tp": 1090,
+      "fn": 325,
+      "fp": 42,
+      "tn": 1283,
+      "precision": 0.9629,
+      "recall": 0.7703,
+      "fpr": 0.0317,
+      "f1": 0.8559,
+      "owasp_score": 0.7386
+    },
+    "macro_official": {
+      "categories_count": 11,
+      "tpr": 0.7626,
+      "fpr": 0.0183,
+      "owasp_score": 0.7443
+    },
     "categories": {
       "cmdi": {
         "tp": 103,
         "fn": 23,
         "fp": 0,
-        "tn": 125
+        "tn": 125,
+        "tpr": 0.8175,
+        "fpr": 0.0,
+        "owasp_score": 0.8175
       },
       "crypto": {
         "tp": 72,
         "fn": 58,
         "fp": 0,
-        "tn": 116
+        "tn": 116,
+        "tpr": 0.5538,
+        "fpr": 0.0,
+        "owasp_score": 0.5538
       },
       "hash": {
         "tp": 89,
         "fn": 40,
         "fp": 0,
-        "tn": 107
+        "tn": 107,
+        "tpr": 0.6899,
+        "fpr": 0.0,
+        "owasp_score": 0.6899
       },
       "ldapi": {
         "tp": 19,
         "fn": 8,
         "fp": 0,
-        "tn": 32
+        "tn": 32,
+        "tpr": 0.7037,
+        "fpr": 0.0,
+        "owasp_score": 0.7037
       },
       "pathtraver": {
         "tp": 104,
         "fn": 29,
         "fp": 0,
-        "tn": 135
+        "tn": 135,
+        "tpr": 0.782,
+        "fpr": 0.0,
+        "owasp_score": 0.782
       },
       "securecookie": {
         "tp": 36,
         "fn": 0,
         "fp": 0,
-        "tn": 31
+        "tn": 31,
+        "tpr": 1.0,
+        "fpr": 0.0,
+        "owasp_score": 1.0
       },
       "sqli": {
         "tp": 215,
         "fn": 57,
         "fp": 0,
-        "tn": 232
+        "tn": 232,
+        "tpr": 0.7904,
+        "fpr": 0.0,
+        "owasp_score": 0.7904
       },
       "trustbound": {
         "tp": 28,
         "fn": 55,
         "fp": 0,
-        "tn": 43
+        "tn": 43,
+        "tpr": 0.3373,
+        "fpr": 0.0,
+        "owasp_score": 0.3373
       },
       "weakrand": {
         "tp": 218,
         "fn": 0,
         "fp": 0,
-        "tn": 275
+        "tn": 275,
+        "tpr": 1.0,
+        "fpr": 0.0,
+        "owasp_score": 1.0
       },
       "xpathi": {
         "tp": 14,
         "fn": 1,
         "fp": 0,
-        "tn": 20
+        "tn": 20,
+        "tpr": 0.9333,
+        "fpr": 0.0,
+        "owasp_score": 0.9333
       },
       "xss": {
         "tp": 192,
         "fn": 54,
         "fp": 42,
-        "tn": 167
+        "tn": 167,
+        "tpr": 0.7805,
+        "fpr": 0.201,
+        "owasp_score": 0.5795
       }
-    }
+    },
+    "rules": [
+      {
+        "rule_id": "taint.java.xss",
+        "files": 1194,
+        "cwe_tp": 192,
+        "cwe_mismatch": 483,
+        "fp": 519,
+        "cwe_precision": 0.1608
+      },
+      {
+        "rule_id": "sast.java-weak-random",
+        "files": 218,
+        "cwe_tp": 218,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "taint.java.sqli",
+        "files": 215,
+        "cwe_tp": 215,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "taint.java.path-traversal",
+        "files": 104,
+        "cwe_tp": 104,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "taint.java.command-injection",
+        "files": 103,
+        "cwe_tp": 103,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "sast.java-weak-hash",
+        "files": 89,
+        "cwe_tp": 89,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "sast.java-weak-cipher",
+        "files": 72,
+        "cwe_tp": 72,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "sast.java-insecure-cookie",
+        "files": 36,
+        "cwe_tp": 36,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "taint.java.trust-boundary-violation",
+        "files": 28,
+        "cwe_tp": 28,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "taint.java.ldap-injection",
+        "files": 19,
+        "cwe_tp": 19,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "taint.java.xpath-injection",
+        "files": 14,
+        "cwe_tp": 14,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      }
+    ]
   },
   "semgrep_ce": {
-    "tp": 970,
-    "fn": 445,
-    "fp": 512,
-    "tn": 813,
-    "precision": 0.6545,
-    "recall": 0.6855,
-    "fpr": 0.3864,
-    "f1": 0.6697,
-    "owasp_score": 0.2991,
+    "validation": {
+      "errors": 0,
+      "scanned_files": 2740
+    },
+    "micro": {
+      "tp": 970,
+      "fn": 445,
+      "fp": 512,
+      "tn": 813,
+      "precision": 0.6545,
+      "recall": 0.6855,
+      "fpr": 0.3864,
+      "f1": 0.6697,
+      "owasp_score": 0.2991
+    },
+    "macro_official": {
+      "categories_count": 11,
+      "tpr": 0.6888,
+      "fpr": 0.4209,
+      "owasp_score": 0.2679
+    },
     "categories": {
       "cmdi": {
         "tp": 112,
         "fn": 14,
         "fp": 96,
-        "tn": 29
+        "tn": 29,
+        "tpr": 0.8889,
+        "fpr": 0.768,
+        "owasp_score": 0.1209
       },
       "crypto": {
         "tp": 130,
         "fn": 0,
         "fp": 0,
-        "tn": 116
+        "tn": 116,
+        "tpr": 1.0,
+        "fpr": 0.0,
+        "owasp_score": 1.0
       },
       "hash": {
         "tp": 89,
         "fn": 40,
         "fp": 0,
-        "tn": 107
+        "tn": 107,
+        "tpr": 0.6899,
+        "fpr": 0.0,
+        "owasp_score": 0.6899
       },
       "ldapi": {
         "tp": 26,
         "fn": 1,
         "fp": 28,
-        "tn": 4
+        "tn": 4,
+        "tpr": 0.963,
+        "fpr": 0.875,
+        "owasp_score": 0.088
       },
       "pathtraver": {
         "tp": 120,
         "fn": 13,
         "fp": 106,
-        "tn": 29
+        "tn": 29,
+        "tpr": 0.9023,
+        "fpr": 0.7852,
+        "owasp_score": 0.1171
       },
       "securecookie": {
         "tp": 0,
         "fn": 36,
         "fp": 0,
-        "tn": 31
+        "tn": 31,
+        "tpr": 0.0,
+        "fpr": 0.0,
+        "owasp_score": 0.0
       },
       "sqli": {
         "tp": 234,
         "fn": 38,
         "fp": 143,
-        "tn": 89
+        "tn": 89,
+        "tpr": 0.8603,
+        "fpr": 0.6164,
+        "owasp_score": 0.2439
       },
       "trustbound": {
         "tp": 43,
         "fn": 40,
         "fp": 18,
-        "tn": 25
+        "tn": 25,
+        "tpr": 0.5181,
+        "fpr": 0.4186,
+        "owasp_score": 0.0995
       },
       "weakrand": {
         "tp": 0,
         "fn": 218,
         "fp": 0,
-        "tn": 275
+        "tn": 275,
+        "tpr": 0.0,
+        "fpr": 0.0,
+        "owasp_score": 0.0
       },
       "xpathi": {
         "tp": 14,
         "fn": 1,
         "fp": 13,
-        "tn": 7
+        "tn": 7,
+        "tpr": 0.9333,
+        "fpr": 0.65,
+        "owasp_score": 0.2833
       },
       "xss": {
         "tp": 202,
         "fn": 44,
         "fp": 108,
-        "tn": 101
+        "tn": 101,
+        "tpr": 0.8211,
+        "fpr": 0.5167,
+        "owasp_score": 0.3044
       }
-    }
+    },
+    "rules": [
+      {
+        "rule_id": "java.lang.security.audit.xss.no-direct-response-writer.no-direct-response-writer",
+        "files": 456,
+        "cwe_tp": 202,
+        "cwe_mismatch": 96,
+        "fp": 158,
+        "cwe_precision": 0.443
+      },
+      {
+        "rule_id": "java.lang.security.audit.sqli.tainted-sql-from-http-request.tainted-sql-from-http-request",
+        "files": 377,
+        "cwe_tp": 234,
+        "cwe_mismatch": 0,
+        "fp": 143,
+        "cwe_precision": 0.6207
+      },
+      {
+        "rule_id": "java.lang.security.httpservlet-path-traversal.httpservlet-path-traversal",
+        "files": 226,
+        "cwe_tp": 120,
+        "cwe_mismatch": 0,
+        "fp": 106,
+        "cwe_precision": 0.531
+      },
+      {
+        "rule_id": "java.lang.security.audit.tainted-cmd-from-http-request.tainted-cmd-from-http-request",
+        "files": 208,
+        "cwe_tp": 112,
+        "cwe_mismatch": 0,
+        "fp": 96,
+        "cwe_precision": 0.5385
+      },
+      {
+        "rule_id": "java.lang.security.audit.crypto.des-is-deprecated.des-is-deprecated",
+        "files": 130,
+        "cwe_tp": 130,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "java.lang.security.audit.crypto.desede-is-deprecated.desede-is-deprecated",
+        "files": 130,
+        "cwe_tp": 130,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "java.lang.security.audit.tainted-session-from-http-request.tainted-session-from-http-request",
+        "files": 61,
+        "cwe_tp": 43,
+        "cwe_mismatch": 0,
+        "fp": 18,
+        "cwe_precision": 0.7049
+      },
+      {
+        "rule_id": "java.lang.security.audit.crypto.use-of-sha1.use-of-sha1",
+        "files": 61,
+        "cwe_tp": 61,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "java.lang.security.audit.tainted-ldapi-from-http-request.tainted-ldapi-from-http-request",
+        "files": 54,
+        "cwe_tp": 26,
+        "cwe_mismatch": 0,
+        "fp": 28,
+        "cwe_precision": 0.4815
+      },
+      {
+        "rule_id": "java.lang.security.audit.crypto.use-of-md5.use-of-md5",
+        "files": 28,
+        "cwe_tp": 28,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "java.lang.security.audit.tainted-xpath-from-http-request.tainted-xpath-from-http-request",
+        "files": 27,
+        "cwe_tp": 14,
+        "cwe_mismatch": 0,
+        "fp": 13,
+        "cwe_precision": 0.5185
+      }
+    ]
   },
   "opengrep": {
-    "tp": 1000,
-    "fn": 415,
-    "fp": 456,
-    "tn": 869,
-    "precision": 0.6868,
-    "recall": 0.7067,
-    "fpr": 0.3442,
-    "f1": 0.6966,
-    "owasp_score": 0.3626,
+    "validation": {
+      "errors": 0,
+      "scanned_files": 2740
+    },
+    "micro": {
+      "tp": 970,
+      "fn": 445,
+      "fp": 512,
+      "tn": 813,
+      "precision": 0.6545,
+      "recall": 0.6855,
+      "fpr": 0.3864,
+      "f1": 0.6697,
+      "owasp_score": 0.2991
+    },
+    "macro_official": {
+      "categories_count": 11,
+      "tpr": 0.6888,
+      "fpr": 0.4209,
+      "owasp_score": 0.2679
+    },
     "categories": {
       "cmdi": {
-        "tp": 116,
-        "fn": 10,
-        "fp": 78,
-        "tn": 47
+        "tp": 112,
+        "fn": 14,
+        "fp": 96,
+        "tn": 29,
+        "tpr": 0.8889,
+        "fpr": 0.768,
+        "owasp_score": 0.1209
       },
       "crypto": {
         "tp": 130,
         "fn": 0,
         "fp": 0,
-        "tn": 116
+        "tn": 116,
+        "tpr": 1.0,
+        "fpr": 0.0,
+        "owasp_score": 1.0
       },
       "hash": {
         "tp": 89,
         "fn": 40,
         "fp": 0,
-        "tn": 107
+        "tn": 107,
+        "tpr": 0.6899,
+        "fpr": 0.0,
+        "owasp_score": 0.6899
       },
       "ldapi": {
-        "tp": 27,
-        "fn": 0,
-        "fp": 27,
-        "tn": 5
+        "tp": 26,
+        "fn": 1,
+        "fp": 28,
+        "tn": 4,
+        "tpr": 0.963,
+        "fpr": 0.875,
+        "owasp_score": 0.088
       },
       "pathtraver": {
-        "tp": 125,
-        "fn": 8,
-        "fp": 100,
-        "tn": 35
+        "tp": 120,
+        "fn": 13,
+        "fp": 106,
+        "tn": 29,
+        "tpr": 0.9023,
+        "fpr": 0.7852,
+        "owasp_score": 0.1171
       },
       "securecookie": {
         "tp": 0,
         "fn": 36,
         "fp": 0,
-        "tn": 31
+        "tn": 31,
+        "tpr": 0.0,
+        "fpr": 0.0,
+        "owasp_score": 0.0
       },
       "sqli": {
-        "tp": 242,
-        "fn": 30,
-        "fp": 125,
-        "tn": 107
+        "tp": 234,
+        "fn": 38,
+        "fp": 143,
+        "tn": 89,
+        "tpr": 0.8603,
+        "fpr": 0.6164,
+        "owasp_score": 0.2439
       },
       "trustbound": {
-        "tp": 45,
-        "fn": 38,
-        "fp": 16,
-        "tn": 27
+        "tp": 43,
+        "fn": 40,
+        "fp": 18,
+        "tn": 25,
+        "tpr": 0.5181,
+        "fpr": 0.4186,
+        "owasp_score": 0.0995
       },
       "weakrand": {
         "tp": 0,
         "fn": 218,
         "fp": 0,
-        "tn": 275
+        "tn": 275,
+        "tpr": 0.0,
+        "fpr": 0.0,
+        "owasp_score": 0.0
       },
       "xpathi": {
         "tp": 14,
         "fn": 1,
-        "fp": 10,
-        "tn": 10
+        "fp": 13,
+        "tn": 7,
+        "tpr": 0.9333,
+        "fpr": 0.65,
+        "owasp_score": 0.2833
       },
       "xss": {
-        "tp": 212,
-        "fn": 34,
-        "fp": 100,
-        "tn": 109
+        "tp": 202,
+        "fn": 44,
+        "fp": 108,
+        "tn": 101,
+        "tpr": 0.8211,
+        "fpr": 0.5167,
+        "owasp_score": 0.3044
       }
-    }
+    },
+    "rules": [
+      {
+        "rule_id": "java.lang.security.audit.xss.no-direct-response-writer.no-direct-response-writer",
+        "files": 456,
+        "cwe_tp": 202,
+        "cwe_mismatch": 96,
+        "fp": 158,
+        "cwe_precision": 0.443
+      },
+      {
+        "rule_id": "java.lang.security.audit.sqli.tainted-sql-from-http-request.tainted-sql-from-http-request",
+        "files": 377,
+        "cwe_tp": 234,
+        "cwe_mismatch": 0,
+        "fp": 143,
+        "cwe_precision": 0.6207
+      },
+      {
+        "rule_id": "java.lang.security.httpservlet-path-traversal.httpservlet-path-traversal",
+        "files": 226,
+        "cwe_tp": 120,
+        "cwe_mismatch": 0,
+        "fp": 106,
+        "cwe_precision": 0.531
+      },
+      {
+        "rule_id": "java.lang.security.audit.tainted-cmd-from-http-request.tainted-cmd-from-http-request",
+        "files": 208,
+        "cwe_tp": 112,
+        "cwe_mismatch": 0,
+        "fp": 96,
+        "cwe_precision": 0.5385
+      },
+      {
+        "rule_id": "java.lang.security.audit.crypto.des-is-deprecated.des-is-deprecated",
+        "files": 130,
+        "cwe_tp": 130,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "java.lang.security.audit.crypto.desede-is-deprecated.desede-is-deprecated",
+        "files": 130,
+        "cwe_tp": 130,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "java.lang.security.audit.tainted-session-from-http-request.tainted-session-from-http-request",
+        "files": 61,
+        "cwe_tp": 43,
+        "cwe_mismatch": 0,
+        "fp": 18,
+        "cwe_precision": 0.7049
+      },
+      {
+        "rule_id": "java.lang.security.audit.crypto.use-of-sha1.use-of-sha1",
+        "files": 61,
+        "cwe_tp": 61,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "java.lang.security.audit.tainted-ldapi-from-http-request.tainted-ldapi-from-http-request",
+        "files": 54,
+        "cwe_tp": 26,
+        "cwe_mismatch": 0,
+        "fp": 28,
+        "cwe_precision": 0.4815
+      },
+      {
+        "rule_id": "java.lang.security.audit.crypto.use-of-md5.use-of-md5",
+        "files": 28,
+        "cwe_tp": 28,
+        "cwe_mismatch": 0,
+        "fp": 0,
+        "cwe_precision": 1.0
+      },
+      {
+        "rule_id": "java.lang.security.audit.tainted-xpath-from-http-request.tainted-xpath-from-http-request",
+        "files": 27,
+        "cwe_tp": 14,
+        "cwe_mismatch": 0,
+        "fp": 13,
+        "cwe_precision": 0.5185
+      }
+    ]
   }
 }
