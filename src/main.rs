@@ -8,6 +8,7 @@ mod console;
 mod console_api;
 mod engine;
 mod fix;
+mod fleet;
 mod intel;
 mod model;
 mod notify;
@@ -101,6 +102,8 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Enterprise multi-repo fleet summary & gate across multiple saved reports.
+    Fleet(fleet::FleetArgs),
     /// Trend across saved reports: new / fixed per scan, MTTR, open age.
     Trend {
         /// Report files, or directories holding `<scan-id>/reddog-report.json`.
@@ -541,6 +544,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::Ok)
         }
+        Command::Fleet(args) => fleet::run(&args),
         Command::Trend { reports, json } => {
             let t = trend::compute(trend::load_all(&reports)?);
             if json {

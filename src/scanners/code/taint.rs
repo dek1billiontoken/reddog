@@ -123,6 +123,30 @@ const SINKS: &[Sink] = &[
         remediation: "Use a safe data-only format and restrict accepted types.",
         severity: Severity::High,
     },
+    Sink {
+        key: "ldap",
+        rule: "ldap-injection",
+        cwe: "CWE-90",
+        title: "Tainted data reaches an LDAP search filter",
+        remediation: "Escape LDAP filter metacharacters or bind filter parameters safely.",
+        severity: Severity::High,
+    },
+    Sink {
+        key: "xpath",
+        rule: "xpath-injection",
+        cwe: "CWE-643",
+        title: "Tainted data reaches an XPath query expression",
+        remediation: "Use parameterized XPath variables or strict allowlist validation.",
+        severity: Severity::High,
+    },
+    Sink {
+        key: "trustbound",
+        rule: "trust-boundary-violation",
+        cwe: "CWE-501",
+        title: "Untrusted input stored directly into server session state",
+        remediation: "Validate and sanitize untrusted input before storing it in the HTTP session.",
+        severity: Severity::Medium,
+    },
 ];
 
 #[derive(Clone)]
@@ -1278,6 +1302,19 @@ fn sink_matches(k: &str, s: &str, l: Lang) -> bool {
                     .iter()
                     .any(|safe| s.contains(safe)))
         }
+        "ldap" => {
+            l == Lang::Java
+                && s.contains(".search(")
+                && (s.contains("filter") || s.contains("uid=") || s.contains("cn="))
+        }
+        "xpath" => {
+            l == Lang::Java
+                && (s.contains(".evaluate(") || s.contains(".compile("))
+                && (s.contains("xp") || s.contains("XPath") || s.contains("expression"))
+        }
+        "trustbound" => {
+            l == Lang::Java && s.contains("getSession()") && s.contains(".setAttribute(")
+        }
         _ => false,
     }
 }
@@ -1374,6 +1411,9 @@ fn sink_arguments(k: &str, s: &str, l: Lang) -> String {
             "NewDecoder",
             "Deserialize",
         ][..],
+        "ldap" => &["search"][..],
+        "xpath" => &["evaluate", "compile"][..],
+        "trustbound" => &["setAttribute"][..],
         _ => &[],
     };
     for c in FUNC.captures_iter(s) {
