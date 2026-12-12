@@ -20,6 +20,7 @@ enum Lang {
     Go,
     Php,
     Cs,
+    Rust,
 }
 impl Lang {
     fn of(path: &str) -> Option<Self> {
@@ -35,6 +36,7 @@ impl Lang {
             "go" => Some(Self::Go),
             "php" | "phtml" => Some(Self::Php),
             "cs" => Some(Self::Cs),
+            "rs" => Some(Self::Rust),
             _ => None,
         }
     }
@@ -46,6 +48,7 @@ impl Lang {
             Self::Go => "go",
             Self::Php => "php",
             Self::Cs => "cs",
+            Self::Rust => "rs",
         }
     }
 }
@@ -271,6 +274,9 @@ pub fn analyze_project(files: &[(String, String)]) -> Vec<Finding> {
         if text.len() > MAX_FILE_BYTES {
             continue;
         }
+        if lang == Lang::Rust {
+            continue;
+        }
         let lines = lex_lines(text, lang);
         if lines
             .iter()
@@ -302,6 +308,11 @@ pub fn analyze_project(files: &[(String, String)]) -> Vec<Finding> {
     for (path, lang, statements) in parsed {
         let summaries = by_lang.get(lang.name()).unwrap_or(&empty);
         findings.extend(analyze_statements(path, lang, &statements, summaries));
+    }
+    for (path, text) in files {
+        if Lang::of(path) == Some(Lang::Rust) && text.len() <= MAX_FILE_BYTES {
+            findings.extend(analyze_rust(path, text));
+        }
     }
     findings
 }
@@ -374,6 +385,9 @@ pub fn analyze(path: &str, text: &str) -> Vec<Finding> {
     };
     if text.len() > MAX_FILE_BYTES {
         return Vec::new();
+    }
+    if lang == Lang::Rust {
+        return analyze_rust(path, text);
     }
     let lines = lex_lines(text, lang);
     if lines
@@ -1395,6 +1409,7 @@ fn source_expr(s: &str, l: Lang) -> Option<String> {
         Lang::Go => &*SOURCE_GO,
         Lang::Php => &*SOURCE_PHP,
         Lang::Cs => &*SOURCE_CS,
+        Lang::Rust => return None,
     };
     r.find(s).map(|m| m.as_str().to_string())
 }
@@ -1911,6 +1926,7 @@ fn sink_matches_with_aliases(k: &str, s: &str, l: Lang, aliases: &JavaAliases) -
             }
             Lang::Cs => s.contains("Process.Start(") && !direct("Process.Start("),
             Lang::Go => s.contains("exec.Command(") && !direct("exec.Command("),
+            Lang::Rust => false,
         },
         "path" => {
             function(&[
@@ -2007,6 +2023,7 @@ fn sink_matches_with_aliases(k: &str, s: &str, l: Lang, aliases: &JavaAliases) -
                 .any(|call| s.contains(call))
                     && s.contains('<')
             }
+            Lang::Rust => false,
         },
         "eval" => match l {
             Lang::Py => function(&["eval", "exec"]),
@@ -2319,6 +2336,2755 @@ fn normalized_sink(s: &str, k: &str, l: Lang) -> String {
     let compact = target.split_whitespace().collect::<Vec<_>>().join("");
     let ac = args.split_whitespace().collect::<Vec<_>>().join(" ");
     format!("{}:{}({})", k, compact, ac)
+}
+
+// ============================================================================
+// Rust intra-procedural taint analysis (`Lang::Rust`)
+// ============================================================================
+
+struct RustFile<'a> {
+    raw_lines: Vec<&'a str>,
+    cleaned: String,
+    strings: Vec<(usize, usize, bool)>,
+    chars: Vec<(usize, usize)>,
+    line_starts: Vec<usize>,
+}
+
+impl<'a> RustFile<'a> {
+    fn parse(text: &'a str) -> Self {
+        let raw_lines: Vec<&'a str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+        let bytes = text.as_bytes();
+        let mut line_starts = vec![0usize];
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
+        let mut out = vec![b' '; bytes.len()];
+        let mut strings = Vec::new();
+        let mut chars = Vec::new();
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            // Line comment `// ...`
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    out[i] = b' ';
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    out[i] = b'\n';
+                    i += 1;
+                }
+                continue;
+            }
+            // Nested block comment `/* ... */`
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let mut depth = 1usize;
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        out[i] = b' ';
+                        out[i + 1] = b' ';
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        out[i] = b' ';
+                        out[i + 1] = b' ';
+                        i += 2;
+                    } else {
+                        out[i] = if bytes[i] == b'\n' { b'\n' } else { b' ' };
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            // Raw string literal `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`
+            let is_raw_start = (b == b'r' || (b == b'b' && bytes.get(i + 1) == Some(&b'r')))
+                && (i == 0 || !is_rust_ident_byte(bytes[i - 1]));
+            if is_raw_start {
+                let r_pos = if b == b'b' { i + 1 } else { i };
+                let mut j = r_pos + 1;
+                let mut hashes = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    let start = i;
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'"' {
+                            let mut matched = 0usize;
+                            while matched < hashes && bytes.get(j + 1 + matched) == Some(&b'#') {
+                                matched += 1;
+                            }
+                            if matched == hashes {
+                                j += 1 + hashes;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    out[start..j].copy_from_slice(&bytes[start..j]);
+                    strings.push((start, j, true));
+                    i = j;
+                    continue;
+                }
+            }
+            // Byte or regular string literal `"..."` / `b"..."`
+            if b == b'"'
+                || (b == b'b'
+                    && bytes.get(i + 1) == Some(&b'"')
+                    && (i == 0 || !is_rust_ident_byte(bytes[i - 1])))
+            {
+                let start = i;
+                let mut j = if b == b'b' { i + 2 } else { i + 1 };
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[j] == b'"' {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                out[start..j].copy_from_slice(&bytes[start..j]);
+                strings.push((start, j, false));
+                i = j;
+                continue;
+            }
+            // Char literal `'x'`, `'\n'`, `'\''`, `b'x'` (distinguished from lifetimes `'a`)
+            if b == b'\''
+                && let Some(end) = rust_char_literal_end(text, i)
+            {
+                out[i..end].copy_from_slice(&bytes[i..end]);
+                chars.push((i, end));
+                i = end;
+                continue;
+            }
+            out[i] = b;
+            i += 1;
+        }
+
+        // Safety: every byte copied from `text` preserves UTF-8 boundaries, and
+        // comments were replaced byte-for-byte with ASCII space/newline.
+        let cleaned = String::from_utf8(out).unwrap_or_else(|_| text.to_string());
+        Self {
+            raw_lines,
+            cleaned,
+            strings,
+            chars,
+            line_starts,
+        }
+    }
+
+    fn line_of(&self, byte_pos: usize) -> usize {
+        let idx = self.line_starts.partition_point(|&s| s <= byte_pos);
+        idx.max(1)
+    }
+
+    fn line_ignored(&self, line_no: usize) -> bool {
+        self.raw_lines
+            .get(line_no.saturating_sub(1))
+            .is_some_and(|l| l.contains("reddog:ignore"))
+    }
+
+    fn literal_end_at(&self, pos: usize) -> Option<usize> {
+        let si = self.strings.partition_point(|&(s, _, _)| s <= pos);
+        if si > 0 {
+            let (s, e, _) = self.strings[si - 1];
+            if pos >= s && pos < e {
+                return Some(e);
+            }
+        }
+        let ci = self.chars.partition_point(|&(s, _)| s <= pos);
+        if ci > 0 {
+            let (s, e) = self.chars[ci - 1];
+            if pos >= s && pos < e {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    fn string_literal_at(&self, pos: usize) -> Option<(usize, usize, bool)> {
+        let si = self.strings.partition_point(|&(s, _, _)| s <= pos);
+        if si > 0 {
+            let entry = self.strings[si - 1];
+            if pos >= entry.0 && pos < entry.1 {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    fn find_matching(
+        &self,
+        open_pos: usize,
+        open_ch: u8,
+        close_ch: u8,
+        limit: usize,
+    ) -> Option<usize> {
+        let bytes = self.cleaned.as_bytes();
+        if bytes.get(open_pos) != Some(&open_ch) {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut i = open_pos;
+        let end = limit.min(bytes.len());
+        while i < end {
+            if let Some(lit_end) = self.literal_end_at(i) {
+                i = lit_end;
+                continue;
+            }
+            let b = bytes[i];
+            if b == open_ch {
+                depth += 1;
+            } else if b == close_ch {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+fn is_rust_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_rust_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn rust_char_literal_end(text: &str, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(i) != Some(&b'\'') {
+        return None;
+    }
+    let next = *bytes.get(i + 1)?;
+    if next == b'\'' || next == b'\n' || next == b'\r' {
+        return None;
+    }
+    if next == b'\\' {
+        let mut j = i + 2;
+        if j < bytes.len() {
+            // Skip escaped char (handles `\'`, `\\`, `\n`, `\x7f`, `\u{...}`)
+            j += 1;
+            while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'\'') {
+                return Some(j + 1);
+            }
+        }
+        return None;
+    }
+    let ch = text[i + 1..].chars().next()?;
+    let close = i + 1 + ch.len_utf8();
+    if bytes.get(close) == Some(&b'\'') {
+        Some(close + 1)
+    } else {
+        None
+    }
+}
+
+struct RustFn {
+    attrs: Vec<String>,
+    header_line: usize,
+    params_range: (usize, usize),
+    ret_range: (usize, usize),
+    body_range: (usize, usize),
+}
+
+fn is_test_attr(attrs: &[String]) -> bool {
+    attrs.iter().any(|a| {
+        let compact: String = a.chars().filter(|c| !c.is_whitespace()).collect();
+        compact == "test"
+            || compact.ends_with("::test")
+            || compact == "rstest"
+            || compact.contains("cfg(test)")
+            || (compact.starts_with("cfg(")
+                && (compact.contains("(test,")
+                    || compact.contains(",test,")
+                    || compact.contains(",test)")))
+    })
+}
+
+fn has_route_attr(attrs: &[String]) -> bool {
+    attrs.iter().any(|a| {
+        let t = a.trim();
+        let head = t.split('(').next().unwrap_or("").trim();
+        let tail = head.rsplit("::").next().unwrap_or(head);
+        matches!(
+            tail,
+            "get" | "post" | "put" | "delete" | "patch" | "head" | "options" | "route"
+        ) && t.contains('(')
+    })
+}
+
+fn skip_rust_ws(bytes: &[u8], mut i: usize, limit: usize) -> usize {
+    while i < limit && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_rust_word(s: &str, start: usize, limit: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if start >= limit || !is_rust_ident_start(bytes[start]) {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < limit && is_rust_ident_byte(bytes[j]) {
+        j += 1;
+    }
+    Some((&s[start..j], j))
+}
+
+fn parse_rust_functions(rf: &RustFile<'_>) -> Vec<RustFn> {
+    let mut fns = Vec::new();
+    let s = &rf.cleaned;
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut pending_attrs: Vec<String> = Vec::new();
+
+    while i < len {
+        i = skip_rust_ws(bytes, i, len);
+        if i >= len {
+            break;
+        }
+        if let Some(lit_end) = rf.literal_end_at(i) {
+            i = lit_end;
+            continue;
+        }
+        // Outer attribute `#[...]`
+        if bytes[i] == b'#'
+            && bytes.get(i + 1) == Some(&b'[')
+            && let Some(close) = rf.find_matching(i + 1, b'[', b']', len)
+        {
+            pending_attrs.push(s[i + 2..close].trim().to_string());
+            i = close + 1;
+            continue;
+        }
+        // Inner attribute `#![...]`
+        if bytes[i] == b'#'
+            && bytes.get(i + 1) == Some(&b'!')
+            && bytes.get(i + 2) == Some(&b'[')
+            && let Some(close) = rf.find_matching(i + 2, b'[', b']', len)
+        {
+            i = close + 1;
+            continue;
+        }
+
+        if let Some((word, next)) = read_rust_word(s, i, len) {
+            match word {
+                "pub" => {
+                    let after = skip_rust_ws(bytes, next, len);
+                    if bytes.get(after) == Some(&b'(')
+                        && let Some(close) = rf.find_matching(after, b'(', b')', len)
+                    {
+                        i = close + 1;
+                        continue;
+                    }
+                    i = next;
+                    continue;
+                }
+                "async" | "unsafe" | "default" => {
+                    i = next;
+                    continue;
+                }
+                "const" => {
+                    let after = skip_rust_ws(bytes, next, len);
+                    if let Some((nw, _)) = read_rust_word(s, after, len)
+                        && matches!(nw, "fn" | "unsafe")
+                    {
+                        i = next;
+                        continue;
+                    }
+                    pending_attrs.clear();
+                    i = next;
+                    continue;
+                }
+                "extern" => {
+                    let after = skip_rust_ws(bytes, next, len);
+                    if let Some(lit_end) = rf.literal_end_at(after) {
+                        i = lit_end;
+                        continue;
+                    }
+                    i = next;
+                    continue;
+                }
+                "mod" => {
+                    let after = skip_rust_ws(bytes, next, len);
+                    let (mod_name, mut k) = read_rust_word(s, after, len).unwrap_or(("", after));
+                    let skip_mod =
+                        is_test_attr(&pending_attrs) || matches!(mod_name, "tests" | "test");
+                    pending_attrs.clear();
+                    k = skip_rust_ws(bytes, k, len);
+                    if bytes.get(k) == Some(&b'{') {
+                        if skip_mod && let Some(close) = rf.find_matching(k, b'{', b'}', len) {
+                            i = close + 1;
+                            continue;
+                        }
+                        i = k + 1;
+                        continue;
+                    }
+                    i = k;
+                    continue;
+                }
+                "macro_rules" => {
+                    pending_attrs.clear();
+                    let mut k = skip_rust_ws(bytes, next, len);
+                    while k < len && !matches!(bytes[k], b'{' | b'(' | b'[' | b';') {
+                        k += 1;
+                    }
+                    if let Some(&open) = bytes.get(k) {
+                        let close_ch = match open {
+                            b'{' => Some(b'}'),
+                            b'(' => Some(b')'),
+                            b'[' => Some(b']'),
+                            _ => None,
+                        };
+                        if let Some(cc) = close_ch
+                            && let Some(close) = rf.find_matching(k, open, cc, len)
+                        {
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                    i = next;
+                    continue;
+                }
+                "struct" | "enum" => {
+                    let skip_item = is_test_attr(&pending_attrs);
+                    pending_attrs.clear();
+                    if skip_item {
+                        let mut k = next;
+                        while k < len {
+                            if let Some(le) = rf.literal_end_at(k) {
+                                k = le;
+                                continue;
+                            }
+                            if bytes[k] == b';' {
+                                k += 1;
+                                break;
+                            }
+                            if bytes[k] == b'{' {
+                                if let Some(close) = rf.find_matching(k, b'{', b'}', len) {
+                                    k = close + 1;
+                                }
+                                break;
+                            }
+                            k += 1;
+                        }
+                        i = k;
+                        continue;
+                    }
+                    i = next;
+                    continue;
+                }
+                "impl" => {
+                    let skip_item = is_test_attr(&pending_attrs);
+                    pending_attrs.clear();
+                    if skip_item {
+                        let mut k = next;
+                        while k < len && bytes[k] != b'{' {
+                            if let Some(le) = rf.literal_end_at(k) {
+                                k = le;
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        if bytes.get(k) == Some(&b'{')
+                            && let Some(close) = rf.find_matching(k, b'{', b'}', len)
+                        {
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                    i = next;
+                    continue;
+                }
+                "fn" => {
+                    let header_line = rf.line_of(i);
+                    let after = skip_rust_ws(bytes, next, len);
+                    let Some((_fn_name, mut k)) = read_rust_word(s, after, len) else {
+                        pending_attrs.clear();
+                        i = next;
+                        continue;
+                    };
+                    k = skip_rust_ws(bytes, k, len);
+                    // Optional generics `<...>`
+                    if bytes.get(k) == Some(&b'<') {
+                        let mut gd = 0usize;
+                        while k < len {
+                            if let Some(le) = rf.literal_end_at(k) {
+                                k = le;
+                                continue;
+                            }
+                            if bytes[k] == b'<' {
+                                gd += 1;
+                            } else if bytes[k] == b'>' {
+                                gd = gd.saturating_sub(1);
+                                if gd == 0 {
+                                    k += 1;
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        k = skip_rust_ws(bytes, k, len);
+                    }
+                    let Some(params_close) = rf.find_matching(k, b'(', b')', len) else {
+                        pending_attrs.clear();
+                        i = next;
+                        continue;
+                    };
+                    let params_range = (k + 1, params_close);
+                    let ret_start = params_close + 1;
+                    // Scan to `{` or `;` at bracket depth 0
+                    let mut m = ret_start;
+                    let mut pdepth = 0usize;
+                    let mut bdepth = 0usize;
+                    let mut body_open = None;
+                    while m < len {
+                        if let Some(le) = rf.literal_end_at(m) {
+                            m = le;
+                            continue;
+                        }
+                        match bytes[m] {
+                            b'(' => pdepth += 1,
+                            b')' => pdepth = pdepth.saturating_sub(1),
+                            b'[' => bdepth += 1,
+                            b']' => bdepth = bdepth.saturating_sub(1),
+                            b'{' if pdepth == 0 && bdepth == 0 => {
+                                body_open = Some(m);
+                                break;
+                            }
+                            b';' if pdepth == 0 && bdepth == 0 => {
+                                m += 1;
+                                break;
+                            }
+                            _ => {}
+                        }
+                        m += 1;
+                    }
+                    let attrs = std::mem::take(&mut pending_attrs);
+                    let Some(open_brace) = body_open else {
+                        i = m;
+                        continue;
+                    };
+                    let Some(close_brace) = rf.find_matching(open_brace, b'{', b'}', len) else {
+                        i = open_brace + 1;
+                        continue;
+                    };
+                    if !is_test_attr(&attrs) {
+                        fns.push(RustFn {
+                            attrs,
+                            header_line,
+                            params_range,
+                            ret_range: (ret_start, open_brace),
+                            body_range: (open_brace + 1, close_brace),
+                        });
+                    }
+                    i = close_brace + 1;
+                    continue;
+                }
+                _ => {
+                    pending_attrs.clear();
+                    i = next;
+                    continue;
+                }
+            }
+        }
+
+        if matches!(bytes[i], b';' | b'}' | b'{') {
+            pending_attrs.clear();
+        }
+        i += 1;
+    }
+
+    fns
+}
+
+fn split_rust_top_level(
+    rf: &RustFile<'_>,
+    start: usize,
+    end: usize,
+    sep: u8,
+) -> Vec<(usize, usize)> {
+    let bytes = rf.cleaned.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = start;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    let mut i = start;
+    while i < end {
+        if let Some(le) = rf.literal_end_at(i) {
+            i = le.min(end);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'<' if sep == b',' => {
+                // Only treat `<` as generic angle when not preceded by whitespace + comparison
+                // or in type position; balanced inside parameter lists.
+                if bytes.get(i + 1) != Some(&b'=') && bytes.get(i + 1) != Some(&b'<') {
+                    angle += 1;
+                }
+            }
+            b'>' if sep == b',' && angle > 0 => {
+                // Ignore `->` and `=>`
+                if i == 0 || !matches!(bytes[i - 1], b'-' | b'=') {
+                    angle = angle.saturating_sub(1);
+                }
+            }
+            b if b == sep && paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                out.push((cur, i));
+                cur = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if cur < end {
+        out.push((cur, end));
+    }
+    out
+}
+
+fn split_rust_top_level_str(s: &str, sep: u8) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'<' if sep == b',' && bytes.get(i + 1) != Some(&b'=') => angle += 1,
+            b'>' if sep == b',' && angle > 0 => {
+                if i == 0 || !matches!(bytes[i - 1], b'-' | b'=') {
+                    angle = angle.saturating_sub(1);
+                }
+            }
+            c if c == sep && paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                out.push(s[cur..i].trim());
+                cur = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[cur..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Find the top-level `:` (not `::`) splitting `pattern: Type`.
+fn split_rust_param_colon(param: &str) -> Option<(&str, &str)> {
+    let bytes = param.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b':' if paren == 0 && bracket == 0 && brace == 0 => {
+                if bytes.get(i + 1) == Some(&b':') {
+                    i += 2;
+                    continue;
+                }
+                return Some((param[..i].trim(), param[i + 1..].trim()));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_rust_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "let"
+            | "mut"
+            | "ref"
+            | "if"
+            | "else"
+            | "match"
+            | "for"
+            | "while"
+            | "loop"
+            | "in"
+            | "return"
+            | "break"
+            | "continue"
+            | "fn"
+            | "pub"
+            | "async"
+            | "await"
+            | "move"
+            | "true"
+            | "false"
+            | "self"
+            | "Self"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+            | "as"
+            | "where"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "type"
+            | "const"
+            | "static"
+            | "use"
+            | "mod"
+            | "crate"
+            | "super"
+    )
+}
+
+/// Extract bound variable names from a Rust pattern (`Query(q)`, `Query(Params { q, .. })`, `(a, b)`, `mut mp`).
+fn extract_rust_pattern_idents(pat: &str) -> Vec<String> {
+    let mut p = pat.trim();
+    loop {
+        if let Some(rest) = p.strip_prefix("&mut ") {
+            p = rest.trim();
+        } else if let Some(rest) = p.strip_prefix('&') {
+            p = rest.trim();
+        } else if let Some(rest) = p.strip_prefix("ref mut ") {
+            p = rest.trim();
+        } else if let Some(rest) = p.strip_prefix("ref ") {
+            p = rest.trim();
+        } else if let Some(rest) = p.strip_prefix("mut ") {
+            p = rest.trim();
+        } else {
+            break;
+        }
+    }
+    if p.is_empty() || p == "_" || p == ".." {
+        return Vec::new();
+    }
+    // Simple binding `ident` (excluding PascalCase enum/unit variants unless lowercase)
+    if p.bytes().all(is_rust_ident_byte) && is_rust_ident_start(p.as_bytes()[0]) {
+        if !is_rust_keyword(p) && p.as_bytes()[0].is_ascii_lowercase() && p != "_" {
+            return vec![p.to_string()];
+        }
+        return Vec::new();
+    }
+    // Tuple pattern `(a, b)`
+    if p.starts_with('(') && p.ends_with(')') {
+        let inner = &p[1..p.len() - 1];
+        return split_rust_top_level_str(inner, b',')
+            .into_iter()
+            .flat_map(extract_rust_pattern_idents)
+            .collect();
+    }
+    // Tuple struct / extractor pattern `Query(inner)` / `Ok(Some(field))`
+    if let Some(open) = p.find('(')
+        && p.ends_with(')')
+    {
+        let head = p[..open].trim();
+        if head.bytes().all(|b| is_rust_ident_byte(b) || b == b':') {
+            let inner = &p[open + 1..p.len() - 1];
+            return split_rust_top_level_str(inner, b',')
+                .into_iter()
+                .flat_map(extract_rust_pattern_idents)
+                .collect();
+        }
+    }
+    // Struct destructuring `Params { q, host: my_host, .. }`
+    if let Some(open) = p.find('{')
+        && p.ends_with('}')
+    {
+        let inner = &p[open + 1..p.len() - 1];
+        let mut out = Vec::new();
+        for field in split_rust_top_level_str(inner, b',') {
+            let f = field.trim();
+            if f.is_empty() || f == ".." {
+                continue;
+            }
+            if let Some((_, subpat)) = split_rust_param_colon(f) {
+                out.extend(extract_rust_pattern_idents(subpat));
+            } else {
+                out.extend(extract_rust_pattern_idents(f));
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+fn is_rust_scalar_numeric_or_bool_type(ty: &str) -> bool {
+    let mut t = ty.trim();
+    while let Some(rest) = t.strip_prefix('&') {
+        t = rest.trim();
+        if let Some(m) = t.strip_prefix("mut ") {
+            t = m.trim();
+        }
+    }
+    // Unwrap Option<T>
+    if let Some(inner) = t.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
+        t = inner.trim();
+    }
+    matches!(
+        t,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "bool"
+    )
+}
+
+fn extractor_inner_type<'a>(ty: &'a str, wrapper: &str) -> Option<&'a str> {
+    let t = ty.trim();
+    // Match `Query<T>`, `extract::Query<T>`, `web::Query<T>`, `axum::extract::Query<T>`
+    let needle = format!("{wrapper}<");
+    let idx = t.find(&needle)?;
+    if idx > 0 {
+        let prev = t.as_bytes()[idx - 1];
+        if prev != b':' && !prev.is_ascii_whitespace() && prev != b'&' {
+            return None;
+        }
+    }
+    let after = &t[idx + needle.len()..];
+    let close = after.rfind('>')?;
+    Some(after[..close].trim())
+}
+
+fn rust_extractor_source(pat: &str, ty: &str) -> Option<String> {
+    let t = ty.trim();
+    // Explicit generic extractors (Axum & Actix-web): Query<T>, Path<T>, Form<T>, Json<T>, RawQuery<T>, TypedHeader<T>
+    // Note: requiring `<` for `Path<T>` ensures `&std::path::Path` is NEVER misclassified as an HTTP extractor.
+    for ext in ["Query", "Path", "Form", "Json", "TypedHeader"] {
+        if let Some(inner) = extractor_inner_type(t, ext) {
+            if is_rust_scalar_numeric_or_bool_type(inner) {
+                return None;
+            }
+            return Some(format!("{ext}({pat})"));
+        }
+    }
+    let tail = t
+        .trim_start_matches('&')
+        .trim_start_matches("mut ")
+        .trim()
+        .split('<')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .rsplit("::")
+        .next()
+        .unwrap_or("");
+    if matches!(tail, "Multipart" | "HeaderMap" | "RawQuery" | "HttpRequest") {
+        return Some(format!("{tail}({pat})"));
+    }
+    None
+}
+
+fn is_non_tainted_route_param_type(ty: &str) -> bool {
+    let t = ty.trim();
+    if is_rust_scalar_numeric_or_bool_type(t) {
+        return true;
+    }
+    for safe_kw in [
+        "State<",
+        "Data<",
+        "Extension<",
+        "ConnectInfo<",
+        "Pool",
+        "Connection",
+        "Client",
+        "AppState",
+        "Method",
+        "StatusCode",
+        "SocketAddr",
+        "IpAddr",
+    ] {
+        if t.contains(safe_kw) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_reqwest_client_type(ty: &str, file_uses_reqwest: bool) -> bool {
+    let t = ty.trim();
+    t.contains("reqwest::Client")
+        || t.contains("reqwest::blocking::Client")
+        || (file_uses_reqwest
+            && t.trim_start_matches('&')
+                .trim_start_matches("mut ")
+                .trim()
+                .rsplit("::")
+                .next()
+                == Some("Client"))
+}
+
+struct RustFnCtx<'a> {
+    path: &'a str,
+    rf: &'a RustFile<'a>,
+    file_uses_reqwest: bool,
+    file_uses_askama: bool,
+    returns_html: bool,
+    vars: BTreeMap<String, Taint>,
+    reqwest_clients: BTreeSet<String>,
+    cmd_vars: BTreeSet<String>,
+    open_options_vars: BTreeSet<String>,
+    canonicalized: BTreeSet<String>,
+    path_guarded: bool,
+    ssrf_guarded: bool,
+    findings: Vec<Finding>,
+    emitted: BTreeSet<(String, usize)>,
+}
+
+impl<'a> RustFnCtx<'a> {
+    fn emit(&mut self, sink_key: &'static str, line_no: usize, taint: &Taint, sink_expr: String) {
+        if self.rf.line_ignored(line_no) {
+            return;
+        }
+        let sink = SINKS
+            .iter()
+            .find(|s| s.key == sink_key)
+            .expect("known sink key");
+        let rule = if sink_key == "command" {
+            "cmdi"
+        } else {
+            sink.rule
+        };
+        let rule_id = format!("taint.rs.{rule}");
+        if !self.emitted.insert((rule_id.clone(), line_no)) {
+            return;
+        }
+        let mut f = Finding::new(
+            "sast",
+            rule_id.clone(),
+            Category::CodeWeakness,
+            sink.severity,
+            sink.title,
+            Location::File {
+                path: self.path.to_string(),
+                line: Some(line_no as u32),
+            },
+        )
+        .description(format!(
+            "{}; {} data flow: {} (line {}) -> {}",
+            sink.cwe, sink.key, taint.source, taint.source_line, sink_expr
+        ))
+        .remediation(sink.remediation);
+        f.fingerprint = fingerprint(&[self.path, &rule_id, &sink_expr, &taint.source]);
+        self.findings.push(f);
+    }
+}
+
+fn analyze_rust(path: &str, text: &str) -> Vec<Finding> {
+    let rf = RustFile::parse(text);
+    let file_uses_reqwest = rf.cleaned.contains("reqwest");
+    let file_uses_askama = rf.cleaned.contains("askama");
+    let fns = parse_rust_functions(&rf);
+    let mut all_findings = Vec::new();
+
+    for f in fns {
+        let params_str = &rf.cleaned[f.params_range.0..f.params_range.1];
+        let ret_str = &rf.cleaned[f.ret_range.0..f.ret_range.1];
+        let route_attr = has_route_attr(&f.attrs);
+        let returns_html = ret_str.contains("Html")
+            || ret_str.contains("RawHtml")
+            || rf.cleaned[f.body_range.0..f.body_range.1].contains("Html(")
+            || rf.cleaned[f.body_range.0..f.body_range.1].contains("RawHtml(");
+
+        let mut vars = BTreeMap::new();
+        let mut reqwest_clients = BTreeSet::new();
+
+        for raw_param in split_rust_top_level_str(params_str, b',') {
+            let p = raw_param.trim();
+            if p.is_empty() || p == "self" || p == "&self" || p == "&mut self" {
+                continue;
+            }
+            let Some((pat, ty)) = split_rust_param_colon(p) else {
+                continue;
+            };
+            if is_reqwest_client_type(ty, file_uses_reqwest) {
+                for id in extract_rust_pattern_idents(pat) {
+                    reqwest_clients.insert(id);
+                }
+                continue;
+            }
+            if let Some(source) = rust_extractor_source(pat, ty) {
+                for id in extract_rust_pattern_idents(pat) {
+                    vars.insert(
+                        id,
+                        Taint {
+                            source: source.clone(),
+                            source_line: f.header_line,
+                            safe_for: BTreeSet::new(),
+                        },
+                    );
+                }
+            } else if route_attr && !is_non_tainted_route_param_type(ty) {
+                for id in extract_rust_pattern_idents(pat) {
+                    vars.insert(
+                        id.clone(),
+                        Taint {
+                            source: format!("route param `{id}`"),
+                            source_line: f.header_line,
+                            safe_for: BTreeSet::new(),
+                        },
+                    );
+                }
+            }
+        }
+
+        // Fast-path skip: if the function has no web sources, no warp filters, and does not
+        // return HTML with DB query_map/fetch_all, it cannot have an intra-procedural flow.
+        let body_str = &rf.cleaned[f.body_range.0..f.body_range.1];
+        let has_warp_source = body_str.contains("warp::query")
+            || body_str.contains("warp::path::param")
+            || body_str.contains("warp::body::form")
+            || body_str.contains("warp::body::json");
+        let has_stored_xss_candidate = returns_html
+            && (body_str.contains(".query_map(")
+                || body_str.contains(".fetch_all(")
+                || body_str.contains(".fetch_one("));
+        if vars.is_empty() && !has_warp_source && !has_stored_xss_candidate {
+            continue;
+        }
+
+        let mut ctx = RustFnCtx {
+            path,
+            rf: &rf,
+            file_uses_reqwest,
+            file_uses_askama,
+            returns_html,
+            vars,
+            reqwest_clients,
+            cmd_vars: BTreeSet::new(),
+            open_options_vars: BTreeSet::new(),
+            canonicalized: BTreeSet::new(),
+            path_guarded: false,
+            ssrf_guarded: false,
+            findings: Vec::new(),
+            emitted: BTreeSet::new(),
+        };
+
+        walk_rust_block(&mut ctx, f.body_range.0, f.body_range.1);
+        all_findings.extend(ctx.findings);
+    }
+
+    all_findings
+}
+
+fn split_rust_block_stmts(rf: &RustFile<'_>, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let s = &rf.cleaned;
+    let bytes = s.as_bytes();
+    let mut stmts = Vec::new();
+    let mut i = skip_rust_ws(bytes, start, end);
+    let mut stmt_start = i;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+
+    while i < end {
+        if let Some(le) = rf.literal_end_at(i) {
+            i = le.min(end);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    let prefix = s[stmt_start..i].trim_start();
+                    let is_let = prefix.starts_with("let ") || prefix.starts_with("let\t");
+                    let next = skip_rust_ws(bytes, i + 1, end);
+                    let continues = is_let
+                        || bytes.get(next).is_some_and(|&nb| {
+                            matches!(
+                                nb,
+                                b';' | b'.' | b'?' | b',' | b')' | b']' | b'+' | b'|' | b'&'
+                            )
+                        })
+                        || read_rust_word(s, next, end).is_some_and(|(w, _)| w == "else");
+                    if !continues {
+                        stmts.push((stmt_start, i + 1));
+                        i = skip_rust_ws(bytes, i + 1, end);
+                        stmt_start = i;
+                        continue;
+                    }
+                }
+            }
+            b';' if paren == 0 && bracket == 0 && brace == 0 => {
+                stmts.push((stmt_start, i + 1));
+                i = skip_rust_ws(bytes, i + 1, end);
+                stmt_start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail_start = skip_rust_ws(bytes, stmt_start, end);
+    if tail_start < end {
+        stmts.push((tail_start, end));
+    }
+    stmts
+}
+
+fn trim_rust_range(rf: &RustFile<'_>, mut start: usize, mut end: usize) -> (usize, usize) {
+    let bytes = rf.cleaned.as_bytes();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    (start, end)
+}
+
+fn find_top_level_byte(rf: &RustFile<'_>, start: usize, end: usize, target: u8) -> Option<usize> {
+    let bytes = rf.cleaned.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = start;
+    while i < end {
+        if let Some(le) = rf.literal_end_at(i) {
+            i = le.min(end);
+            continue;
+        }
+        let b = bytes[i];
+        if b == target && paren == 0 && bracket == 0 && brace == 0 {
+            return Some(i);
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find a top-level `=` assignment (excluding `==`, `!=`, `<=`, `>=`, `=>`).
+fn find_top_level_assign(rf: &RustFile<'_>, start: usize, end: usize) -> Option<usize> {
+    let bytes = rf.cleaned.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = start;
+    while i < end {
+        if let Some(le) = rf.literal_end_at(i) {
+            i = le.min(end);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'=' if paren == 0 && bracket == 0 && brace == 0 => {
+                let prev = i.checked_sub(1).and_then(|p| bytes.get(p)).copied();
+                let next = bytes.get(i + 1).copied();
+                if !matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
+                    && !matches!(next, Some(b'=' | b'>'))
+                {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rust_block_rejects(rf: &RustFile<'_>, start: usize, end: usize) -> bool {
+    let body = &rf.cleaned[start..end];
+    body.contains("return")
+        || body.contains("bail!")
+        || body.contains("panic!")
+        || body.contains("Err(")
+        || body.contains("StatusCode::BAD_REQUEST")
+        || body.contains("StatusCode::FORBIDDEN")
+        || body.contains("StatusCode::UNAUTHORIZED")
+        || body.contains("StatusCode::NOT_FOUND")
+        || body.contains("continue")
+        || body.contains("break")
+}
+
+/// Check if an `if` condition acts as a path-traversal guard (returning `Some((negated, vars))`).
+fn check_rust_path_guard(ctx: &RustFnCtx<'_>, cond: &str) -> Option<(bool, Vec<String>)> {
+    // 1. Canonicalized `.starts_with(...)` check
+    if cond.contains(".starts_with(") {
+        let mut matched = Vec::new();
+        for v in &ctx.canonicalized {
+            if cond.contains(&format!("{v}.starts_with(")) {
+                matched.push(v.clone());
+            }
+        }
+        if !matched.is_empty() {
+            let negated = cond.trim_start().starts_with('!')
+                || matched
+                    .iter()
+                    .any(|v| cond.contains(&format!("!{v}.starts_with(")));
+            return Some((negated, matched));
+        }
+    }
+    // 2. Explicit `Component::ParentDir` or `.contains("..")` check
+    if cond.contains("Component::ParentDir") || cond.contains(".contains(\"..\")") {
+        let negated = cond.trim_start().starts_with('!');
+        // `if path.contains("..") { return Err(...); }` rejects when true (negated == false -> rejects in then-branch)
+        return Some((!negated, Vec::new()));
+    }
+    None
+}
+
+/// Check if an `if` condition acts as an SSRF allowlist/host check.
+fn check_rust_ssrf_guard(cond: &str) -> Option<bool> {
+    let lower = cond.to_ascii_lowercase();
+    let is_allowlist =
+        (lower.contains("allow") || lower.contains("whitelist") || lower.contains("trusted"))
+            && (cond.contains(".contains(") || cond.contains("matches!(") || cond.contains('('));
+    let is_host_check = (cond.contains("host_str()") || cond.contains(".host()"))
+        && (cond.contains("==")
+            || cond.contains("!=")
+            || cond.contains(".contains(")
+            || cond.contains("matches!("));
+    if !is_allowlist && !is_host_check {
+        return None;
+    }
+    let rejects_in_then = cond.trim_start().starts_with('!') || cond.contains("!=");
+    Some(rejects_in_then)
+}
+
+fn walk_rust_block(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) -> Option<Taint> {
+    let stmts = split_rust_block_stmts(ctx.rf, start, end);
+    let mut last_val: Option<Taint> = None;
+    for (s_start, s_end) in stmts {
+        let (ts, te) = trim_rust_range(ctx.rf, s_start, s_end);
+        if ts >= te {
+            continue;
+        }
+        let has_semi = ctx.rf.cleaned.as_bytes()[te - 1] == b';';
+        let val = walk_rust_stmt(ctx, ts, te);
+        if !has_semi {
+            last_val = val;
+        } else {
+            last_val = None;
+        }
+    }
+    last_val
+}
+
+fn walk_rust_stmt(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) -> Option<Taint> {
+    let (ts, te) = trim_rust_range(ctx.rf, start, end);
+    if ts >= te {
+        return None;
+    }
+    let s = &ctx.rf.cleaned;
+    let bytes = s.as_bytes();
+    let stmt_str = &s[ts..te];
+
+    // Bare block `{ ... }`
+    if bytes[ts] == b'{' && bytes[te - 1] == b'}' {
+        return walk_rust_block(ctx, ts + 1, te - 1);
+    }
+
+    // `let ... = ...;`
+    if stmt_str.starts_with("let ") || stmt_str.starts_with("let\t") {
+        let content_end = if bytes[te - 1] == b';' { te - 1 } else { te };
+        if let Some(eq) = find_top_level_assign(ctx.rf, ts + 3, content_end) {
+            let lhs = s[ts + 3..eq].trim();
+            let (pat_str, ty_opt) = match split_rust_param_colon(lhs) {
+                Some((p, t)) => (p, Some(t)),
+                None => (lhs, None),
+            };
+            let (rhs_s, mut rhs_e) = trim_rust_range(ctx.rf, eq + 1, content_end);
+            // Strip trailing `else { ... }` for `let Some(x) = expr else { ... };`
+            if let Some(else_pos) = find_top_level_keyword(ctx.rf, rhs_s, rhs_e, "else") {
+                let (_, e_end) = (else_pos, rhs_e);
+                if let Some(ob) = find_top_level_byte(ctx.rf, else_pos + 4, e_end, b'{')
+                    && let Some(cb) = ctx.rf.find_matching(ob, b'{', b'}', e_end)
+                {
+                    let _ = walk_rust_block(ctx, ob + 1, cb);
+                }
+                let (ns, ne) = trim_rust_range(ctx.rf, rhs_s, else_pos);
+                rhs_e = ne;
+                let _ = ns;
+            }
+            let bound = extract_rust_pattern_idents(pat_str);
+            handle_rust_binding(ctx, &bound, ty_opt, rhs_s, rhs_e);
+        }
+        return None;
+    }
+
+    // `while let <pat> = <expr> { <body> }`
+    if (stmt_str.starts_with("while ") || stmt_str.starts_with("while\t"))
+        && let Some(ob) = find_top_level_byte(ctx.rf, ts + 5, te, b'{')
+        && let Some(cb) = ctx.rf.find_matching(ob, b'{', b'}', te)
+    {
+        let cond_str = s[ts + 5..ob].trim();
+        if let Some(rest) = cond_str.strip_prefix("let ")
+            && let Some(eq_rel) = find_top_level_assign(ctx.rf, ts + 5, ob)
+        {
+            let pat = s[ts + 5..eq_rel]
+                .trim()
+                .strip_prefix("let ")
+                .unwrap_or("")
+                .trim();
+            let (expr_s, expr_e) = trim_rust_range(ctx.rf, eq_rel + 1, ob);
+            check_rust_sinks(ctx, expr_s, expr_e);
+            if let Some(t) = rust_expr_taint(ctx, expr_s, expr_e, None) {
+                for id in extract_rust_pattern_idents(pat) {
+                    ctx.vars.insert(id, t.clone());
+                }
+            }
+            let _ = rest;
+        } else {
+            check_rust_sinks(ctx, ts + 5, ob);
+        }
+        walk_rust_block(ctx, ob + 1, cb);
+        return None;
+    }
+
+    // `for <pat> in <iter> { <body> }`
+    if (stmt_str.starts_with("for ") || stmt_str.starts_with("for\t"))
+        && let Some(ob) = find_top_level_byte(ctx.rf, ts + 3, te, b'{')
+        && let Some(cb) = ctx.rf.find_matching(ob, b'{', b'}', te)
+    {
+        if let Some(in_pos) = find_top_level_keyword(ctx.rf, ts + 3, ob, "in") {
+            let pat = s[ts + 3..in_pos].trim();
+            let (iter_s, iter_e) = trim_rust_range(ctx.rf, in_pos + 2, ob);
+            check_rust_sinks(ctx, iter_s, iter_e);
+            if let Some(t) = rust_expr_taint(ctx, iter_s, iter_e, None) {
+                for id in extract_rust_pattern_idents(pat) {
+                    ctx.vars.insert(id, t.clone());
+                }
+            }
+        }
+        walk_rust_block(ctx, ob + 1, cb);
+        return None;
+    }
+
+    // `if ... { ... } [else ...]`
+    if stmt_str.starts_with("if ") || stmt_str.starts_with("if\t") || stmt_str.starts_with("if(") {
+        return walk_rust_if(ctx, ts, te);
+    }
+
+    // `match <scrutinee> { <arms> }`
+    if stmt_str.starts_with("match ") || stmt_str.starts_with("match\t") {
+        return walk_rust_match(ctx, ts, te);
+    }
+
+    // `loop { ... }`
+    if (stmt_str.starts_with("loop ") || stmt_str.starts_with("loop{"))
+        && let Some(ob) = find_top_level_byte(ctx.rf, ts + 4, te, b'{')
+        && let Some(cb) = ctx.rf.find_matching(ob, b'{', b'}', te)
+    {
+        walk_rust_block(ctx, ob + 1, cb);
+        return None;
+    }
+
+    // Strip trailing `;`
+    let expr_end = if bytes[te - 1] == b';' { te - 1 } else { te };
+
+    // `return <expr>`
+    if stmt_str.starts_with("return ") || stmt_str.starts_with("return\t") {
+        let (rs, re) = trim_rust_range(ctx.rf, ts + 6, expr_end);
+        check_rust_sinks(ctx, rs, re);
+        return rust_expr_taint(ctx, rs, re, None);
+    }
+
+    // Assignment `var = rhs` or `var += rhs`
+    if let Some(eq) = find_top_level_assign(ctx.rf, ts, expr_end) {
+        let is_plus_eq = eq > ts && bytes[eq - 1] == b'+';
+        let lhs_end = if is_plus_eq { eq - 1 } else { eq };
+        let lhs = s[ts..lhs_end].trim();
+        if lhs.bytes().all(is_rust_ident_byte) && !lhs.is_empty() && !is_rust_keyword(lhs) {
+            let (rhs_s, rhs_e) = trim_rust_range(ctx.rf, eq + 1, expr_end);
+            if is_plus_eq {
+                check_rust_sinks(ctx, rhs_s, rhs_e);
+                if let Some(t) = rust_expr_taint(ctx, rhs_s, rhs_e, None) {
+                    merge_var_taint(&mut ctx.vars, lhs.to_string(), t);
+                }
+            } else {
+                handle_rust_binding(ctx, &[lhs.to_string()], None, rhs_s, rhs_e);
+            }
+            return None;
+        }
+    }
+
+    // Mutating `.push_str(arg)` / `.push(arg)` on a local variable
+    if let Some((recv, arg_s, arg_e)) = rust_mutating_push(ctx.rf, ts, expr_end) {
+        check_rust_sinks(ctx, arg_s, arg_e);
+        if let Some(t) = rust_expr_taint(ctx, arg_s, arg_e, None) {
+            merge_var_taint(&mut ctx.vars, recv, t);
+        }
+        return None;
+    }
+
+    // Warp filter closure: `warp::query...map(|q| ...)` or `.and_then(|q| ...)`
+    check_rust_warp_closures(ctx, ts, expr_end);
+
+    // Regular expression statement / tail expression
+    check_rust_sinks(ctx, ts, expr_end);
+    rust_expr_taint(ctx, ts, expr_end, None)
+}
+
+fn merge_var_taint(vars: &mut BTreeMap<String, Taint>, name: String, incoming: Taint) {
+    if let Some(existing) = vars.get_mut(&name) {
+        // Intersect safe_for so any unsanitized flow keeps the sink unsafe.
+        existing.safe_for.retain(|k| incoming.safe_for.contains(k));
+        if existing.source.starts_with("db query") && !incoming.source.starts_with("db query") {
+            existing.source = incoming.source;
+            existing.source_line = incoming.source_line;
+        }
+    } else {
+        vars.insert(name, incoming);
+    }
+}
+
+fn rust_mutating_push(
+    rf: &RustFile<'_>,
+    start: usize,
+    end: usize,
+) -> Option<(String, usize, usize)> {
+    let s = &rf.cleaned[start..end];
+    let trim = s.trim();
+    for meth in [".push_str(", ".push("] {
+        if let Some(pos) = trim.find(meth) {
+            let recv = trim[..pos].trim();
+            if recv.bytes().all(is_rust_ident_byte) && !recv.is_empty() && !is_rust_keyword(recv) {
+                let abs_open = start + (s.find(meth)? + meth.len() - 1);
+                if let Some(close) = rf.find_matching(abs_open, b'(', b')', end) {
+                    return Some((recv.to_string(), abs_open + 1, close));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_top_level_keyword(rf: &RustFile<'_>, start: usize, end: usize, kw: &str) -> Option<usize> {
+    let s = &rf.cleaned;
+    let bytes = s.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = start;
+    while i < end {
+        if let Some(le) = rf.literal_end_at(i) {
+            i = le.min(end);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ if paren == 0 && bracket == 0 && brace == 0 && is_rust_ident_start(bytes[i]) => {
+                if let Some((w, next)) = read_rust_word(s, i, end) {
+                    if w == kw {
+                        return Some(i);
+                    }
+                    i = next;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn walk_rust_if(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) -> Option<Taint> {
+    let s = &ctx.rf.cleaned;
+    let Some(ob) = find_top_level_byte(ctx.rf, start + 2, end, b'{') else {
+        check_rust_sinks(ctx, start, end);
+        return None;
+    };
+    let Some(cb) = ctx.rf.find_matching(ob, b'{', b'}', end) else {
+        check_rust_sinks(ctx, start, end);
+        return None;
+    };
+
+    let cond_str = s[start + 2..ob].trim();
+    // `if let <pat> = <expr> { ... }`
+    let is_if_let = cond_str.starts_with("let ") || cond_str.starts_with("let\t");
+    if is_if_let {
+        if let Some(eq_pos) = find_top_level_assign(ctx.rf, start + 2, ob) {
+            let pat = s[start + 2..eq_pos]
+                .trim()
+                .strip_prefix("let")
+                .unwrap_or("")
+                .trim();
+            let (expr_s, expr_e) = trim_rust_range(ctx.rf, eq_pos + 1, ob);
+            check_rust_sinks(ctx, expr_s, expr_e);
+            if let Some(t) = rust_expr_taint(ctx, expr_s, expr_e, None) {
+                for id in extract_rust_pattern_idents(pat) {
+                    ctx.vars.insert(id, t.clone());
+                }
+            }
+        }
+    } else {
+        check_rust_sinks(ctx, start + 2, ob);
+    }
+
+    let then_rejects = rust_block_rejects(ctx.rf, ob + 1, cb);
+
+    // Check path-traversal guard
+    let prev_path_guarded = ctx.path_guarded;
+    let mut guard_after_path: Option<Vec<String>> = None;
+    let mut guard_in_then_path = false;
+    if let Some((rejects_on_true, guarded_vars)) = check_rust_path_guard(ctx, cond_str) {
+        if rejects_on_true && then_rejects {
+            guard_after_path = Some(guarded_vars);
+        } else if !rejects_on_true {
+            guard_in_then_path = true;
+        }
+    }
+
+    // Check SSRF allowlist/host guard
+    let prev_ssrf_guarded = ctx.ssrf_guarded;
+    let mut guard_after_ssrf = false;
+    let mut guard_in_then_ssrf = false;
+    if let Some(rejects_on_true) = check_rust_ssrf_guard(cond_str) {
+        if rejects_on_true && then_rejects {
+            guard_after_ssrf = true;
+        } else if !rejects_on_true {
+            guard_in_then_ssrf = true;
+        }
+    }
+
+    if guard_in_then_path {
+        ctx.path_guarded = true;
+    }
+    if guard_in_then_ssrf {
+        ctx.ssrf_guarded = true;
+    }
+    let then_val = walk_rust_block(ctx, ob + 1, cb);
+    ctx.path_guarded = prev_path_guarded;
+    ctx.ssrf_guarded = prev_ssrf_guarded;
+
+    // Handle optional `else { ... }` / `else if ...`
+    let after_cb = skip_rust_ws(s.as_bytes(), cb + 1, end);
+    let mut else_val = None;
+    if let Some(("else", next)) = read_rust_word(s, after_cb, end) {
+        let (es, ee) = trim_rust_range(ctx.rf, next, end);
+        if es < ee {
+            if s.as_bytes()[es] == b'{'
+                && let Some(ecb) = ctx.rf.find_matching(es, b'{', b'}', ee)
+            {
+                else_val = walk_rust_block(ctx, es + 1, ecb);
+            } else if s[es..ee].starts_with("if ") || s[es..ee].starts_with("if(") {
+                else_val = walk_rust_if(ctx, es, ee);
+            }
+        }
+    }
+
+    // Apply post-guard sanitizations (when the `if` early-returns/rejects bad input)
+    if let Some(guarded_vars) = guard_after_path {
+        if guarded_vars.is_empty() {
+            ctx.path_guarded = true;
+        } else {
+            for v in guarded_vars {
+                if let Some(t) = ctx.vars.get_mut(&v) {
+                    t.safe_for.insert("path");
+                }
+            }
+        }
+    }
+    if guard_after_ssrf {
+        ctx.ssrf_guarded = true;
+    }
+
+    combine_rust_taints([then_val, else_val].into_iter().flatten().collect(), None)
+}
+
+fn walk_rust_match(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) -> Option<Taint> {
+    let s = &ctx.rf.cleaned;
+    let Some(ob) = find_top_level_byte(ctx.rf, start + 5, end, b'{') else {
+        check_rust_sinks(ctx, start, end);
+        return None;
+    };
+    let Some(cb) = ctx.rf.find_matching(ob, b'{', b'}', end) else {
+        check_rust_sinks(ctx, start, end);
+        return None;
+    };
+    let (scrut_s, scrut_e) = trim_rust_range(ctx.rf, start + 5, ob);
+    check_rust_sinks(ctx, scrut_s, scrut_e);
+
+    // Scrutinee taint propagates to match arm bindings ONLY when the scrutinee is NOT
+    // itself a sink call (e.g., `match q.next { Some(url) => ... }` propagates, whereas
+    // `match client.get(&q.url).send().await { Ok(resp) => ... }` does not taint `resp`).
+    let scrut_taint = if is_rust_sink_call(&s[scrut_s..scrut_e]) {
+        None
+    } else {
+        rust_expr_taint(ctx, scrut_s, scrut_e, None)
+    };
+
+    let arms = split_rust_match_arms(ctx.rf, ob + 1, cb);
+    let mut arm_taints = Vec::new();
+    for (pat_s, pat_e, body_s, body_e) in arms {
+        let saved_vars = ctx.vars.clone();
+        let pat = s[pat_s..pat_e].trim();
+        let arm_pat_idents = extract_rust_pattern_idents(pat);
+        if let Some(ref st) = scrut_taint {
+            for id in &arm_pat_idents {
+                ctx.vars.insert(id.clone(), st.clone());
+            }
+        }
+        let (bs, be) = trim_rust_range(ctx.rf, body_s, body_e);
+        if bs < be {
+            let t = if s.as_bytes()[bs] == b'{' && s.as_bytes()[be - 1] == b'}' {
+                walk_rust_block(ctx, bs + 1, be - 1)
+            } else {
+                walk_rust_stmt(ctx, bs, be)
+            };
+            if let Some(tv) = t {
+                arm_taints.push(tv);
+            }
+        }
+        // Remove arm-pattern bindings (restoring shadowed outer vars) while preserving
+        // outer variable mutations (e.g., `buf.push_str(...)`) made inside the arm.
+        for id in arm_pat_idents {
+            if let Some(prev) = saved_vars.get(&id) {
+                ctx.vars.insert(id, prev.clone());
+            } else {
+                ctx.vars.remove(&id);
+            }
+        }
+    }
+
+    combine_rust_taints(arm_taints, None)
+}
+
+fn split_rust_match_arms(
+    rf: &RustFile<'_>,
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize, usize, usize)> {
+    let bytes = rf.cleaned.as_bytes();
+    let mut arms = Vec::new();
+    let mut i = skip_rust_ws(bytes, start, end);
+
+    while i < end {
+        let pat_start = i;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        let mut arrow = None;
+        while i < end {
+            if let Some(le) = rf.literal_end_at(i) {
+                i = le.min(end);
+                continue;
+            }
+            match bytes[i] {
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                b'=' if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && bytes.get(i + 1) == Some(&b'>') =>
+                {
+                    arrow = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(arrow_pos) = arrow else { break };
+        let body_start = skip_rust_ws(bytes, arrow_pos + 2, end);
+        if body_start >= end {
+            break;
+        }
+        let body_end = if bytes[body_start] == b'{' {
+            if let Some(cb) = rf.find_matching(body_start, b'{', b'}', end) {
+                i = skip_rust_ws(bytes, cb + 1, end);
+                if bytes.get(i) == Some(&b',') {
+                    i = skip_rust_ws(bytes, i + 1, end);
+                }
+                cb + 1
+            } else {
+                break;
+            }
+        } else {
+            let mut k = body_start;
+            let mut p = 0usize;
+            let mut br = 0usize;
+            let mut bc = 0usize;
+            while k < end {
+                if let Some(le) = rf.literal_end_at(k) {
+                    k = le.min(end);
+                    continue;
+                }
+                match bytes[k] {
+                    b'(' => p += 1,
+                    b')' => p = p.saturating_sub(1),
+                    b'[' => br += 1,
+                    b']' => br = br.saturating_sub(1),
+                    b'{' => bc += 1,
+                    b'}' => bc = bc.saturating_sub(1),
+                    b',' if p == 0 && br == 0 && bc == 0 => break,
+                    _ => {}
+                }
+                k += 1;
+            }
+            i = if k < end && bytes[k] == b',' {
+                skip_rust_ws(bytes, k + 1, end)
+            } else {
+                k
+            };
+            k
+        };
+        arms.push((pat_start, arrow_pos, body_start, body_end));
+    }
+
+    arms
+}
+
+fn handle_rust_binding(
+    ctx: &mut RustFnCtx<'_>,
+    bound: &[String],
+    ty_opt: Option<&str>,
+    rhs_s: usize,
+    rhs_e: usize,
+) {
+    if rhs_s >= rhs_e {
+        return;
+    }
+    let rhs = &ctx.rf.cleaned[rhs_s..rhs_e];
+    let rhs_trim = rhs.trim();
+
+    // Track `reqwest::Client`, `Command`, `OpenOptions`, and `.canonicalize()` bindings
+    if rhs_trim.contains("reqwest::Client::")
+        || rhs_trim.contains("reqwest::blocking::Client::")
+        || (ctx.file_uses_reqwest && rhs_trim.contains("Client::builder("))
+        || (ctx.file_uses_reqwest && rhs_trim.contains("Client::new("))
+    {
+        for id in bound {
+            ctx.reqwest_clients.insert(id.clone());
+        }
+    }
+    if rhs_trim.contains("Command::new(")
+        && !rhs_trim.contains(".output(")
+        && !rhs_trim.contains(".status(")
+        && !rhs_trim.contains(".spawn(")
+    {
+        for id in bound {
+            ctx.cmd_vars.insert(id.clone());
+        }
+    }
+    if rhs_trim.contains("OpenOptions::new(") && !rhs_trim.contains(".open(") {
+        for id in bound {
+            ctx.open_options_vars.insert(id.clone());
+        }
+    }
+    if rhs_trim.contains(".canonicalize(") {
+        for id in bound {
+            ctx.canonicalized.insert(id.clone());
+        }
+    } else {
+        for id in bound {
+            ctx.canonicalized.remove(id);
+        }
+    }
+
+    // Explicit scalar numeric/bool type annotation clears taint
+    if ty_opt.is_some_and(is_rust_scalar_numeric_or_bool_type) {
+        check_rust_sinks(ctx, rhs_s, rhs_e);
+        for id in bound {
+            ctx.vars.remove(id);
+        }
+        return;
+    }
+
+    // Control-flow RHS: `match ... { ... }` or `if ... { ... } else { ... }`
+    let rhs_taint = if rhs_trim.starts_with("match ") || rhs_trim.starts_with("match\t") {
+        walk_rust_match(ctx, rhs_s, rhs_e)
+    } else if rhs_trim.starts_with("if ")
+        || rhs_trim.starts_with("if\t")
+        || rhs_trim.starts_with("if(")
+    {
+        walk_rust_if(ctx, rhs_s, rhs_e)
+    } else if rhs_trim.starts_with("({")
+        || rhs_trim.starts_with("(||")
+        || rhs_trim.starts_with("(move ||")
+    {
+        // IIFE closure `(|| { ... })()` (like `search.rs`)
+        if let Some(ob) = ctx.rf.cleaned[rhs_s..rhs_e].find('{').map(|o| rhs_s + o)
+            && let Some(cb) = ctx.rf.find_matching(ob, b'{', b'}', rhs_e)
+        {
+            walk_rust_block(ctx, ob + 1, cb)
+        } else {
+            check_rust_sinks(ctx, rhs_s, rhs_e);
+            rust_expr_taint(ctx, rhs_s, rhs_e, None)
+        }
+    } else if rhs_trim.starts_with('{') && rhs_trim.ends_with('}') {
+        walk_rust_block(ctx, rhs_s + 1, rhs_e - 1)
+    } else {
+        check_rust_sinks(ctx, rhs_s, rhs_e);
+        check_rust_warp_closures(ctx, rhs_s, rhs_e);
+
+        // Stored XSS source: DB multi-row reads inside an HTML-returning handler
+        if ctx.returns_html
+            && (rhs_trim.contains(".query_map(")
+                || rhs_trim.contains(".fetch_all(")
+                || rhs_trim.contains(".fetch_one("))
+        {
+            let mut safe_for = BTreeSet::new();
+            safe_for.extend(["sqli", "command", "path", "ssrf"]);
+            Some(Taint {
+                source: "db query rows".to_string(),
+                source_line: ctx.rf.line_of(rhs_s),
+                safe_for,
+            })
+        } else if is_rust_sink_call(rhs_trim) {
+            None
+        } else {
+            rust_expr_taint(ctx, rhs_s, rhs_e, None)
+        }
+    };
+
+    for id in bound {
+        if let Some(t) = rhs_taint.clone() {
+            ctx.vars.insert(id.clone(), t);
+        } else {
+            ctx.vars.remove(id);
+        }
+    }
+}
+
+fn is_rust_sink_call(expr: &str) -> bool {
+    expr.contains("Command::new(")
+        || expr.contains("fs::read(")
+        || expr.contains("fs::read_to_string(")
+        || expr.contains("fs::write(")
+        || expr.contains("File::open(")
+        || expr.contains("File::create(")
+        || expr.contains("reqwest::get(")
+        || expr.contains(".send().await")
+        || expr.contains(".query_row(")
+        || expr.contains(".execute(")
+        || expr.contains(".execute_batch(")
+        || expr.contains(".prepare(")
+}
+
+fn check_rust_warp_closures(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) {
+    let slice = &ctx.rf.cleaned[start..end];
+    let has_warp = slice.contains("warp::query")
+        || slice.contains("warp::path::param")
+        || slice.contains("warp::body::form")
+        || slice.contains("warp::body::json");
+    if !has_warp {
+        return;
+    }
+    for meth in [".map(", ".and_then("] {
+        let mut search = start;
+        while let Some(rel) = ctx.rf.cleaned[search..end].find(meth) {
+            let open = search + rel + meth.len() - 1;
+            let Some(close) = ctx.rf.find_matching(open, b'(', b')', end) else {
+                break;
+            };
+            let inner = ctx.rf.cleaned[open + 1..close].trim();
+            let inner_s = skip_rust_ws(ctx.rf.cleaned.as_bytes(), open + 1, close);
+            let after_move = inner
+                .strip_prefix("move")
+                .map(str::trim_start)
+                .unwrap_or(inner);
+            if after_move.starts_with('|')
+                && let Some(pipe1) = ctx.rf.cleaned[inner_s..close]
+                    .find('|')
+                    .map(|o| inner_s + o)
+                && let Some(pipe2) = ctx.rf.cleaned[pipe1 + 1..close]
+                    .find('|')
+                    .map(|o| pipe1 + 1 + o)
+            {
+                let saved = ctx.vars.clone();
+                let params = &ctx.rf.cleaned[pipe1 + 1..pipe2];
+                for raw_p in split_rust_top_level_str(params, b',') {
+                    let pat = split_rust_param_colon(raw_p).map_or(raw_p.trim(), |(p, _)| p);
+                    for id in extract_rust_pattern_idents(pat) {
+                        ctx.vars.insert(
+                            id.clone(),
+                            Taint {
+                                source: format!("warp filter `{id}`"),
+                                source_line: ctx.rf.line_of(pipe1),
+                                safe_for: BTreeSet::new(),
+                            },
+                        );
+                    }
+                }
+                let (bs, be) = trim_rust_range(ctx.rf, pipe2 + 1, close);
+                if bs < be {
+                    if ctx.rf.cleaned.as_bytes()[bs] == b'{'
+                        && ctx.rf.cleaned.as_bytes()[be - 1] == b'}'
+                    {
+                        walk_rust_block(ctx, bs + 1, be - 1);
+                    } else {
+                        walk_rust_stmt(ctx, bs, be);
+                    }
+                }
+                ctx.vars = saved;
+            }
+            search = close + 1;
+        }
+    }
+}
+
+fn is_static_rust_string_expr(rf: &RustFile<'_>, start: usize, end: usize) -> bool {
+    let (mut ts, mut te) = trim_rust_range(rf, start, end);
+    if ts >= te {
+        return false;
+    }
+    let bytes = rf.cleaned.as_bytes();
+    while ts < te && bytes[ts] == b'&' {
+        ts = skip_rust_ws(bytes, ts + 1, te);
+    }
+    // Strip trailing `.as_str()` / `.to_string()` / `.to_owned()` / `.into()`
+    let slice = &rf.cleaned[ts..te];
+    for suffix in [".as_str()", ".to_string()", ".to_owned()", ".into()"] {
+        if slice.ends_with(suffix) {
+            te -= suffix.len();
+            let (ns, ne) = trim_rust_range(rf, ts, te);
+            ts = ns;
+            te = ne;
+            break;
+        }
+    }
+    rf.string_literal_at(ts)
+        .is_some_and(|(s, e, _)| s == ts && e == te)
+}
+
+fn extract_rust_str_content(lit: &str) -> Option<String> {
+    let t = lit.trim();
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        return Some(t[1..t.len() - 1].to_string());
+    }
+    if let Some(rest) = t.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after = &rest[hashes..];
+        if after.starts_with('"') && after.len() >= 2 + hashes {
+            let end_pat_len = 1 + hashes;
+            if after[1..].ends_with(&format!("\"{}", "#".repeat(hashes))) {
+                return Some(after[1..after.len() - end_pat_len].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract inline format capture variable names (`{var}`, `{var:?}`, `{var:.2}`) from a Rust format template.
+fn extract_format_capture_idents(template: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '{' {
+            if chars.peek() == Some(&'{') {
+                chars.next();
+                continue;
+            }
+            let mut inner = String::new();
+            for ch in chars.by_ref() {
+                if ch == '}' {
+                    break;
+                }
+                inner.push(ch);
+            }
+            let name = inner.split(':').next().unwrap_or("").trim();
+            if !name.is_empty()
+                && is_rust_ident_start(name.as_bytes()[0])
+                && name.bytes().all(is_rust_ident_byte)
+            {
+                out.push(name.to_string());
+            }
+        } else if c == '}' && chars.peek() == Some(&'}') {
+            chars.next();
+        }
+    }
+    out
+}
+
+fn combine_rust_taints(taints: Vec<Taint>, target_sink: Option<&'static str>) -> Option<Taint> {
+    let filtered: Vec<Taint> = taints
+        .into_iter()
+        .filter(|t| target_sink.is_none_or(|sk| !t.safe_for.contains(sk)))
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    // Prefer direct HTTP sources over DB-row stored XSS sources when multiple flow together.
+    let primary = filtered
+        .iter()
+        .find(|t| !t.source.starts_with("db query"))
+        .unwrap_or(&filtered[0]);
+    let mut safe_for = filtered[0].safe_for.clone();
+    for t in &filtered[1..] {
+        safe_for.retain(|k| t.safe_for.contains(k));
+    }
+    Some(Taint {
+        source: primary.source.clone(),
+        source_line: primary.source_line,
+        safe_for,
+    })
+}
+
+fn is_rust_xss_sanitizer_name(name: &str) -> bool {
+    let tail = name.rsplit("::").next().unwrap_or(name);
+    let lower = tail.to_ascii_lowercase();
+    name.contains("html_escape::encode_")
+        || name.contains("ammonia::clean")
+        || name.contains("v_htmlescape::escape")
+        || name.contains("htmlescape::encode_")
+        || name.contains("tera::escape_html")
+        || matches!(
+            lower.as_str(),
+            "html_escape"
+                | "escape_html"
+                | "encode_html"
+                | "escape_text"
+                | "encode_text"
+                | "encode_safe"
+                | "encode_double_quoted_attribute"
+                | "encode_single_quoted_attribute"
+                | "encode_quoted_attribute"
+                | "encode_unquoted_attribute"
+                | "esc_html"
+        )
+}
+
+fn is_rust_numeric_conversion_expr(expr: &str) -> bool {
+    let t = expr.trim();
+    if [
+        ".len()",
+        ".is_empty()",
+        ".count()",
+        ".as_u16()",
+        ".as_u32()",
+        ".as_u64()",
+        ".as_i64()",
+        ".as_usize()",
+    ]
+    .iter()
+    .any(|suf| t.ends_with(suf))
+    {
+        return true;
+    }
+    for num_ty in [
+        "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+        "f32", "f64", "bool",
+    ] {
+        if t.contains(&format!(".parse::<{num_ty}>()"))
+            || t.starts_with(&format!("{num_ty}::from("))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn rust_expr_taint(
+    ctx: &RustFnCtx<'_>,
+    start: usize,
+    end: usize,
+    target_sink: Option<&'static str>,
+) -> Option<Taint> {
+    let (mut ts, mut te) = trim_rust_range(ctx.rf, start, end);
+    if ts >= te {
+        return None;
+    }
+    let s = &ctx.rf.cleaned;
+    let bytes = s.as_bytes();
+
+    // Strip leading `&`, `&mut `, `*` and outer balanced `(...)`
+    loop {
+        if ts < te && bytes[ts] == b'&' {
+            ts = skip_rust_ws(bytes, ts + 1, te);
+            if s[ts..te].starts_with("mut ") {
+                ts = skip_rust_ws(bytes, ts + 4, te);
+            }
+            continue;
+        }
+        if ts < te && bytes[ts] == b'*' {
+            ts = skip_rust_ws(bytes, ts + 1, te);
+            continue;
+        }
+        if ts < te && bytes[ts] == b'(' && ctx.rf.find_matching(ts, b'(', b')', te) == Some(te - 1)
+        {
+            let (ns, ne) = trim_rust_range(ctx.rf, ts + 1, te - 1);
+            ts = ns;
+            te = ne;
+            continue;
+        }
+        break;
+    }
+    if ts >= te || is_static_rust_string_expr(ctx.rf, ts, te) {
+        return None;
+    }
+
+    let expr = &s[ts..te];
+    if is_rust_numeric_conversion_expr(expr) {
+        return None;
+    }
+
+    // Check if the expression is a `format!(...)` macro call (optionally with trailing `.as_str()` etc.)
+    if expr.starts_with("format!")
+        && let Some(open_rel) = expr.find('(')
+    {
+        let open = ts + open_rel;
+        if let Some(close) = ctx.rf.find_matching(open, b'(', b')', te) {
+            let tail = s[close + 1..te].trim();
+            let is_whole = tail.is_empty() || tail.starts_with('.') || tail == "?";
+            if is_whole {
+                return rust_format_taint(ctx, open + 1, close, target_sink);
+            }
+        }
+    }
+
+    // Check if expression is an auto-escaped template macro/render (`maud::html!`, `askama` `.render()`)
+    if (expr.starts_with("html!")
+        || expr.starts_with("maud::html!")
+        || (ctx.file_uses_askama && expr.contains(".render(")))
+        && target_sink == Some("xss")
+    {
+        return None;
+    }
+
+    // Check if the entire expression is a call to an XSS sanitizer (`html_escape(...)`, `ammonia::clean(...)`, etc.)
+    if let Some(open_rel) = expr.find('(') {
+        let head = expr[..open_rel].trim();
+        let open = ts + open_rel;
+        if head.bytes().all(|b| is_rust_ident_byte(b) || b == b':')
+            && !head.is_empty()
+            && let Some(close) = ctx.rf.find_matching(open, b'(', b')', te)
+        {
+            let tail = s[close + 1..te].trim();
+            let simple_tail = tail.is_empty()
+                || tail.split('.').skip(1).all(|seg| {
+                    !seg.contains('(') || seg.ends_with("()") || seg.starts_with("unwrap")
+                });
+            if simple_tail && is_rust_xss_sanitizer_name(head) {
+                if target_sink == Some("xss") {
+                    return None;
+                }
+                let mut t = rust_expr_taint(ctx, open + 1, close, target_sink)?;
+                t.safe_for.insert("xss");
+                return Some(t);
+            }
+            // General function call like `super::layout("Search", &body)` or `Html(...)`:
+            // recurse on arguments so mixed sanitized/unsanitized `format!` args are resolved cleanly.
+            if simple_tail && !head.ends_with("Path::new") && !head.ends_with("PathBuf::from") {
+                let args = split_rust_top_level(ctx.rf, open + 1, close, b',');
+                let mut found = Vec::new();
+                for (as_, ae) in args {
+                    if let Some(t) = rust_expr_taint(ctx, as_, ae, target_sink) {
+                        found.push(t);
+                    }
+                }
+                return combine_rust_taints(found, target_sink);
+            }
+        }
+    }
+
+    // Fixed collection lookup `MAP.get(&k)` / `MAP[&k]` where `MAP` is NOT tainted
+    if let Some(recv) = rust_collection_lookup_receiver(expr)
+        && !ctx.vars.contains_key(recv)
+    {
+        return None;
+    }
+
+    // Path basename sanitizer: `Path::new(x).file_name()` / `PathBuf::from(x).file_name()`
+    let has_path_file_name = (expr.contains("Path::new(") || expr.contains("PathBuf::from("))
+        && expr.contains(".file_name()");
+
+    // Collect taints from identifiers (and any nested `format!(...)` calls) in this expression.
+    let mut found = Vec::new();
+    let mut format_spans: Vec<(usize, usize)> = Vec::new();
+    let mut scan = ts;
+    while let Some(rel) = s[scan..te].find("format!") {
+        let abs = scan + rel;
+        if ctx.rf.literal_end_at(abs).is_some() {
+            scan = abs + 7;
+            continue;
+        }
+        if let Some(open_rel) = s[abs + 7..te].find('(') {
+            let open = abs + 7 + open_rel;
+            if let Some(close) = ctx.rf.find_matching(open, b'(', b')', te) {
+                if let Some(t) = rust_format_taint(ctx, open + 1, close, target_sink) {
+                    found.push(t);
+                }
+                format_spans.push((abs, close + 1));
+                scan = close + 1;
+                continue;
+            }
+        }
+        scan = abs + 7;
+    }
+
+    // Check remaining identifier references outside literals and outside already-processed `format!` spans.
+    let mut i = ts;
+    while i < te {
+        if let Some(le) = ctx.rf.literal_end_at(i) {
+            i = le.min(te);
+            continue;
+        }
+        if let Some(&(_, fe)) = format_spans.iter().find(|&&(fs, fe)| i >= fs && i < fe) {
+            i = fe;
+            continue;
+        }
+        if is_rust_ident_start(bytes[i]) {
+            let preceded_by_dot = i > ts && bytes[i - 1] == b'.';
+            let preceded_by_colon = i >= ts + 2 && bytes[i - 1] == b':' && bytes[i - 2] == b':';
+            if let Some((word, next)) = read_rust_word(s, i, te) {
+                // Check full `a::b::c(...)` path calls for XSS sanitizers inside compound expressions
+                let mut path_end = next;
+                while path_end + 2 < te && bytes[path_end] == b':' && bytes[path_end + 1] == b':' {
+                    if let Some((_, seg_end)) = read_rust_word(s, path_end + 2, te) {
+                        path_end = seg_end;
+                    } else {
+                        break;
+                    }
+                }
+                let path_str = &s[i..path_end];
+                let path_ws = skip_rust_ws(bytes, path_end, te);
+                if !preceded_by_dot
+                    && !preceded_by_colon
+                    && bytes.get(path_ws) == Some(&b'(')
+                    && is_rust_xss_sanitizer_name(path_str)
+                    && let Some(close) = ctx.rf.find_matching(path_ws, b'(', b')', te)
+                {
+                    if target_sink != Some("xss")
+                        && let Some(mut t) = rust_expr_taint(ctx, path_ws + 1, close, target_sink)
+                    {
+                        t.safe_for.insert("xss");
+                        found.push(t);
+                    }
+                    i = close + 1;
+                    continue;
+                }
+                let next_ws = skip_rust_ws(bytes, next, te);
+                let is_call = bytes.get(next_ws) == Some(&b'(');
+                if !preceded_by_dot
+                    && !preceded_by_colon
+                    && !is_call
+                    && let Some(mut t) = ctx.vars.get(word).cloned()
+                {
+                    if has_path_file_name {
+                        t.safe_for.insert("path");
+                    }
+                    found.push(t);
+                }
+                i = next;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    combine_rust_taints(found, target_sink)
+}
+
+fn rust_format_taint(
+    ctx: &RustFnCtx<'_>,
+    args_start: usize,
+    args_end: usize,
+    target_sink: Option<&'static str>,
+) -> Option<Taint> {
+    let args = split_rust_top_level(ctx.rf, args_start, args_end, b',');
+    if args.is_empty() {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut named_keys = BTreeSet::new();
+
+    for &(as_, ae) in &args[1..] {
+        let (ts, te) = trim_rust_range(ctx.rf, as_, ae);
+        if ts >= te {
+            continue;
+        }
+        // Check named argument `key = expr`
+        let (val_s, val_e) = if let Some(eq) = find_top_level_assign(ctx.rf, ts, te) {
+            let key = ctx.rf.cleaned[ts..eq].trim();
+            if key.bytes().all(is_rust_ident_byte) && !key.is_empty() {
+                named_keys.insert(key.to_string());
+                (eq + 1, te)
+            } else {
+                (ts, te)
+            }
+        } else {
+            (ts, te)
+        };
+        if let Some(t) = rust_expr_taint(ctx, val_s, val_e, target_sink) {
+            found.push(t);
+        }
+    }
+
+    // Inspect inline `{var}` captures in template string `args[0]`
+    let (t0s, t0e) = trim_rust_range(ctx.rf, args[0].0, args[0].1);
+    if let Some(tmpl) = extract_rust_str_content(&ctx.rf.cleaned[t0s..t0e]) {
+        for cap in extract_format_capture_idents(&tmpl) {
+            if !named_keys.contains(&cap)
+                && let Some(t) = ctx.vars.get(&cap)
+            {
+                found.push(t.clone());
+            }
+        }
+    }
+
+    combine_rust_taints(found, target_sink)
+}
+
+fn rust_collection_lookup_receiver(expr: &str) -> Option<&str> {
+    let t = expr.trim();
+    if let Some(pos) = t.find(".get(") {
+        let recv = t[..pos].trim();
+        if recv.bytes().all(is_rust_ident_byte)
+            && !recv.is_empty()
+            && !matches!(recv, "client" | "http" | "http_client" | "reqwest")
+        {
+            return Some(recv);
+        }
+    }
+    if let Some(pos) = t.find('[') {
+        let recv = t[..pos].trim();
+        if recv.bytes().all(is_rust_ident_byte) && !recv.is_empty() {
+            return Some(recv);
+        }
+    }
+    None
+}
+
+fn check_rust_sinks(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    check_rust_sqli_sinks(ctx, start, end);
+    check_rust_cmdi_sinks(ctx, start, end);
+    check_rust_path_sinks(ctx, start, end);
+    check_rust_ssrf_sinks(ctx, start, end);
+    check_rust_xss_sinks(ctx, start, end);
+}
+
+fn find_rust_calls(
+    rf: &RustFile<'_>,
+    start: usize,
+    end: usize,
+    needle: &str,
+) -> Vec<(usize, usize, usize)> {
+    let s = &rf.cleaned;
+    let bytes = s.as_bytes();
+    let nb = needle.as_bytes();
+    let mut out = Vec::new();
+    let mut i = start;
+    while i + nb.len() <= end {
+        if let Some(le) = rf.literal_end_at(i) {
+            i = le.min(end);
+            continue;
+        }
+        if &bytes[i..i + nb.len()] == nb {
+            // Word boundary check when needle starts with an identifier char
+            let left_ok = !is_rust_ident_byte(nb[0]) || i == 0 || !is_rust_ident_byte(bytes[i - 1]);
+            if left_ok {
+                let open = i + nb.len() - 1;
+                if let Some(close) = rf.find_matching(open, b'(', b')', end) {
+                    out.push((i, open, close));
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn check_rust_sqli_sinks(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) {
+    const SQL_CALLS: &[&str] = &[
+        ".execute(",
+        ".execute_batch(",
+        ".query_row(",
+        ".query_row_and_then(",
+        ".prepare(",
+        ".prepare_cached(",
+        "sqlx::query(",
+        "sqlx::query_as(",
+        "sqlx::query_scalar(",
+        "sql_query(",
+    ];
+    for &needle in SQL_CALLS {
+        for (pos, open, close) in find_rust_calls(ctx.rf, start, end, needle) {
+            let args = split_rust_top_level(ctx.rf, open + 1, close, b',');
+            let Some(&(arg0_s, arg0_e)) = args.first() else {
+                continue;
+            };
+            // Static SQL string literals (parameterized queries with `?1`, `$1`, `params![...]`) are safe.
+            if is_static_rust_string_expr(ctx.rf, arg0_s, arg0_e) {
+                continue;
+            }
+            if let Some(t) = rust_expr_taint(ctx, arg0_s, arg0_e, Some("sqli")) {
+                let line = ctx.rf.line_of(pos);
+                let arg_text = ctx.rf.cleaned[arg0_s..arg0_e]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let cname = needle.trim_start_matches('.').trim_end_matches('(');
+                ctx.emit("sqli", line, &t, format!("sqli:{cname}({arg_text})"));
+            }
+        }
+    }
+}
+
+fn check_rust_cmdi_sinks(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) {
+    // 1. `Command::new(prog)...arg(x)...args(y)`
+    for (pos, open, close) in find_rust_calls(ctx.rf, start, end, "Command::new(") {
+        let line = ctx.rf.line_of(pos);
+        // Check program argument
+        if let Some(t) = rust_expr_taint(ctx, open + 1, close, Some("command")) {
+            let arg_text = ctx.rf.cleaned[open + 1..close]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            ctx.emit(
+                "command",
+                line,
+                &t,
+                format!("command:Command::new({arg_text})"),
+            );
+            continue;
+        }
+        // Check chained `.arg(...)` / `.args(...)` following `Command::new(...)`
+        for meth in [".arg(", ".args("] {
+            for (_mpos, mopen, mclose) in find_rust_calls(ctx.rf, close + 1, end, meth) {
+                if let Some(t) = rust_expr_taint(ctx, mopen + 1, mclose, Some("command")) {
+                    let arg_text = ctx.rf.cleaned[mopen + 1..mclose]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let mname = meth.trim_start_matches('.').trim_end_matches('(');
+                    ctx.emit(
+                        "command",
+                        line,
+                        &t,
+                        format!("command:Command::{mname}({arg_text})"),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Separate-statement `cmd_var.arg(...)` / `cmd_var.args(...)` (including chained `.arg("-c").arg(&input)`)
+    let cmd_vars: Vec<String> = ctx.cmd_vars.iter().cloned().collect();
+    let stmt_slice = &ctx.rf.cleaned[start..end];
+    for var in cmd_vars {
+        let prefix = format!("{var}.");
+        if let Some(rel) = stmt_slice.find(&prefix) {
+            let abs = start + rel;
+            let left_ok = abs == 0 || !is_rust_ident_byte(ctx.rf.cleaned.as_bytes()[abs - 1]);
+            if left_ok {
+                for meth in [".arg(", ".args("] {
+                    for (pos, open, close) in find_rust_calls(ctx.rf, abs + var.len(), end, meth) {
+                        if let Some(t) = rust_expr_taint(ctx, open + 1, close, Some("command")) {
+                            let line = ctx.rf.line_of(pos);
+                            let arg_text = ctx.rf.cleaned[open + 1..close]
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let mname = meth.trim_start_matches('.').trim_end_matches('(');
+                            ctx.emit(
+                                "command",
+                                line,
+                                &t,
+                                format!("command:Command::{mname}({arg_text})"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_rust_path_sinks(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) {
+    if ctx.path_guarded {
+        return;
+    }
+    const PATH_CALLS: &[&str] = &[
+        "fs::read(",
+        "fs::read_to_string(",
+        "fs::write(",
+        "fs::remove_file(",
+        "fs::remove_dir_all(",
+        "fs::copy(",
+        "fs::rename(",
+        "fs::metadata(",
+        "File::open(",
+        "File::create(",
+    ];
+    for &needle in PATH_CALLS {
+        for (pos, open, close) in find_rust_calls(ctx.rf, start, end, needle) {
+            let args = split_rust_top_level(ctx.rf, open + 1, close, b',');
+            let check_count = if needle == "fs::copy(" || needle == "fs::rename(" {
+                args.len().min(2)
+            } else {
+                args.len().min(1)
+            };
+            for &(as_, ae) in &args[..check_count] {
+                if is_static_rust_string_expr(ctx.rf, as_, ae) {
+                    continue;
+                }
+                if let Some(t) = rust_expr_taint(ctx, as_, ae, Some("path")) {
+                    let line = ctx.rf.line_of(pos);
+                    let arg_text = ctx.rf.cleaned[as_..ae]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let cname = needle.trim_end_matches('(');
+                    ctx.emit("path", line, &t, format!("path:{cname}({arg_text})"));
+                }
+            }
+        }
+    }
+
+    // `OpenOptions::new()...open(path)`
+    for (pos, _open, close) in find_rust_calls(ctx.rf, start, end, "OpenOptions::new(") {
+        for (_opos, oopen, oclose) in find_rust_calls(ctx.rf, close + 1, end, ".open(") {
+            if let Some(t) = rust_expr_taint(ctx, oopen + 1, oclose, Some("path")) {
+                let line = ctx.rf.line_of(pos);
+                let arg_text = ctx.rf.cleaned[oopen + 1..oclose]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                ctx.emit(
+                    "path",
+                    line,
+                    &t,
+                    format!("path:OpenOptions::open({arg_text})"),
+                );
+            }
+        }
+    }
+
+    // Bound `OpenOptions` variable: `opts.open(path)`
+    let oo_vars: Vec<String> = ctx.open_options_vars.iter().cloned().collect();
+    for var in oo_vars {
+        let needle = format!("{var}.open(");
+        for (pos, open, close) in find_rust_calls(ctx.rf, start, end, &needle) {
+            if let Some(t) = rust_expr_taint(ctx, open + 1, close, Some("path")) {
+                let line = ctx.rf.line_of(pos);
+                let arg_text = ctx.rf.cleaned[open + 1..close]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                ctx.emit(
+                    "path",
+                    line,
+                    &t,
+                    format!("path:OpenOptions::open({arg_text})"),
+                );
+            }
+        }
+    }
+}
+
+fn check_rust_ssrf_sinks(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) {
+    if ctx.ssrf_guarded {
+        return;
+    }
+    // 1. Direct `reqwest::get(url)` / `reqwest::blocking::get(url)`
+    for needle in ["reqwest::get(", "reqwest::blocking::get("] {
+        for (pos, open, close) in find_rust_calls(ctx.rf, start, end, needle) {
+            if is_static_rust_string_expr(ctx.rf, open + 1, close) {
+                continue;
+            }
+            if let Some(t) = rust_expr_taint(ctx, open + 1, close, Some("ssrf")) {
+                let line = ctx.rf.line_of(pos);
+                let arg_text = ctx.rf.cleaned[open + 1..close]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                ctx.emit("ssrf", line, &t, format!("ssrf:reqwest::get({arg_text})"));
+            }
+        }
+    }
+
+    // 2. Method calls `.get(url)`, `.post(url)`, `.put(url)`, `.delete(url)`, `.patch(url)`, `.head(url)`, `.request(method, url)`
+    const HTTP_METHODS: &[(&str, usize)] = &[
+        (".get(", 0),
+        (".post(", 0),
+        (".put(", 0),
+        (".delete(", 0),
+        (".patch(", 0),
+        (".head(", 0),
+        (".request(", 1),
+    ];
+    let slice = &ctx.rf.cleaned[start..end];
+    let has_reqwest_client_expr =
+        slice.contains("reqwest::Client::") || slice.contains("reqwest::blocking::Client::");
+    for &(meth, url_idx) in HTTP_METHODS {
+        for (pos, open, close) in find_rust_calls(ctx.rf, start, end, meth) {
+            // Verify receiver is a reqwest client (to avoid false positives on `headers.get(...)`, `map.get(...)`, `r.get(...)`).
+            let before = ctx.rf.cleaned[start..pos].trim_end();
+            let recv_ident = before
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            let after_tail = &ctx.rf.cleaned[close + 1..end];
+            let is_known_client = ctx.reqwest_clients.contains(recv_ident);
+            let is_chained_send = ctx.file_uses_reqwest
+                && after_tail.contains(".send(")
+                && !ctx.vars.contains_key(recv_ident);
+            if !is_known_client && !has_reqwest_client_expr && !is_chained_send {
+                continue;
+            }
+            let args = split_rust_top_level(ctx.rf, open + 1, close, b',');
+            let Some(&(url_s, url_e)) = args.get(url_idx) else {
+                continue;
+            };
+            if is_static_rust_string_expr(ctx.rf, url_s, url_e) {
+                continue;
+            }
+            if let Some(t) = rust_expr_taint(ctx, url_s, url_e, Some("ssrf")) {
+                let line = ctx.rf.line_of(pos);
+                let arg_text = ctx.rf.cleaned[url_s..url_e]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mname = meth.trim_start_matches('.').trim_end_matches('(');
+                ctx.emit(
+                    "ssrf",
+                    line,
+                    &t,
+                    format!("ssrf:reqwest::{mname}({arg_text})"),
+                );
+            }
+        }
+    }
+}
+
+fn check_rust_xss_sinks(ctx: &mut RustFnCtx<'_>, start: usize, end: usize) {
+    // 1. Axum `Html(...)` / `axum::response::Html(...)`, Rocket `RawHtml(...)`, Warp `warp::reply::html(...)`
+    for needle in ["Html(", "RawHtml(", "warp::reply::html("] {
+        for (pos, open, close) in find_rust_calls(ctx.rf, start, end, needle) {
+            if is_static_rust_string_expr(ctx.rf, open + 1, close) {
+                continue;
+            }
+            if let Some(t) = rust_expr_taint(ctx, open + 1, close, Some("xss")) {
+                let line = ctx.rf.line_of(pos);
+                let arg_text = ctx.rf.cleaned[open + 1..close]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let cname = needle.trim_end_matches('(');
+                ctx.emit("xss", line, &t, format!("xss:{cname}({arg_text})"));
+            }
+        }
+    }
+
+    // 2. Actix-web `HttpResponse::Ok().content_type("text/html").body(...)`
+    let slice = &ctx.rf.cleaned[start..end];
+    if slice.contains("HttpResponse::")
+        && (slice.contains("text/html") || slice.contains("ContentType::html"))
+    {
+        for (pos, open, close) in find_rust_calls(ctx.rf, start, end, ".body(") {
+            if is_static_rust_string_expr(ctx.rf, open + 1, close) {
+                continue;
+            }
+            if let Some(t) = rust_expr_taint(ctx, open + 1, close, Some("xss")) {
+                let line = ctx.rf.line_of(pos);
+                let arg_text = ctx.rf.cleaned[open + 1..close]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                ctx.emit(
+                    "xss",
+                    line,
+                    &t,
+                    format!("xss:HttpResponse::body({arg_text})"),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2961,6 +5727,386 @@ public class Demo extends HttpServlet {
         assert!(
             !ids("Demo.java", safe_literal).contains(&"taint.java.xss".to_string()),
             "static string literal containing variable name must not trigger XSS"
+        );
+    }
+
+    #[test]
+    fn rust_axum_and_actix_sqli_true_positives_and_parameterized_safe() {
+        let axum_sqli = concat!(
+            "use axum::extract::{Form, Query};\n\n",
+            "pub async fn login(Form(f): Form<LoginForm>) {\n",
+            "    let sql = format",
+            r#"!("SELECT id FROM users WHERE username='{}'", f.username);"#,
+            "\n",
+            "    let _ = conn.query_row(&sql, [], |r| r.get::<_, i64>(0));\n",
+            "}\n\n",
+            "pub async fn search(Query(Params { q, .. }): Query<Params>) {\n",
+            "    let sql = format",
+            r#"!("SELECT * FROM products WHERE name LIKE '%{}%'", q);"#,
+            "\n",
+            "    let _ = (|| -> Result<(), ()> {\n",
+            "        let mut stmt = conn.prepare(&sql)?;\n",
+            "        Ok(())\n",
+            "    })();\n",
+            "}\n",
+        );
+        let findings = analyze("src/routes/auth.rs", axum_sqli);
+        assert_eq!(
+            findings.len(),
+            2,
+            "expected 2 Axum SQLi findings, got {findings:?}"
+        );
+        for f in &findings {
+            assert_eq!(f.rule_id, "taint.rs.sqli");
+            assert_eq!(f.severity, Severity::High);
+            assert!(
+                f.description.contains("CWE-89"),
+                "missing CWE-89 in {}",
+                f.description
+            );
+        }
+
+        let actix_sqli = concat!(
+            "use actix_web::web;\n\n",
+            "async fn lookup(q: web::Query<Search>) {\n",
+            "    let stmt = format",
+            r#"!("DELETE FROM items WHERE name = '{}'", q.name.trim());"#,
+            "\n",
+            "    let _ = conn.execute(&stmt, []);\n",
+            "    let _ = sqlx::query(&stmt).execute(&pool).await;\n",
+            "    let _ = diesel::sql_query(stmt).execute(&mut pg);\n",
+            "}\n",
+        );
+        let actix_findings = analyze("src/handlers.rs", actix_sqli);
+        assert_eq!(
+            actix_findings.len(),
+            3,
+            "expected 3 Actix/sqlx/diesel SQLi findings, got {actix_findings:?}"
+        );
+        assert!(actix_findings.iter().all(|f| f.rule_id == "taint.rs.sqli"));
+
+        // Parameterized queries MUST NOT be flagged
+        let safe_sql = r#"
+use axum::extract::{Form, Path, Query};
+
+pub async fn safe_queries(
+    Query(q): Query<SearchQ>,
+    Form(f): Form<ReviewForm>,
+    Path(id): Path<i64>,
+) {
+    let _ = conn.query_row("SELECT * FROM users WHERE name = ?1", params![q.name], |r| r.get::<_, String>(0));
+    let _ = conn.execute("INSERT INTO reviews (author, body) VALUES (?1, ?2)", rusqlite::params![f.author, f.body]);
+    let _ = conn.query_row("SELECT * FROM users WHERE id = ?1", [id], |r| r.get::<_, String>(0));
+    let _ = sqlx::query("SELECT * FROM items WHERE q = $1").bind(&q.name).fetch_all(&pool).await;
+}
+"#;
+        let safe = analyze("src/routes/safe.rs", safe_sql);
+        assert!(
+            safe.is_empty(),
+            "parameterized SQL queries must not be flagged, got {safe:?}"
+        );
+    }
+
+    #[test]
+    fn rust_cmdi_true_positives_and_static_command_safe() {
+        let vuln = concat!(
+            "use axum::extract::Query;\n",
+            "use std::process::Command;\n\n",
+            "pub async fn ping(Query(q): Query<PingQ>) {\n",
+            r#"    let cmd = format!("ping -c 1 {}", q.host);"#,
+            "\n",
+            "    let _ = Command",
+            r#"::new("sh").arg("-c").arg(&cmd).output();"#,
+            "\n",
+            "}\n\n",
+            r#"#[get("/run?<tool>")]"#,
+            "\n",
+            "fn rocket_run(tool: String) {\n",
+            "    let mut c = Command",
+            r#"::new("sh");"#,
+            "\n",
+            r#"    c.arg("-c").arg(tool.as_str());"#,
+            "\n",
+            "    let _ = c.output();\n",
+            "}\n\n",
+            "async fn actix_exec(form: web::Form<RunForm>) {\n",
+            "    let _ = Command",
+            r#"::new("bash").args(["-c", &form.script]).status();"#,
+            "\n",
+            "}\n",
+        );
+        let findings = analyze("src/routes/ping.rs", vuln);
+        assert_eq!(
+            findings.len(),
+            3,
+            "expected 3 CMDi findings, got {findings:?}"
+        );
+        for f in &findings {
+            assert_eq!(f.rule_id, "taint.rs.cmdi");
+            assert_eq!(f.severity, Severity::High);
+            assert!(
+                f.description.contains("CWE-78"),
+                "missing CWE-78 in {}",
+                f.description
+            );
+        }
+
+        let safe = r#"
+use axum::extract::Query;
+use std::process::Command;
+
+pub async fn safe_cmd(Query(_q): Query<PingQ>) {
+    let _ = Command::new("uname").arg("-a").output();
+}
+"#;
+        assert!(
+            analyze("src/routes/safe_cmd.rs", safe).is_empty(),
+            "static Command::new must not trigger CMDi"
+        );
+    }
+
+    #[test]
+    fn rust_path_traversal_true_positives_and_sanitizers_safe() {
+        let vuln = r#"
+use axum::extract::{Multipart, Query};
+use std::fs::{self, File, OpenOptions};
+use std::path::PathBuf;
+
+pub async fn download(Query(q): Query<DownloadQ>) {
+    let target = PathBuf::from("/srv/files").join(&q.file);
+    let _ = fs::read(&target);
+}
+
+pub async fn upload(mut mp: Multipart) {
+    while let Ok(Some(field)) = mp.next_field().await {
+        let name = field.file_name().unwrap_or("upload.bin").to_string();
+        let dest = PathBuf::from("/tmp/uploads").join(&name);
+        let _ = fs::write(&dest, b"data");
+    }
+}
+
+async fn actix_open(path: web::Path<String>) {
+    let p = format!("/var/data/{}", path);
+    let _ = File::open(&p);
+    let _ = OpenOptions::new().read(true).open(&p);
+}
+"#;
+        let findings = analyze("src/routes/files.rs", vuln);
+        assert_eq!(
+            findings.len(),
+            4,
+            "expected 4 path traversal findings, got {findings:?}"
+        );
+        for f in &findings {
+            assert_eq!(f.rule_id, "taint.rs.path-traversal");
+            assert_eq!(f.severity, Severity::High);
+            assert!(
+                f.description.contains("CWE-22"),
+                "missing CWE-22 in {}",
+                f.description
+            );
+        }
+
+        let safe = r#"
+use axum::extract::Query;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+pub async fn safe_canonicalize(Query(q): Query<DownloadQ>) -> Result<Vec<u8>, ()> {
+    let base = PathBuf::from("/srv/files").canonicalize().unwrap();
+    let cand = base.join(&q.file).canonicalize().unwrap();
+    if !cand.starts_with(&base) {
+        return Err(());
+    }
+    Ok(fs::read(&cand).unwrap())
+}
+
+pub async fn safe_file_name(Query(q): Query<DownloadQ>) {
+    let safe = Path::new(&q.file).file_name().unwrap();
+    let dest = PathBuf::from("/srv/files").join(safe);
+    let _ = fs::read(&dest);
+}
+
+pub async fn safe_parent_dir(Query(q): Query<DownloadQ>) -> Result<String, ()> {
+    if Path::new(&q.file).components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(());
+    }
+    Ok(fs::read_to_string(PathBuf::from("/srv").join(&q.file)).unwrap())
+}
+
+pub async fn safe_dotdot(Query(q): Query<DownloadQ>) -> Result<String, ()> {
+    if q.file.contains("..") {
+        return Err(());
+    }
+    Ok(fs::read_to_string(PathBuf::from("/srv").join(&q.file)).unwrap())
+}
+"#;
+        let safe_findings = analyze("src/routes/safe_files.rs", safe);
+        assert!(
+            safe_findings.is_empty(),
+            "sanitized path traversal handlers must not be flagged, got {safe_findings:?}"
+        );
+    }
+
+    #[test]
+    fn rust_ssrf_true_positives_and_allowlist_safe() {
+        let vuln = r#"
+use axum::extract::Query;
+use actix_web::web;
+
+pub async fn fetch(Query(q): Query<FetchQ>) {
+    let client = reqwest::Client::builder().build().unwrap();
+    let _ = client.get(&q.url).send().await;
+}
+
+async fn proxy(body: web::Json<ProxyReq>) {
+    let _ = reqwest::get(&body.target).await;
+    let client = reqwest::Client::new();
+    let _ = client.post(body.target.clone()).send().await;
+}
+"#;
+        let findings = analyze("src/routes/fetch.rs", vuln);
+        assert_eq!(
+            findings.len(),
+            3,
+            "expected 3 SSRF findings, got {findings:?}"
+        );
+        for f in &findings {
+            assert_eq!(f.rule_id, "taint.rs.ssrf");
+            assert_eq!(f.severity, Severity::High);
+            assert!(
+                f.description.contains("CWE-918"),
+                "missing CWE-918 in {}",
+                f.description
+            );
+        }
+
+        let safe = r#"
+use axum::extract::Query;
+
+pub async fn safe_fetch(Query(q): Query<FetchQ>) -> Result<(), ()> {
+    let allowed = ["api.example.com"];
+    if !allowed.contains(&q.host.as_str()) {
+        return Err(());
+    }
+    let client = reqwest::Client::new();
+    let url = format!("https://{}/status", q.host);
+    let _ = client.get(&url).send().await;
+    Ok(())
+}
+
+pub async fn static_fetch(Query(_q): Query<FetchQ>) {
+    let _ = reqwest::get("https://status.example.com/health").await;
+}
+"#;
+        let safe_findings = analyze("src/routes/safe_fetch.rs", safe);
+        assert!(
+            safe_findings.is_empty(),
+            "allowlisted and static URLs must not trigger SSRF, got {safe_findings:?}"
+        );
+    }
+
+    #[test]
+    fn rust_xss_true_positives_and_sanitizers_safe() {
+        let vuln = r#"
+use axum::extract::Query;
+use axum::response::Html;
+
+pub async fn search(Query(sq): Query<SearchQ>) -> Html<String> {
+    let body = format!("<h1>Results for {}</h1>", sq.q);
+    Html(body)
+}
+
+#[get("/greet?<name>")]
+fn rocket_greet(name: String) -> RawHtml<String> {
+    RawHtml(format!("<p>Hello {name}</p>"))
+}
+
+async fn actix_greet(q: web::Query<NameQ>) -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type("text/html")
+        .body(format!("<div>{}</div>", q.name))
+}
+
+pub async fn reviews(State(st): State<AppState>) -> Html<String> {
+    let rows = stmt.query_map([], |r| Ok(r.get::<_, String>(0)?)).unwrap();
+    let mut items = String::new();
+    for row in rows.flatten() {
+        items.push_str(&format!("<li>{}</li>", row));
+    }
+    Html(format!("<ul>{items}</ul>"))
+}
+"#;
+        let findings = analyze("src/routes/xss.rs", vuln);
+        assert_eq!(
+            findings.len(),
+            4,
+            "expected 4 XSS findings (Axum, Rocket, Actix, stored DB rows), got {findings:?}"
+        );
+        for f in &findings {
+            assert_eq!(f.rule_id, "taint.rs.xss");
+            assert_eq!(f.severity, Severity::High);
+            assert!(
+                f.description.contains("CWE-79"),
+                "missing CWE-79 in {}",
+                f.description
+            );
+        }
+
+        let safe = r#"
+use axum::extract::Query;
+use axum::response::Html;
+
+pub async fn safe_xss(Query(q): Query<SearchQ>) -> Html<String> {
+    let escaped = html_escape::encode_text(&q.q);
+    let cleaned = ammonia::clean(&q.q);
+    Html(format!("<p>{escaped}</p><div>{cleaned}</div>"))
+}
+"#;
+        let safe_findings = analyze("src/routes/safe_xss.rs", safe);
+        assert!(
+            safe_findings.is_empty(),
+            "html_escape and ammonia::clean must clear XSS taint, got {safe_findings:?}"
+        );
+    }
+
+    #[test]
+    fn rust_skips_non_handlers_std_path_and_cfg_test() {
+        let code = concat!(
+            "use std::fs;\n",
+            "use std::path::Path;\n",
+            "use std::process::Command;\n",
+            "use axum::http::HeaderMap;\n\n",
+            "pub fn utility_read(p: &Path, sql: &str, cmd: &str) {\n",
+            "    let _ = fs::read_to_string(p);\n",
+            "    let _ = conn.execute(sql, []);\n",
+            "    let _ = Command",
+            r#"::new("sh").arg("-c").arg(cmd).output();"#,
+            "\n",
+            "}\n\n",
+            "pub async fn telemetry(headers: HeaderMap) {\n",
+            r#"    let _ = headers.get("x-request-id");"#,
+            "\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use axum::extract::Query;\n",
+            "    async fn fake_vuln(Query(q): Query<Q>) {\n",
+            "        let sql = format",
+            r#"!("SELECT * FROM t WHERE x = '{}'", q.x);"#,
+            "\n",
+            "        let _ = conn.execute(&sql, []);\n",
+            "        let _ = std::fs::read(&q.x);\n",
+            "        let _ = std::process::Command",
+            r#"::new("sh").arg("-c").arg(&q.x).output();"#,
+            "\n",
+            "    }\n",
+            "}\n",
+        );
+        let findings = analyze("src/util.rs", code);
+        assert!(
+            findings.is_empty(),
+            "non-handler utilities, HeaderMap::get, and #[cfg(test)] must produce 0 findings, got {findings:?}"
         );
     }
 }
