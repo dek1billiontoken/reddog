@@ -3,6 +3,7 @@
 //! Line-based regex rules scoped by file extension so no third-party scanner
 //! binary (such as Semgrep) is required.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -342,11 +343,11 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         Rule::new(
             "sast.rs-weak-hash",
             &[Rust],
-            r"\b(?:Md5|Sha1)::new\s*\(",
+            r"\b(?:Md5|Sha1)::(?:new|digest|default|from)\s*\(|\bmd5::(?:compute\s*\(|Context\b)|\bsha1::(?:Sha1\b|Digest\b|new\s*\(|digest\s*\(|compute\s*\(|from\s*\()",
             Severity::Medium,
             "CWE-328",
             "Weak cryptographic hash algorithm (MD5/SHA-1)",
-            "Use Sha256 or Blake3 for cryptographic digests.",
+            "Use Sha256 or Blake3 for cryptographic digests, or Argon2/bcrypt for passwords.",
         ),
         // TLS verification disabled
         Rule::new(
@@ -575,7 +576,674 @@ pub fn scan_text(path: &str, text: &str) -> Vec<Finding> {
             );
         }
     }
+    if lang == Language::Rust {
+        scan_rust_structured(path, text, &mut out);
+    }
     out
+}
+
+fn rust_finding(
+    path: &str,
+    line_num: u32,
+    rule_id: &'static str,
+    severity: Severity,
+    cwe: &'static str,
+    title: &'static str,
+    remediation: &'static str,
+) -> Finding {
+    Finding::new(
+        SCANNER,
+        rule_id,
+        Category::CodeWeakness,
+        severity,
+        title,
+        Location::File {
+            path: path.to_string(),
+            line: Some(line_num),
+        },
+    )
+    .description(format!("{title} ({cwe})"))
+    .remediation(remediation)
+}
+
+/// Strip a trailing `//` comment outside string literals.
+fn strip_rust_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Extract a leading Rust regular or raw string literal (`"..."`, `r"..."`, `r#"..."#`).
+/// Returns `(content, end_byte_index)` where `end_byte_index` is immediately after the closing delimiter.
+fn extract_rust_string_literal(s: &str) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'"' {
+        i += 1;
+        let mut out = String::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                let next = bytes[i + 1];
+                if next == b'\n' || next == b'\r' {
+                    // Rust string line continuation skips backslash, newline, and leading spaces.
+                    i += 2;
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if let Some(ch) = s[i + 1..].chars().next() {
+                    out.push(ch);
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+                return None;
+            }
+            if b == b'"' {
+                return Some((out, i + 1));
+            }
+            let ch = s[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        return None;
+    }
+    if bytes[i] == b'r' {
+        let mut j = i + 1;
+        let mut hashes = 0usize;
+        while j < bytes.len() && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'"' {
+            let start = j + 1;
+            let mut k = start;
+            while k < bytes.len() {
+                if bytes[k] == b'"' {
+                    let mut matched = 0usize;
+                    while matched < hashes
+                        && k + 1 + matched < bytes.len()
+                        && bytes[k + 1 + matched] == b'#'
+                    {
+                        matched += 1;
+                    }
+                    if matched == hashes {
+                        return Some((s[start..k].to_string(), k + 1 + hashes));
+                    }
+                }
+                k += 1;
+            }
+        }
+    }
+    None
+}
+
+fn is_rust_string_literal(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    extract_rust_string_literal(trimmed).is_some_and(|(_, end)| trimmed[end..].trim().is_empty())
+}
+
+/// True if a Rust `format!` template contains at least one unescaped `{...}` placeholder.
+fn has_format_placeholder(template: &str) -> bool {
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '{' {
+            if chars.peek() == Some(&'{') {
+                chars.next();
+                continue;
+            }
+            for inner in chars.by_ref() {
+                if inner == '}' {
+                    return true;
+                }
+                if inner == '{' {
+                    break;
+                }
+            }
+        } else if c == '}' && chars.peek() == Some(&'}') {
+            chars.next();
+        }
+    }
+    false
+}
+
+/// True if a formatted string begins with a SQL DML statement (SELECT/INSERT/UPDATE/DELETE).
+fn is_sql_dml_template(sql: &str) -> bool {
+    static SELECT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)^\s*SELECT\s+.+?\s+FROM\s+(?:[A-Za-z_"`\[]|\{)"#).unwrap()
+    });
+    static SELECT_UPPER_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*SELECT\b").unwrap());
+    static SQL_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:WHERE|JOIN|ORDER\s+BY|GROUP\s+BY|LIMIT|HAVING|UNION)\b|[=*]").unwrap()
+    });
+    static DML_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?is)^\s*(?:INSERT\s+(?:OR\s+\w+\s+|IGNORE\s+)?INTO\s+(?:[A-Za-z_"`\[]|\{)|UPDATE\s+(?:[A-Za-z_"`\[\].]+|\{[^}]*\})\s+SET\s+(?:[A-Za-z_"`\[]|\{)|DELETE\s+FROM\s+(?:[A-Za-z_"`\[]|\{))"#,
+        )
+        .unwrap()
+    });
+
+    if DML_RE.is_match(sql) {
+        return true;
+    }
+    SELECT_RE.is_match(sql) && (SELECT_UPPER_RE.is_match(sql) || SQL_MARKER_RE.is_match(sql))
+}
+
+/// Extract balanced parenthesized arguments for every occurrence of `needle` (e.g. `.arg(`)
+/// outside string literals.
+fn extract_method_calls(code: &str, needle: &str) -> Vec<String> {
+    let bytes = code.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    let mut results = Vec::new();
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(needle_bytes) {
+            let arg_start = i + needle_bytes.len();
+            let mut j = arg_start;
+            let mut depth = 1usize;
+            let mut arg_in_str = false;
+            while j < bytes.len() && depth > 0 {
+                let c = bytes[j];
+                if arg_in_str {
+                    if c == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if c == b'"' {
+                        arg_in_str = false;
+                    }
+                } else if c == b'"' {
+                    arg_in_str = true;
+                } else if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        results.push(code[arg_start..j].to_string());
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            i = j.max(arg_start);
+            continue;
+        }
+        i += 1;
+    }
+    results
+}
+
+/// Split top-level comma-separated elements inside a slice/vec literal (`[a, b]`).
+fn split_top_level_commas(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            depth = depth.saturating_sub(1);
+        } else if b == b',' && depth == 0 {
+            parts.push(&inner[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start <= inner.len() {
+        parts.push(&inner[start..]);
+    }
+    parts
+}
+
+fn args_expr_has_dynamic_arg(expr: &str) -> bool {
+    let mut trimmed = expr.trim();
+    while let Some(rest) = trimmed.strip_prefix('&') {
+        trimmed = rest.trim();
+    }
+    if let Some(rest) = trimmed.strip_prefix("vec!") {
+        trimmed = rest.trim();
+    }
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return true;
+    };
+    let items: Vec<&str> = split_top_level_commas(inner)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        return false;
+    }
+    items.iter().any(|item| !is_rust_string_literal(item))
+}
+
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let ib = ident.as_bytes();
+    if ib.is_empty() || ib.len() > bytes.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i + ib.len() <= bytes.len() {
+        if &bytes[i..i + ib.len()] == ib {
+            let left_ok = i == 0 || !is_word(bytes[i - 1]);
+            let right_ok = i + ib.len() == bytes.len() || !is_word(bytes[i + ib.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Multi-line / structured Rust SAST rules that cannot be expressed cleanly as
+/// single-line regexes (multi-line `format!`, chained `Command::new`, and
+/// HTTP-extractor path joins).
+fn scan_rust_structured(path: &str, text: &str, out: &mut Vec<Finding>) {
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    scan_rust_sql_format(path, &lines, out);
+    scan_rust_cmd_shell(path, &lines, out);
+    scan_rust_path_traversal(path, &lines, out);
+}
+
+fn scan_rust_sql_format(path: &str, lines: &[&str], out: &mut Vec<Finding>) {
+    static FORMAT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bformat!\s*\(").unwrap());
+    static CONCAT_SQL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:\.to_string\s*\(\s*\)\s*\+|\bString::from\s*\(\s*"[^"]+"\s*\)\s*\+)"#)
+            .unwrap()
+    });
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("//") || raw_line.contains("reddog:ignore") {
+            continue;
+        }
+        let code = strip_rust_line_comment(raw_line);
+        let mut flagged = false;
+        if let Some(m) = FORMAT_RE.find(code) {
+            let mut window = String::from(&code[m.end()..]);
+            let mut ignored = false;
+            let end = (idx + 10).min(lines.len());
+            for next_line in &lines[idx + 1..end] {
+                if next_line.contains("reddog:ignore") {
+                    ignored = true;
+                    break;
+                }
+                let nt = next_line.trim_start();
+                if nt.starts_with("//") {
+                    continue;
+                }
+                window.push('\n');
+                window.push_str(strip_rust_line_comment(next_line));
+                if window.contains(')') {
+                    break;
+                }
+            }
+            if !ignored
+                && let Some((fmt_str, _)) = extract_rust_string_literal(&window)
+                && has_format_placeholder(&fmt_str)
+                && is_sql_dml_template(&fmt_str)
+            {
+                flagged = true;
+            }
+        }
+        if !flagged
+            && CONCAT_SQL_RE.is_match(code)
+            && let Some(q) = code.find('"')
+            && let Some((lit, _)) = extract_rust_string_literal(&code[q..])
+            && is_sql_dml_template(&lit)
+        {
+            flagged = true;
+        }
+        if flagged {
+            out.push(rust_finding(
+                path,
+                idx as u32 + 1,
+                "sast.rs-sql-format",
+                Severity::High,
+                "CWE-89",
+                "SQL query built via string formatting or concatenation",
+                "Use parameterized queries with bound placeholders (?1, $1, or ?) instead of formatting values into SQL.",
+            ));
+        }
+    }
+}
+
+fn scan_rust_cmd_shell(path: &str, lines: &[&str], out: &mut Vec<Finding>) {
+    static SHELL_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)\bCommand::new\s*\(\s*"(?:(?:/usr)?/bin/(?:sh|bash|zsh|dash)|sh|bash|zsh|dash|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh)"\s*\)"#,
+        )
+        .unwrap()
+    });
+    static LET_BIND_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\blet\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*(?::[^=]+)?=").unwrap()
+    });
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("//") || raw_line.contains("reddog:ignore") {
+            continue;
+        }
+        let code = strip_rust_line_comment(raw_line);
+        let Some(m) = SHELL_CMD_RE.find(code) else {
+            continue;
+        };
+
+        // Gather the chained expression starting at Command::new(...) up to `;`.
+        let mut stmt = String::from(&code[m.end()..]);
+        let mut ignored = false;
+        let mut last_stmt_idx = idx;
+        if !stmt.contains(';') {
+            let end = (idx + 10).min(lines.len());
+            for (offset, next_line) in lines[idx + 1..end].iter().enumerate() {
+                if next_line.contains("reddog:ignore") {
+                    ignored = true;
+                    break;
+                }
+                let nt = next_line.trim_start();
+                if nt.starts_with("//") {
+                    continue;
+                }
+                let nc = strip_rust_line_comment(next_line);
+                stmt.push('\n');
+                stmt.push_str(nc);
+                last_stmt_idx = idx + 1 + offset;
+                if nc.contains(';') {
+                    break;
+                }
+            }
+        }
+        if ignored {
+            continue;
+        }
+
+        // If bound to a local variable (`let mut cmd = Command::new("sh");`),
+        // also inspect subsequent `cmd.arg(...)` / `cmd.args(...)` lines.
+        if let Some(cap) = LET_BIND_RE.captures(&code[..m.start()]) {
+            let var = &cap[1];
+            let end = (last_stmt_idx + 9).min(lines.len());
+            for next_line in &lines[last_stmt_idx + 1..end] {
+                if next_line.contains("reddog:ignore") {
+                    ignored = true;
+                    break;
+                }
+                let nt = next_line.trim_start();
+                if nt.starts_with("//") {
+                    continue;
+                }
+                let nc = strip_rust_line_comment(next_line);
+                if nc.trim() == "}" {
+                    break;
+                }
+                if contains_ident(nc, var) && (nc.contains(".arg(") || nc.contains(".args(")) {
+                    stmt.push('\n');
+                    stmt.push_str(nc);
+                }
+            }
+        }
+        if ignored {
+            continue;
+        }
+
+        let has_dynamic = extract_method_calls(&stmt, ".arg(")
+            .iter()
+            .any(|arg| !is_rust_string_literal(arg))
+            || extract_method_calls(&stmt, ".args(")
+                .iter()
+                .any(|args| args_expr_has_dynamic_arg(args));
+
+        if has_dynamic {
+            out.push(rust_finding(
+                path,
+                idx as u32 + 1,
+                "sast.rs-cmd-shell",
+                Severity::High,
+                "CWE-78",
+                "Shell command invoked with dynamic arguments",
+                "Invoke the target executable directly with Command::new(program).arg(...) without a shell interpreter, and validate all arguments.",
+            ));
+        }
+    }
+}
+
+fn scan_rust_path_traversal(path: &str, lines: &[&str], out: &mut Vec<Finding>) {
+    static FN_START_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bfn\s+[a-z_][a-z0-9_]*\s*(?:<[^>]*>)?\s*\(").unwrap());
+    static EXTRACTOR_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:Query|Path|Form|Json)\s*\(\s*(?:mut\s+)?([a-z_][a-z0-9_]*)\s*\)").unwrap()
+    });
+    static MULTIPART_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r":\s*(?:[A-Za-z0-9_:]+::)?Multipart\b").unwrap());
+    static LET_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\blet\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*(?::[^=]+)?=\s*(.+)").unwrap()
+    });
+    static FS_SINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?:fs::(?:read(?:_to_string)?|write|remove_file|copy|rename|metadata|OpenOptions)|File::(?:open|create))\b",
+        )
+        .unwrap()
+    });
+
+    let mut i = 0;
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            i += 1;
+            continue;
+        }
+        let code = strip_rust_line_comment(raw);
+        if !FN_START_RE.is_match(code) {
+            i += 1;
+            continue;
+        }
+
+        // Collect function signature through its opening `{`.
+        let mut sig = String::from(code);
+        let mut sig_end = i;
+        while !sig.contains('{') && sig_end + 1 < lines.len() && sig_end - i < 12 {
+            sig_end += 1;
+            let nl = strip_rust_line_comment(lines[sig_end]);
+            sig.push(' ');
+            sig.push_str(nl);
+            if nl.contains(';') && !nl.contains('{') {
+                break;
+            }
+        }
+        let Some(open_pos) = sig.find('{') else {
+            i = sig_end + 1;
+            continue;
+        };
+        let header = &sig[..open_pos];
+
+        let mut tainted: HashSet<String> = EXTRACTOR_RE
+            .captures_iter(header)
+            .map(|c| c[1].to_string())
+            .collect();
+        let has_multipart = MULTIPART_RE.is_match(header);
+
+        // Locate matching closing `}` of the function body.
+        let mut depth: i32 = 0;
+        let mut body_end = sig_end;
+        let mut started = false;
+        for (k, line) in lines.iter().enumerate().skip(sig_end) {
+            let c = strip_rust_line_comment(line);
+            for ch in c.chars() {
+                if ch == '{' {
+                    depth += 1;
+                    started = true;
+                } else if ch == '}' {
+                    depth -= 1;
+                }
+            }
+            body_end = k;
+            if started && depth <= 0 {
+                break;
+            }
+        }
+
+        if tainted.is_empty() && !has_multipart {
+            i = body_end + 1;
+            continue;
+        }
+
+        let body_slice = &lines[sig_end..=body_end];
+        let body_joined = body_slice
+            .iter()
+            .map(|l| strip_rust_line_comment(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Skip functions that already validate traversal via canonicalize+starts_with,
+        // ParentDir inspection, or explicit ".." rejection.
+        let has_guard = (body_joined.contains(".canonicalize(")
+            && body_joined.contains(".starts_with("))
+            || body_joined.contains("Component::ParentDir")
+            || body_joined.contains(".contains(\"..\")");
+        if has_guard {
+            i = body_end + 1;
+            continue;
+        }
+
+        let mut joined_vars: Vec<(u32, String)> = Vec::new();
+        let mut reported_lines: HashSet<u32> = HashSet::new();
+
+        for (offset, raw_body_line) in body_slice.iter().enumerate() {
+            if raw_body_line.contains("reddog:ignore") {
+                continue;
+            }
+            let bt = raw_body_line.trim_start();
+            if bt.is_empty() || bt.starts_with("//") {
+                continue;
+            }
+            let bc = strip_rust_line_comment(raw_body_line);
+            let line_num = (sig_end + offset) as u32 + 1;
+
+            if let Some(cap) = LET_RE.captures(bc) {
+                let var = cap[1].to_string();
+                let rhs = &cap[2];
+                // Client-supplied multipart filename (`field.file_name()`) is untrusted
+                // unless sanitized through `Path::new(...).file_name()`.
+                if has_multipart
+                    && rhs.contains(".file_name()")
+                    && !rhs.contains("Path::new(")
+                    && !rhs.contains("PathBuf::from(")
+                {
+                    tainted.insert(var.clone());
+                }
+                let join_args = extract_method_calls(rhs, ".join(");
+                let rhs_sanitizes = (rhs.contains("Path::new(") || rhs.contains("PathBuf::from("))
+                    && rhs.contains(".file_name()");
+                if !rhs_sanitizes
+                    && join_args
+                        .iter()
+                        .any(|arg| tainted.iter().any(|t| contains_ident(arg, t)))
+                {
+                    joined_vars.push((line_num, var));
+                }
+            }
+
+            if FS_SINK_RE.is_match(bc) {
+                // Direct inline `.join(tainted)` inside a filesystem call.
+                let inline_joins = extract_method_calls(bc, ".join(");
+                if inline_joins
+                    .iter()
+                    .any(|arg| tainted.iter().any(|t| contains_ident(arg, t)))
+                    && reported_lines.insert(line_num)
+                {
+                    out.push(rust_finding(
+                        path,
+                        line_num,
+                        "sast.rs-path-traversal",
+                        Severity::High,
+                        "CWE-22",
+                        "Untrusted request input joined into filesystem path without traversal validation",
+                        "Extract only the basename with Path::new(input).file_name() or canonicalize and verify the resolved path starts_with() the base directory.",
+                    ));
+                }
+                // Or a previously joined path variable flowing into this filesystem sink.
+                for (join_line, var) in &joined_vars {
+                    if contains_ident(bc, var) && reported_lines.insert(*join_line) {
+                        out.push(rust_finding(
+                            path,
+                            *join_line,
+                            "sast.rs-path-traversal",
+                            Severity::High,
+                            "CWE-22",
+                            "Untrusted request input joined into filesystem path without traversal validation",
+                            "Extract only the basename with Path::new(input).file_name() or canonicalize and verify the resolved path starts_with() the base directory.",
+                        ));
+                    }
+                }
+            }
+        }
+
+        i = body_end + 1;
+    }
 }
 
 #[cfg(test)]
@@ -893,5 +1561,170 @@ DEBUG = False
         assert_eq!(cwe_family("CWE-95; eval"), Some("CWE-94"));
         assert_eq!(cwe_family("Command (CWE-78)"), Some("CWE-78"));
         assert_eq!(cwe_family("no cwe"), None);
+    }
+
+    #[test]
+    fn rust_weak_hash_expanded_positive_and_negative() {
+        let pos = concat!(
+            "let a = Md5",
+            "::new();\n",
+            "let b = Sha1",
+            "::digest(pw);\n",
+            "let c = format!(\"{:x}\", md5",
+            "::compute(pw));\n",
+            "let mut d = md5",
+            "::Context::new();\n",
+            "let e = sha1",
+            "::Sha1",
+            "::from(pw);\n",
+        );
+        let ids = rule_ids("hash.rs", pos);
+        assert_eq!(
+            ids.iter().filter(|id| *id == "sast.rs-weak-hash").count(),
+            5,
+            "{ids:?}"
+        );
+
+        let neg = concat!(
+            "let a = Sha256::new();\n",
+            "let b = blake3::hash(pw);\n",
+            "let c = sha2::Sha256::digest(pw);\n",
+        );
+        assert!(scan_text("hash.rs", neg).is_empty());
+    }
+
+    #[test]
+    fn rust_sql_format_positive_and_negative() {
+        let pos = concat!(
+            "let q1 = format",
+            "!(\n",
+            "    \"SELECT id, username FROM users WHERE username = '{}'\",\n",
+            "    user\n",
+            ");\n",
+            "let q2 = format",
+            "!(\"INSERT INTO audit (msg) VALUES ('{}')\", msg);\n",
+            "let q3 = format",
+            "!(\"UPDATE users SET role = '{}' WHERE id = {}\", role, id);\n",
+            "let q4 = format",
+            "!(\"DELETE FROM sessions WHERE token = '{}'\", tok);\n",
+            "let q5 = \"SELECT * FROM items WHERE name = '\".to_string() + &name;\n",
+        );
+        let findings = scan_text("routes/auth.rs", pos);
+        let sql_lines: Vec<_> = findings
+            .iter()
+            .filter(|f| f.rule_id == "sast.rs-sql-format")
+            .map(|f| match f.location {
+                Location::File { line, .. } => line,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sql_lines,
+            vec![Some(1), Some(5), Some(6), Some(7), Some(8)],
+            "{findings:?}"
+        );
+
+        let neg = concat!(
+            "conn.execute(\"SELECT * FROM users WHERE id = ?1\", [id])?;\n",
+            "let msg = format!(\"cargo update -p {name} --precise {to}\");\n",
+            "let ui = format!(\"please select from the menu: {}\", item);\n",
+            "let ui2 = format!(\"Select a file from {}\", dir);\n",
+            "let escaped = format!(\"SELECT * FROM t WHERE x = '{{literal}}'\");\n",
+            "let ignored = format",
+            "!(\"SELECT * FROM users WHERE id = {}\", id); // reddog:ignore\n",
+        );
+        let neg_findings = scan_text("routes/safe.rs", neg);
+        assert!(neg_findings.is_empty(), "{neg_findings:?}");
+    }
+
+    #[test]
+    fn rust_cmd_shell_positive_and_negative() {
+        let pos = concat!(
+            "let o1 = Command",
+            "::new(\"sh\").arg(\"-c\").arg(&cmd).output();\n",
+            "let o2 = Command",
+            "::new(\"sh\").arg(path).output();\n",
+            "let o3 = Command",
+            "::new(\"/bin/bash\")\n",
+            "    .args([\"-c\", &script])\n",
+            "    .status();\n",
+            "let mut c = Command",
+            "::new(\"cmd\");\n",
+            "c.arg(\"/C\").arg(&user_input);\n",
+        );
+        let findings = scan_text("routes/ping.rs", pos);
+        let lines: Vec<_> = findings
+            .iter()
+            .filter(|f| f.rule_id == "sast.rs-cmd-shell")
+            .map(|f| match f.location {
+                Location::File { line, .. } => line,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            vec![Some(1), Some(2), Some(3), Some(6)],
+            "{findings:?}"
+        );
+
+        let neg = concat!(
+            "let a = Command",
+            "::new(\"sh\").arg(\"-c\").arg(\"echo ok\").output();\n",
+            "let b = Command",
+            "::new(\"bash\").args([\"-c\", \"ls -la\"]).status();\n",
+            "let c = Command::new(\"docker\").arg(&image).output();\n",
+            "let d = Command::new(bin).args(args).output();\n",
+            "let e = Command",
+            "::new(\"sh\").arg(&cmd).output(); // reddog:ignore\n",
+        );
+        let neg_findings = scan_text("runner.rs", neg);
+        assert!(neg_findings.is_empty(), "{neg_findings:?}");
+    }
+
+    #[test]
+    fn rust_path_traversal_positive_and_negative() {
+        let pos = concat!(
+            "pub async fn download(Query(q): Query<DownloadQ>) {\n",
+            "    let base = PathBuf::from(\"public/docs\");\n",
+            "    let target = base.join(&q.file);\n",
+            "    let _ = std::fs::read(&target);\n",
+            "}\n",
+            "pub async fn upload(mut mp: Multipart) {\n",
+            "    let name = field.file_name().unwrap_or(\"up.bin\").to_string();\n",
+            "    let dest = PathBuf::from(\"uploads\").join(&name);\n",
+            "    let _ = std::fs::write(&dest, b\"x\");\n",
+            "}\n",
+        );
+        let findings = scan_text("routes/files.rs", pos);
+        let lines: Vec<_> = findings
+            .iter()
+            .filter(|f| f.rule_id == "sast.rs-path-traversal")
+            .map(|f| match f.location {
+                Location::File { line, .. } => line,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, vec![Some(3), Some(8)], "{findings:?}");
+
+        let neg = concat!(
+            "pub async fn download_safe(Query(q): Query<DownloadQ>) {\n",
+            "    let base = PathBuf::from(\"public/docs\").canonicalize().unwrap();\n",
+            "    let target = base.join(&q.file).canonicalize().unwrap();\n",
+            "    if !target.starts_with(&base) { return; }\n",
+            "    let _ = std::fs::read(&target);\n",
+            "}\n",
+            "pub async fn upload_safe(mut mp: Multipart) {\n",
+            "    let raw = field.file_name().unwrap_or(\"up.bin\");\n",
+            "    let safe = Path::new(raw).file_name().unwrap();\n",
+            "    let dest = PathBuf::from(\"uploads\").join(safe);\n",
+            "    let _ = std::fs::write(&dest, b\"x\");\n",
+            "}\n",
+            "pub fn cli_helper(out_dir: &Path, id: &str) {\n",
+            "    let p = out_dir.join(id);\n",
+            "    let _ = std::fs::read(&p);\n",
+            "}\n",
+        );
+        let neg_findings = scan_text("routes/safe.rs", neg);
+        assert!(neg_findings.is_empty(), "{neg_findings:?}");
     }
 }

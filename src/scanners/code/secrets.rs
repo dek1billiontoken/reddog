@@ -105,11 +105,20 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             2.5,
         ),
         r(
+            "hardcoded-jwt-secret",
+            "Hard-coded JWT signing secret",
+            Severity::High,
+            r#"(?i)\b(?:[a-z0-9]+[_-])*jwt[_-]?(?:signing[_-]?)?(?:secret|key)\b["']?\s*(?::\s*[&'\w<>\[\]\s]{1,24}=\s*|[:=]\s*)["']([^"'\s]{6,})["']"#,
+            1,
+            2.0,
+        ),
+        r(
             "generic-credential-assignment",
             "Hard-coded credential assignment",
             Severity::Medium,
-            // Optional prefix words cover names such as `DATABASE_PASSWORD`.
-            r#"(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)\b["']?\s*[:=]\s*["']([^"'\s]{8,})["']"#,
+            // Optional prefix words cover names such as `DATABASE_PASSWORD`;
+            // optional `: Type` covers typed declarations such as Rust `const X: &str = "..."`.
+            r#"(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|pwd|secret(?:[_-]?(?:access[_-]?)?key)?|api[_-]?(?:key|token)|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key)\b["']?\s*(?::\s*[&'\w<>\[\]\s]{1,24}=\s*|[:=]\s*)["']([^"'\s]{8,})["']"#,
             1,
             3.2,
         ),
@@ -119,7 +128,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             Severity::High,
             r"(?im)^\s*(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*([^\s#]{8,})\s*$",
             1,
-            3.0,
+            2.8,
         ),
     ]
 });
@@ -143,8 +152,6 @@ const PLACEHOLDER_MARKERS: &[&str] = &[
     "sample",
     "redacted",
     "todo",
-    "password",
-    "secret",
 ];
 
 pub fn scan(roots: &[PathBuf], include_ignored: bool) -> anyhow::Result<Vec<Finding>> {
@@ -241,8 +248,18 @@ pub fn scan_text_as(scanner: &str, path: &str, text: &str, env_file: bool) -> Ve
 
 fn looks_like_placeholder(v: &str) -> bool {
     let lower = v.to_ascii_lowercase();
-    PLACEHOLDER_MARKERS.iter().any(|m| lower.contains(m))
+    if PLACEHOLDER_MARKERS.iter().any(|m| lower.contains(m))
         || v.chars().all(|c| c == v.chars().next().unwrap_or('x'))
+    {
+        return true;
+    }
+    // Treat bare placeholder words such as "password", "secret", "my_secret",
+    // or "db-password" as placeholders, without hiding real passwords like
+    // "SuperSecretDbPass!2024" or weak literals like "secret123".
+    let word_only = lower
+        .chars()
+        .all(|c| c.is_ascii_alphabetic() || c == '_' || c == '-');
+    word_only && (lower.contains("password") || lower.contains("secret"))
 }
 
 /// Never emit a secret in full: reports end up in CI logs and ticket systems.
@@ -353,6 +370,57 @@ mod tests {
         assert!(scan_text("notes.txt", text, false).is_empty());
         assert_eq!(scan_text(".env", text, true).len(), 1);
         assert!(is_env_file(Path::new("deploy/.env.prod")));
+        assert!(is_env_file(Path::new(".env.bak")));
         assert!(!is_env_file(Path::new(".env.example")));
+    }
+
+    #[test]
+    fn detects_rust_typed_const_secrets_and_weak_jwt_secrets() {
+        let rs = concat!(
+            "pub const JWT_",
+            "SECRET: &str = \"sec",
+            "ret123\";\n",
+            "pub const API_",
+            "TOKEN: &str = \"fake_stripe_testbed_4242DEADBEEFcafe0001\";\n",
+            "pub const DB_",
+            "PASSWORD: &str = \"SuperSec",
+            "retDbPass!2024\";\n",
+        );
+        let findings = scan_text("src/config.rs", rs, false);
+        let ids: Vec<_> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "hardcoded-jwt-secret",
+                "generic-credential-assignment",
+                "generic-credential-assignment",
+            ],
+            "{ids:?}"
+        );
+
+        let env_bak = concat!(
+            "JWT_",
+            "SECRET=sec",
+            "ret123\n",
+            "DATABASE_URL=postgres://app:SuperSec",
+            "retDbPass!2024@db:5432/app\n",
+        );
+        let env_findings = scan_text(".env.bak", env_bak, true);
+        let env_ids: Vec<_> = env_findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(env_ids.contains(&"dotenv-credential"), "{env_ids:?}");
+        assert!(
+            env_ids.contains(&"connection-string-password"),
+            "{env_ids:?}"
+        );
+
+        // Word-only placeholders and documented AWS example keys stay ignored.
+        let safe = concat!(
+            "pub const JWT_",
+            "SECRET: &str = \"jwt_secret\";\n",
+            "pub const DB_",
+            "PASSWORD: &str = \"my_password\";\n",
+            "pub const AWS_ACCESS_KEY_ID: &str = \"AKIAIOSFODNN7EXAMPLE\";\n",
+        );
+        assert!(scan_text("src/config.rs", safe, false).is_empty());
     }
 }
