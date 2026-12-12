@@ -1,4 +1,5 @@
 pub mod ai_models;
+pub mod ai_pipeline;
 pub mod binaries;
 pub mod component_risk;
 pub mod deps;
