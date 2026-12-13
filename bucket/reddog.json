@@ -1,12 +1,12 @@
 {
-  "version": "0.4.0",
+  "version": "0.8.0",
   "description": "Vulnerability assessment for machines, source code and networks",
   "homepage": "https://github.com/dek1billiontoken/reddog",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/dek1billiontoken/reddog/releases/download/v0.4.0/reddog-x86_64-pc-windows-msvc.zip",
-      "hash": "5e2c502a1a2be87038323afb76f71b4a106f208a5d2cdfa1a4ca9b5e87da3127"
+      "url": "https://github.com/dek1billiontoken/reddog/releases/download/v0.8.0/reddog-x86_64-pc-windows-msvc.zip",
+      "hash": "3fd20219d0335483a5aec3908286bc3a446be2bb55f517cb8a3f8b9b229a5380"
     }
   },
   "bin": "reddog.exe",
