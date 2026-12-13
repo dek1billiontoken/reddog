@@ -91,12 +91,12 @@ cargo install --git https://github.com/dek1billiontoken/reddog --locked
 
 | Domain | Capabilities |
 | --- | --- |
-| **Source Code (SAST & Taint)** | Multi-language injection, XSS, unsafe deserialization, weak crypto, path traversal, and taint flow rules |
+| **Source Code (SAST & Taint)** | Multi-language injection, XSS, unsafe deserialization, weak crypto, path traversal, and intra-procedural taint flow rules (including Rust Axum/Actix/Rocket/Warp) |
 | **Secrets & Git History** | High-entropy & provider-specific tokens across working tree and commit history (masked in reports/notifications) |
 | **Supply Chain & SBOM** | Lock files, manifests, vendored libs, container images (`--image`, `--image-archive`), RPM/OS packages, CycloneDX/SPDX SBOM, license obligations, OSV/KEV/EPSS + reachability |
 | **IaC & CI Workflows** | Terraform, Dockerfiles, Kubernetes, and GitHub Actions misconfigurations |
 | **Hosts & Networks** | TCP/UDP port discovery, TLS/certificate & legacy cipher audits, SSH configuration audits, HTTP/CSP security headers, credentialed SSH audits (`--ssh`), and optional third-party wrappers (`nmap`, `nuclei`) |
-| **AI Models** | Unsafe model serialization and AI/ML supply-chain artifacts |
+| **AI Models & Pipelines** | Unsafe model serialization (pickle/torch/joblib/dill/cloudpickle), `trust_remote_code`, unpinned Hugging Face revisions, YAML/Jinja chat-template SSTI, and unsafe MCP server exec rules |
 
 ---
 
